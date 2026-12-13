@@ -31,9 +31,9 @@ export const APP_DEFAULTS: AppDefaultsConfig = {
   exitWhenDownloadingPolicy: 'prompt',
   videoQualityOption: 'origin',
   videoPerspectivePreference: 'teacher',
-  defaultLocalDestRoot: 'SJTU课程',
+  defaultLocalDestRoot: '',
   defaultCloudDestRoot: '/SJTU课程备份',
-  defaultNamingTemplate: '{course}/{category}/{title}.{ext}',
+  defaultNamingTemplate: '{course}/{category}/{fileName}',
   courseViewMode: 'grid',
   privateWorker: {
     enabled: false,

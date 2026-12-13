@@ -387,23 +387,3 @@ export function extractVshareLinks(html: string): string[] {
   return uuids
 }
 
-/** 列出课程所有 Module Page 的 (module_name, page_title, page_url) */
-export async function listModulePages(
-  ses: Electron.Session,
-  courseId: number
-): Promise<Array<{ moduleName: string; pageTitle: string; pageUrl: string }>> {
-  const modules = await fetchCourseModules(ses, courseId)
-  const out: Array<{ moduleName: string; pageTitle: string; pageUrl: string }> = []
-  for (const m of modules) {
-    for (const item of m.items) {
-      if (item.type === 'Page' && item.pageUrl) {
-        out.push({
-          moduleName: m.name,
-          pageTitle: item.title || item.pageUrl,
-          pageUrl: item.pageUrl
-        })
-      }
-    }
-  }
-  return out
-}

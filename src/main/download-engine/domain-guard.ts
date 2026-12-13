@@ -73,20 +73,6 @@ export function isAllowedSjtuUrl(urlStr: string, options?: DomainGuardOptions): 
   return false
 }
 
-/**
- * 断言目标 URL 在 SJTU 官方域名白名单内。若不在则抛出 SecurityViolationError。
- *
- * @param urlStr 待校验的 URL
- * @param context 上下文描述信息（如任务 ID 或调用阶段）
- * @throws {SecurityViolationError}
- */
-export function assertAllowedSjtuUrl(urlStr: string, context = 'DownloadRedirect'): void {
-  if (!isAllowedSjtuUrl(urlStr)) {
-    throw new SecurityViolationError(
-      `[${context}] 安全拦截：目标 URL 域名不在 SJTU 官方白名单内 (${urlStr.slice(0, 120)})`
-    )
-  }
-}
 
 /**
  * 计算 429 限流退避时长 (毫秒)。

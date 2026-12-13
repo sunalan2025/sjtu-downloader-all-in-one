@@ -1,13 +1,13 @@
-import { PageHeader } from '../components/ui'
 import { isLegacyCanvasVideo } from '@shared/canvas-video'
 import { CanvasScanQueue } from '../services/canvas-scan-queue'
-import { sortAcademicTerms } from '@shared/utils'
+import { isAuthSessionError, sortAcademicTerms } from '@shared/utils'
 import { newestTermCourses } from '../services/canvas-scan-policy'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAppStore } from '../store/app'
 import { useShallow } from 'zustand/shallow'
 import { Spinner } from '../components/Spinner'
 import { prefetchCanvasCourses } from '../services/prefetch'
+import { useRelogin } from '../hooks/useSharedBrowserHooks'
 import {
   DropdownSelect,
   NetdiskViewModeSwitch,
@@ -80,6 +80,7 @@ export function CanvasBrowser() {
   })))
   const setCourseViewMode = useAppStore(s => s.setCourseViewMode)
   const setCanvasGroupByTerm = useAppStore(s => s.setCanvasGroupByTerm)
+  const handleRelogin = useRelogin()
   // Group 2: frequently-changing (downloading flag — derived from progress)
   const downloading = useAppStore(s => s.downloading)
   // Group 3: stable action references
@@ -603,7 +604,6 @@ export function CanvasBrowser() {
 
   return (
     <div className="ui-page">
-      <PageHeader title="Canvas 课程" description="浏览课件与课堂录播，按课程组织下载" />
       {/* 顶部粘性操作栏：仅在根目录展示全局学期筛选、课程搜索与平铺/分组切换 */}
       {navState.level === 'root' && (
         <div className="ui-toolbar justify-between sticky top-0 z-30 no-drag">
@@ -694,7 +694,12 @@ export function CanvasBrowser() {
               <path d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
             </svg>
             <div className="mt-4 max-w-sm rounded-xl bg-warning-bg px-4 py-2.5 text-sm font-medium text-warning ring-1 ring-warning-ring">{canvasScanMessage}</div>
-            <button type="button" onClick={() => void loadCourses()} className="mt-5 inline-flex h-10 items-center rounded-xl bg-accent px-5 text-sm font-semibold text-white shadow-glow-sm transition-all hover:scale-[1.02] hover:bg-accent-light active:scale-[0.98]">重试</button>
+            <div className="mt-5 flex items-center gap-3">
+              <button type="button" onClick={() => void loadCourses()} className="inline-flex h-10 items-center rounded-xl bg-accent px-5 text-sm font-semibold text-white shadow-glow-sm transition-all hover:scale-[1.02] hover:bg-accent-light active:scale-[0.98] cursor-pointer">重试</button>
+              {isAuthSessionError(canvasScanMessage) && (
+                <button type="button" onClick={handleRelogin} className="inline-flex h-10 items-center rounded-xl border border-bd bg-surface-2 px-4 text-sm font-medium text-text-1 shadow-2xs transition-all hover:bg-surface-1 hover:border-bd-strong active:scale-[0.98] cursor-pointer">重新登录</button>
+              )}
+            </div>
           </div>
         )}
         {canvasScanState === 'done' && canvasCourses.length > 0 && filteredCourses.length === 0 && (

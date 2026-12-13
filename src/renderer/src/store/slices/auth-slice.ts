@@ -2,7 +2,7 @@ import type { StateCreator } from 'zustand'
 import type { AuthStatus, ActiveTab } from '@shared/types'
 import type { AppState } from '../app'
 
-export type Stage = 'welcome' | 'login' | 'browser'
+export type Stage = 'booting' | 'welcome' | 'login' | 'browser'
 
 export interface AuthSlice {
   stage: Stage
@@ -16,7 +16,7 @@ export interface AuthSlice {
 }
 
 export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = set => ({
-  stage: 'welcome',
+  stage: 'booting',
   activeTab: 'audited',
   auth: { loggedIn: false },
   lastCourseTab: 'canvas',

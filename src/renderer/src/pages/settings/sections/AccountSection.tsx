@@ -1,5 +1,8 @@
+import { useRef } from 'react'
 import type { MaskedCredential } from '@shared/types'
-import { formatDate, formatBytes } from '../../../../../shared/utils'
+import { formatDate, formatBytes, isLikelyStudentId, pickDisplayName } from '../../../../../shared/utils'
+import { useAppStore } from '../../../store/app'
+import { usePresenceTransition } from '../../../components/FloatingDock'
 
 export interface AccountSectionProps {
   auth?: { loggedIn?: boolean; accountName?: string; studentId?: string }
@@ -44,6 +47,18 @@ export function AccountSection({
   handleDelete,
   handleClearAll
 }: AccountSectionProps) {
+  const storeCloudDestRoot = useAppStore(s => s.cloudDestRoot)
+  const cloudDestRoot =
+    (typeof useAppStore.getState === 'function' ? useAppStore.getState().cloudDestRoot : storeCloudDestRoot) ||
+    '/SJTU课程备份'
+  const currentDisplayName = pickDisplayName([auth?.accountName], auth?.studentId)
+
+  const clearModal = usePresenceTransition(showClearModal, 240)
+  const deleteModal = usePresenceTransition(Boolean(credToDelete), 240)
+  const lastCredToDeleteRef = useRef<MaskedCredential | null>(credToDelete)
+  if (credToDelete) lastCredToDeleteRef.current = credToDelete
+  const displayCredToDelete = credToDelete ?? lastCredToDeleteRef.current
+
   return (
               <section className="space-y-6">
                 <div>
@@ -63,13 +78,8 @@ export function AccountSection({
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-bold text-text-1">
-                            {auth.accountName || auth.studentId || '当前登录账号'}
+                            {currentDisplayName || '当前登录账号'}
                           </span>
-                          {auth.studentId && auth.accountName && (
-                            <span className="rounded-md bg-surface-3 px-2 py-0.5 font-mono text-2xs text-text-3">
-                              {auth.studentId}
-                            </span>
-                          )}
                           <span className="inline-flex items-center gap-1 rounded-md bg-success-bg px-2 py-0.5 text-2xs font-semibold text-success ring-1 ring-success-ring">
                             <span className="h-1.5 w-1.5 rounded-full bg-success" />
                             已登录
@@ -154,7 +164,7 @@ export function AccountSection({
                   <div className="flex items-center justify-between text-xs text-text-3 pt-2 border-t border-bd">
                     <span>云盘保存目录：</span>
                     <span className="rounded-lg border border-bd bg-surface-1 px-2.5 py-0.5 font-mono text-2xs text-text-2">
-                      /SJTU课程下载
+                      {cloudDestRoot}
                     </span>
                   </div>
                 </div>
@@ -214,7 +224,17 @@ export function AccountSection({
                     </div>
                   ) : (
                     <div className="space-y-3">
-                      {credentials.map(cred => (
+                      {credentials.map(cred => {
+                        const matchedCurrentName =
+                          auth?.studentId && cred.username === auth.studentId ? currentDisplayName : undefined
+                        const credPrimaryName =
+                          cred.label ||
+                          matchedCurrentName ||
+                          (!isLikelyStudentId(cred.username) ? cred.username : undefined) ||
+                          '已保存的 jAccount 账号'
+                        const showSecondaryUsername =
+                          !isLikelyStudentId(cred.username) && cred.username !== credPrimaryName
+                        return (
                         <div
                           key={cred.id}
                           className="rounded-2xl border border-bd bg-surface-2/60 p-4 shadow-2xs transition-all hover:border-bd-strong space-y-3"
@@ -222,10 +242,10 @@ export function AccountSection({
                           <div className="flex items-start justify-between gap-3">
                             <div className="space-y-1 min-w-0">
                               <div className="flex items-center gap-2 flex-wrap">
-                                <span className="text-sm font-bold text-text-1 font-mono">{cred.username}</span>
-                                {cred.label && (
-                                  <span className="rounded-md bg-accent/10 px-2 py-0.5 text-2xs font-semibold text-accent border border-accent/20">
-                                    {cred.label}
+                                <span className="text-sm font-bold text-text-1">{credPrimaryName}</span>
+                                {showSecondaryUsername && (
+                                  <span className="rounded-md bg-surface-3 px-2 py-0.5 text-2xs font-mono text-text-3">
+                                    {cred.username}
                                   </span>
                                 )}
                               </div>
@@ -300,23 +320,33 @@ export function AccountSection({
                             </span>
                           </div>
                         </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   )}
                 </div>
 
                 {/* 一键清空二次确认弹窗 */}
-                {showClearModal && (
+                {clearModal.rendered && (
                   <div
-                    className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+                    className={`fixed inset-0 z-[60] flex items-center justify-center p-4 ${
+                      clearModal.visible ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
                     role="dialog"
                     aria-modal="true"
                   >
                     <div
-                      className="absolute inset-0 bg-black/40 backdrop-blur-xs transition-opacity"
+                      className={`ui-modal-backdrop absolute inset-0 bg-black/40 backdrop-blur-xs ${
+                        clearModal.visible ? 'opacity-100' : 'opacity-0'
+                      }`}
                       onClick={() => setShowClearModal(false)}
                     />
-                    <div className="relative w-full max-w-sm rounded-2xl border border-bd bg-surface-1 p-5 shadow-2xl space-y-4 animate-fadeIn">
+                    <div
+                      data-state={clearModal.visible ? 'open' : 'closed'}
+                      className={`ui-modal-card relative w-full max-w-sm rounded-2xl border border-bd bg-surface-1 p-5 shadow-2xl space-y-4 ${
+                        clearModal.visible ? 'opacity-100' : 'opacity-0'
+                      }`}
+                    >
                       <div className="flex items-center gap-3">
                         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-danger-bg text-danger text-lg font-bold">
                           ⚠️
@@ -350,29 +380,38 @@ export function AccountSection({
                 )}
 
                 {/* 单项删除二次确认弹窗 */}
-                {credToDelete && (
+                {deleteModal.rendered && displayCredToDelete && (
                   <div
-                    className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+                    className={`fixed inset-0 z-[60] flex items-center justify-center p-4 ${
+                      deleteModal.visible ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
                     role="dialog"
                     aria-modal="true"
                   >
                     <div
-                      className="absolute inset-0 bg-black/40 backdrop-blur-xs transition-opacity"
+                      className={`ui-modal-backdrop absolute inset-0 bg-black/40 backdrop-blur-xs ${
+                        deleteModal.visible ? 'opacity-100' : 'opacity-0'
+                      }`}
                       onClick={() => setCredToDelete(null)}
                     />
-                    <div className="relative w-full max-w-sm rounded-2xl border border-bd bg-surface-1 p-5 shadow-2xl space-y-4 animate-fadeIn">
+                    <div
+                      data-state={deleteModal.visible ? 'open' : 'closed'}
+                      className={`ui-modal-card relative w-full max-w-sm rounded-2xl border border-bd bg-surface-1 p-5 shadow-2xl space-y-4 ${
+                        deleteModal.visible ? 'opacity-100' : 'opacity-0'
+                      }`}
+                    >
                       <div className="flex items-center gap-3">
                         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-danger-bg text-danger text-lg font-bold">
                           🗑️
                         </div>
                         <div>
                           <h3 className="text-sm font-bold text-text-1">删除账号</h3>
-                          <p className="text-xs text-text-3 mt-0.5 font-mono">账号: {credToDelete.username}</p>
+                          <p className="text-xs text-text-3 mt-0.5 font-mono">账号: {displayCredToDelete.username}</p>
                         </div>
                       </div>
                       <p className="text-xs text-text-2 leading-relaxed">
-                        确定要删除已保存的账号「<strong className="text-text-1">{credToDelete.username}</strong>」
-                        {credToDelete.label ? `（${credToDelete.label}）` : ''} 吗？删除后在登录页面将不再自动填充此账号。
+                        确定要删除已保存的账号「<strong className="text-text-1">{displayCredToDelete.username}</strong>」
+                        {displayCredToDelete.label ? `（${displayCredToDelete.label}）` : ''} 吗？删除后在登录页面将不再自动填充此账号。
                       </p>
                       <div className="flex items-center justify-end gap-2 pt-2 border-t border-bd">
                         <button

@@ -2,17 +2,44 @@
 //
 // 持久化 session 存储在 app.getPath('userData')/session.json 中，启动时由 hydrateSjtuSession 恢复。
 // 内存态保存当前 jwtToken / accountName / studentId，并在 401 时自动触发 refreshJwtToken 静默刷新。
-// 遇到 429 限流时采用指数退避重试 (calculateBackoffMs)，并反馈 AIMD 限流信号 (noteRateLimited)。
+// 遇到 429 限流时采用指数退避重试 (calculateBackoffMs)。
 
 import { app, BrowserWindow } from 'electron'
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { V_SJTU_API_BASE, V_SJTU_ORIGIN, VSJTU_JWT_LS_KEY } from '../shared/types'
+import { isLikelyStudentId, pickDisplayName } from '../shared/utils'
 import { sjtuSession } from './session'
 import { setCachedUserToken } from './cloudpan'
 import { calculateBackoffMs } from './download-engine/domain-guard'
 import { sanitizeForLog } from './canvas/safe-fetch'
 import { encryptSecret, decryptSecret } from './credentials'
+
+export interface PersistedSessionCookie {
+  name: string
+  value: string
+  domain: string
+  path: string
+  secure?: boolean
+  httpOnly?: boolean
+  sameSite?: 'unspecified' | 'no_restriction' | 'lax' | 'strict'
+  expirationDate?: number
+  hostOnly?: boolean
+}
+
+export const SESSION_COOKIE_DOMAINS = [
+  'jaccount.sjtu.edu.cn',
+  'oc.sjtu.edu.cn',
+  'cnmooc.sjtu.cn',
+  'calendar.sjtu.edu.cn',
+  'i.sjtu.edu.cn',
+  'j.sjtu.edu.cn',
+  'study.sjtu.edu.cn',
+  'pan.sjtu.edu.cn',
+  'v.sjtu.edu.cn'
+] as const
+
+export type SessionProbeStatus = 'valid' | 'expired' | 'network_error'
 
 export interface PersistedSession {
   version: 1
@@ -21,6 +48,7 @@ export interface PersistedSession {
   studentId?: string
   expiresAt?: number
   cloudUserToken?: string
+  sessionCookies?: PersistedSessionCookie[]
   updatedAt: number
 }
 
@@ -75,6 +103,7 @@ export function saveSessionStore(data: Partial<PersistedSession>): void {
       studentId: data.studentId !== undefined ? data.studentId : existing.studentId,
       expiresAt: data.expiresAt !== undefined ? data.expiresAt : existing.expiresAt,
       cloudUserToken: data.cloudUserToken !== undefined ? data.cloudUserToken : existing.cloudUserToken,
+      sessionCookies: data.sessionCookies !== undefined ? data.sessionCookies : existing.sessionCookies,
       updatedAt: Date.now()
     }
     const plainJson = JSON.stringify(merged, null, 2)
@@ -155,6 +184,114 @@ let _isSessionExpired = false
 
 let _authCache: { result: AuthInfo; ts: number } | null = null
 let _refreshPromise: Promise<boolean> | null = null
+let _hydratePromise: Promise<AuthInfo> | null = null
+let _enrichPromise: Promise<void> | null = null
+
+function emitAuthUpdated(): void {
+  if (typeof BrowserWindow?.getAllWindows !== 'function') return
+  const payload = {
+    loggedIn: !!jwtToken && !_isSessionExpired,
+    accountName: accountName ?? undefined,
+    studentId: studentId ?? undefined,
+    user:
+      accountName || studentId
+        ? { name: accountName || '', account: studentId || '' }
+        : undefined,
+    expiresAt: jwtToken ? extractJwtExpiry(jwtToken) : undefined,
+    expired: _isSessionExpired,
+    checkedAt: new Date().toISOString()
+  }
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (w && !w.isDestroyed()) {
+      w.webContents.send('auth:updated', payload)
+    }
+  }
+}
+
+/** 由 Canvas / 教务 / vshare 等平台回填真实姓名与学号（自动拒绝纯数字学号冒充姓名） */
+export function updateAccountIdentity(info: { name?: string | null; studentId?: string | null }): void {
+  const nextStudentId = (typeof info.studentId === 'string' && info.studentId.trim()) ? info.studentId.trim() : studentId
+  const cleanName = pickDisplayName([info.name], nextStudentId)
+  let changed = false
+  if (nextStudentId && nextStudentId !== studentId) {
+    studentId = nextStudentId
+    changed = true
+  }
+  if (cleanName && cleanName !== accountName) {
+    accountName = cleanName
+    changed = true
+  }
+  if (!changed) return
+  if (_authCache) {
+    _authCache = {
+      result: {
+        ..._authCache.result,
+        accountName: accountName ?? undefined,
+        studentId: studentId ?? undefined
+      },
+      ts: Date.now()
+    }
+  }
+  if (jwtToken) {
+    saveSessionStore({
+      accountName: accountName ?? undefined,
+      studentId: studentId ?? undefined
+    })
+  }
+  emitAuthUpdated()
+}
+
+/** 后台从 Canvas / vshare 增量补全真实姓名（绝不阻塞首屏与登录流程） */
+export async function enrichAccountNameFromPlatforms(): Promise<void> {
+  if (accountName && !isLikelyStudentId(accountName, studentId)) return
+  if (_enrichPromise) return _enrichPromise
+  _enrichPromise = (async () => {
+    try {
+      const ses = sjtuSession()
+      if (!ses?.fetch) return
+      // 1. 尝试从 Canvas 个人资料获取真实姓名
+      for (const endpoint of ['https://oc.sjtu.edu.cn/api/v1/users/self/profile', 'https://oc.sjtu.edu.cn/api/v1/users/self']) {
+        try {
+          const resp = await ses.fetch(endpoint, { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } })
+          if (resp.ok) {
+            const json = (await resp.json()) as Record<string, unknown>
+            const loginId = typeof json.login_id === 'string' ? json.login_id : typeof json.sis_user_id === 'string' ? json.sis_user_id : undefined
+            const realName = pickDisplayName([
+              typeof json.name === 'string' ? json.name : undefined,
+              typeof json.short_name === 'string' ? json.short_name : undefined,
+              typeof json.sortable_name === 'string' ? json.sortable_name : undefined
+            ], studentId || loginId)
+            if (realName) {
+              updateAccountIdentity({ name: realName, studentId: loginId })
+              return
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      // 2. 尝试从 vshare 个人资料获取真实姓名
+      try {
+        const resp = await ses.fetch('https://vshare.sjtu.edu.cn/api/user/me/profile', { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } })
+        if (resp.ok) {
+          const json = (await resp.json()) as { data?: Record<string, unknown>; user?: Record<string, unknown> }
+          const d = (json?.data || json?.user || json) as Record<string, unknown>
+          const code = typeof d?.code === 'string' ? d.code : typeof d?.username === 'string' ? d.username : undefined
+          const realName = pickDisplayName([
+            typeof d?.realName === 'string' ? d.realName : undefined,
+            typeof d?.name === 'string' ? d.name : undefined,
+            typeof d?.nickName === 'string' ? d.nickName : undefined,
+            typeof d?.userName === 'string' ? d.userName : undefined
+          ], studentId || code)
+          if (realName) {
+            updateAccountIdentity({ name: realName, studentId: code })
+          }
+        }
+      } catch { /* ignore */ }
+    } finally {
+      _enrichPromise = null
+    }
+  })()
+  return _enrichPromise
+}
 
 /**
  * 通过 OAuth2 授权回调所携带的 code，直接向交大视频后台换取最新的有效 JWT Token。
@@ -318,13 +455,20 @@ export function pickAccountInfo(result: unknown): { name?: string; studentId?: s
         ? (target.user as Record<string, unknown>)
         : target
 
-    const name = typeof u.name === 'string' && u.name.trim() ? u.name.trim() : undefined
     const studentId =
-      typeof u.username === 'string' && u.username.trim()
-        ? u.username.trim()
-        : typeof u.code === 'string' && u.code.trim()
-          ? u.code.trim()
-          : undefined
+      (typeof u.username === 'string' && u.username.trim() ? u.username.trim() : undefined) ||
+      (typeof u.code === 'string' && u.code.trim() ? u.code.trim() : undefined) ||
+      (typeof u.userCode === 'string' && u.userCode.trim() ? u.userCode.trim() : undefined) ||
+      (typeof u.studentId === 'string' && u.studentId.trim() ? u.studentId.trim() : undefined) ||
+      (typeof u.xh === 'string' && u.xh.trim() ? u.xh.trim() : undefined)
+    const name = pickDisplayName([
+      typeof u.realName === 'string' ? u.realName : undefined,
+      typeof u.xm === 'string' ? u.xm : undefined,
+      typeof u.displayName === 'string' ? u.displayName : undefined,
+      typeof u.nickName === 'string' ? u.nickName : undefined,
+      typeof u.name === 'string' ? u.name : undefined,
+      typeof u.userName === 'string' ? u.userName : undefined
+    ], studentId)
     return { name, studentId }
   }
   return {}
@@ -439,14 +583,22 @@ export async function getAuthInfo(force = false): Promise<AuthInfo> {
       const freshExp = jwtToken ? extractJwtExpiry(jwtToken) : exp
 
       if (ok) {
-        if (info.name) accountName = info.name
         if (info.studentId) studentId = info.studentId
+        const prevName = accountName
+        const cleanName = pickDisplayName([info.name, accountName], studentId)
+        accountName = cleanName ?? null
         _isSessionExpired = false
         saveSessionStore({
           accountName: accountName ?? undefined,
           studentId: studentId ?? undefined,
           expiresAt: freshExp
         })
+        if (accountName && accountName !== prevName) {
+          emitAuthUpdated()
+        }
+        if (!accountName) {
+          void enrichAccountNameFromPlatforms().catch(() => {})
+        }
       }
 
       _authCache = {
@@ -615,13 +767,6 @@ export function setJwtToken(
       }
     }
 
-    const name =
-      userInfo?.name ||
-      (typeof claims?.name === 'string' ? claims.name : undefined) ||
-      parsedUserName ||
-      accountName ||
-      undefined
-
     const studentIdVal =
       userInfo?.studentId ||
       (typeof claims?.username === 'string'
@@ -633,7 +778,15 @@ export function setJwtToken(
       studentId ||
       undefined
 
-    if (name) accountName = name
+    const name = pickDisplayName([
+      userInfo?.name,
+      typeof claims?.realName === 'string' ? claims.realName : undefined,
+      typeof claims?.name === 'string' ? claims.name : undefined,
+      parsedUserName,
+      accountName
+    ], studentIdVal)
+
+    accountName = name ?? null
     if (studentIdVal) studentId = studentIdVal
 
     // 关键优化：一旦成功获取到有效 JWT，立即设为已登录，避免前端轮询等待远程探测时阻塞卡死
@@ -654,6 +807,10 @@ export function setJwtToken(
       studentId: studentId ?? undefined,
       expiresAt
     })
+    void snapshotSjtuSessionCookies().catch(() => {})
+    if (!accountName) {
+      void enrichAccountNameFromPlatforms().catch(() => {})
+    }
   } else {
     _authCache = null
     saveSessionStore({ jwtToken: null })
@@ -678,61 +835,321 @@ export function clearAuthState(): void {
   clearSessionStore()
 }
 
+const VALID_SAME_SITE = new Set(['unspecified', 'no_restriction', 'lax', 'strict'])
+
+/**
+ * 将 persist:sjtu 中关键教学/认证域的会话 Cookie 加密快照至 session.enc，
+ * 避免 Electron 重启时 Chromium 清除 session-only Cookie（如 JAAuthCookie）导致全站 SSO 失效。
+ */
+export async function snapshotSjtuSessionCookies(
+  sessionOverride?: Electron.Session
+): Promise<number> {
+  const ses = sessionOverride ?? sjtuSession()
+  if (!ses?.cookies || typeof ses.cookies.get !== 'function') return 0
+  if (!jwtToken && !loadSessionStoreRaw()?.jwtToken) return 0
+
+  const nowSec = Date.now() / 1000
+  const dedup = new Map<string, PersistedSessionCookie>()
+
+  for (const domain of SESSION_COOKIE_DOMAINS) {
+    let cookies: Electron.Cookie[] = []
+    try {
+      cookies = await ses.cookies.get({ domain })
+    } catch {
+      continue
+    }
+    for (const c of cookies) {
+      if (!c.name || !c.value || c.name === 'JATrustCookie') continue
+      if (typeof c.expirationDate === 'number' && c.expirationDate <= nowSec) continue
+      const cookieDomain = c.domain || domain
+      const cookiePath = c.path || '/'
+      const key = `${cookieDomain}|${cookiePath}|${c.name}`
+      const sameSite = typeof c.sameSite === 'string' && VALID_SAME_SITE.has(c.sameSite)
+        ? (c.sameSite as PersistedSessionCookie['sameSite'])
+        : undefined
+      dedup.set(key, {
+        name: c.name,
+        value: c.value,
+        domain: cookieDomain,
+        path: cookiePath,
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.httpOnly),
+        sameSite,
+        expirationDate: typeof c.expirationDate === 'number' && Number.isFinite(c.expirationDate)
+          ? c.expirationDate
+          : undefined,
+        hostOnly: !cookieDomain.startsWith('.')
+      })
+    }
+  }
+
+  const list = Array.from(dedup.values())
+  if (list.length === 0) return 0
+
+  saveSessionStore({ sessionCookies: list })
+  return list.length
+}
+
+/**
+ * 将 session.enc 中加密保存的关键会话 Cookie 还原到 persist:sjtu。
+ */
+export async function restoreSjtuSessionCookies(
+  cookies: PersistedSessionCookie[] | undefined,
+  sessionOverride?: Electron.Session
+): Promise<number> {
+  if (!Array.isArray(cookies) || cookies.length === 0) return 0
+  const ses = sessionOverride ?? sjtuSession()
+  if (!ses?.cookies || typeof ses.cookies.set !== 'function') return 0
+
+  const nowSec = Date.now() / 1000
+  let restored = 0
+
+  for (const c of cookies) {
+    if (!c?.name || !c.value || !c.domain || c.name === 'JATrustCookie') continue
+    if (typeof c.expirationDate === 'number' && c.expirationDate <= nowSec) continue
+    const host = c.domain.replace(/^\./, '')
+    if (!host) continue
+    const isHostPrefix = c.name.startsWith('__Host-')
+    const isSecurePrefix = isHostPrefix || c.name.startsWith('__Secure-')
+    const secure = isSecurePrefix ? true : Boolean(c.secure)
+    const path = isHostPrefix ? '/' : (c.path || '/')
+    const url = `${secure ? 'https' : 'http'}://${host}${path}`
+
+    const details: Electron.CookiesSetDetails = {
+      url,
+      name: c.name,
+      value: c.value,
+      path,
+      secure,
+      httpOnly: Boolean(c.httpOnly)
+    }
+    if (!isHostPrefix && !c.hostOnly && c.domain.startsWith('.')) {
+      details.domain = c.domain
+    }
+    if (c.sameSite && VALID_SAME_SITE.has(c.sameSite)) {
+      details.sameSite = c.sameSite
+    }
+    if (typeof c.expirationDate === 'number' && Number.isFinite(c.expirationDate) && c.expirationDate > nowSec) {
+      details.expirationDate = c.expirationDate
+    }
+
+    try {
+      await ses.cookies.set(details)
+      restored++
+    } catch {
+      /* 单条 Cookie 还原失败不阻断其余 Cookie */
+    }
+  }
+
+  try {
+    await ses.cookies.flushStore?.()
+  } catch {
+    /* ignore */
+  }
+  return restored
+}
+
+/** 判断 persist:sjtu 中是否存在有效的 jAccount 会话 Cookie（排除设备信任 Cookie JATrustCookie） */
+export async function hasValidJAccountSessionCookie(
+  sessionOverride?: Electron.Session
+): Promise<boolean> {
+  const ses = sessionOverride ?? sjtuSession()
+  if (!ses?.cookies || typeof ses.cookies.get !== 'function') return false
+  try {
+    const jaCookies = await ses.cookies.get({ domain: 'jaccount.sjtu.edu.cn' })
+    return jaCookies.some(c => Boolean(c.name && c.name !== 'JATrustCookie' && c.value))
+  } catch {
+    return false
+  }
+}
+
+function isJAccountLoginRedirect(url: string): boolean {
+  const lower = url.toLowerCase()
+  return (
+    lower.includes('jaccount.sjtu.edu.cn/jaccount/jalogin') ||
+    lower.includes('jaccount.sjtu.edu.cn/jaccount/expresslogin') ||
+    lower.includes('/qrcode')
+  )
+}
+
+/**
+ * 启动轻量验活（默认 3 秒超时，绝不弹窗）：
+ * 区分服务端明确失效 ('expired')、服务端认可 ('valid') 与纯断网/超时 ('network_error')。
+ */
+export async function probeJAccountSessionValidity(
+  sessionOverride?: Electron.Session,
+  timeoutMs = 3000
+): Promise<SessionProbeStatus> {
+  const ses = sessionOverride ?? sjtuSession()
+  if (!ses || typeof ses.fetch !== 'function') return 'network_error'
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const resp1 = await ses.fetch('https://oc.sjtu.edu.cn/login/openid_connect', {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal
+    })
+    const loc1 = resp1.headers?.get('location') || ''
+    const resolved1 = loc1 ? new URL(loc1, 'https://oc.sjtu.edu.cn/login/openid_connect').toString() : ''
+    const lower1 = resolved1.toLowerCase()
+
+    if (resolved1 && isJAccountLoginRedirect(resolved1)) {
+      return 'expired'
+    }
+
+    if (lower1.includes('jaccount.sjtu.edu.cn/oauth2/authorize')) {
+      const resp2 = await ses.fetch(resolved1, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal
+      })
+      const loc2 = resp2.headers?.get('location') || ''
+      const resolved2 = loc2 ? new URL(loc2, resolved1).toString() : ''
+      const lower2 = resolved2.toLowerCase()
+
+      if (resolved2 && isJAccountLoginRedirect(resolved2)) {
+        return 'expired'
+      }
+      if (resp2.status >= 300 && resp2.status < 400 && lower2.startsWith('https://oc.sjtu.edu.cn/')) {
+        return 'valid'
+      }
+      if (resp2.status === 401 || resp2.status === 403) {
+        return 'expired'
+      }
+      if (resp2.status === 200) {
+        const body = await resp2.text().catch(() => '')
+        if (body.includes('jalogin') || body.includes('input-login-user') || body.includes('qrcode')) {
+          return 'expired'
+        }
+      }
+      return 'network_error'
+    }
+
+    if (resp1.status === 401 || resp1.status === 403) {
+      return 'expired'
+    }
+    if (resp1.status >= 300 && resp1.status < 400 && lower1.startsWith('https://oc.sjtu.edu.cn/') && !lower1.includes('/login')) {
+      return 'valid'
+    }
+    if (resp1.status === 200) {
+      const selfResp = await ses.fetch('https://oc.sjtu.edu.cn/api/v1/users/self', {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { Accept: 'application/json' }
+      })
+      if (selfResp.ok) return 'valid'
+      if (selfResp.status === 401 || selfResp.status === 403) return 'expired'
+    }
+    return 'network_error'
+  } catch {
+    return 'network_error'
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export interface HydrateSessionDeps {
+  session?: Electron.Session
+  probeFn?: (ses: Electron.Session, timeoutMs?: number) => Promise<SessionProbeStatus>
+  skipBackgroundRefresh?: boolean
+}
+
 /**
  * 启动时从持久化存储恢复 SJTU 会话 (R1-F1, R1-F3)
+ *
+ * 1. 先从 session.enc 还原加密保存的关键域 Session Cookie 到 persist:sjtu；
+ * 2. 校验是否存在有效 jAccount 会话 Cookie，缺失则直接返回 expired 跳登录页，避免进入半残废主页；
+ * 3. 发起 3 秒超时轻量探测：服务端明确过期则跳登录页；有效或纯断网/超时则放行直达主页。
  */
-export async function hydrateSjtuSession(): Promise<AuthInfo> {
+export async function hydrateSjtuSession(deps?: HydrateSessionDeps): Promise<AuthInfo> {
   console.log('[auth] 正在从持久化存储恢复 SJTU 会话…')
+  const ses = deps?.session ?? sjtuSession()
+  const probe = deps?.probeFn ?? probeJAccountSessionValidity
+
   try {
-    await sjtuSession().cookies.flushStore()
+    await ses.cookies.flushStore?.()
   } catch {
     /* ignore */
   }
 
   const saved = loadSessionStoreRaw()
+  if (saved?.sessionCookies?.length) {
+    const restoredCount = await restoreSjtuSessionCookies(saved.sessionCookies, ses)
+    if (restoredCount > 0) {
+      console.log(`[auth] 已从加密存储恢复 ${restoredCount} 条 SJTU 会话 Cookie`)
+    }
+  }
+
+  const hasJaCookie = await hasValidJAccountSessionCookie(ses)
+
   if (!saved || !saved.jwtToken) {
-    console.log('[auth] 未找到持久化 session.json，需扫码登录')
+    // 无本地 JWT 时，若仍有有效 jAccount Cookie 且服务端认可，尝试一次静默续期
+    if (hasJaCookie) {
+      const status = await probe(ses, 3000)
+      if (status === 'valid') {
+        const refreshed = await refreshJwtToken()
+        if (refreshed) {
+          return await getAuthInfo()
+        }
+      }
+    }
+    console.log('[auth] 未找到可用持久化会话，需登录')
     return { loggedIn: false }
   }
 
-  // 检查持久化 JWT 是否已在本地明确过期
+  // 若无任何有效 jAccount 会话 Cookie，绝不放进只有旁听可用的半残废主页，直接进登录页续期
+  if (!hasJaCookie) {
+    console.log('[auth] 缺少有效 jAccount 会话 Cookie，需重新登录以同步全平台访问权限')
+    jwtToken = null
+    _authCache = null
+    _isSessionExpired = true
+    return { loggedIn: false, expired: true }
+  }
+
+  // 3 秒轻量验活：明确被服务端踢回登录页时直接进登录页；断网/超时允许离线进入主页
+  const probeStatus = await probe(ses, 3000)
+  if (probeStatus === 'expired') {
+    console.log('[auth] 服务端 jAccount 会话已过期，引导至登录页续期')
+    jwtToken = null
+    _authCache = null
+    _isSessionExpired = true
+    return { loggedIn: false, expired: true }
+  }
+  if (probeStatus === 'network_error') {
+    console.log('[auth] 启动网络探测不可达，保留本地已恢复会话以便离线访问')
+  }
+
+  // 检查持久化 JWT 是否已在本地明确过期；过期时借助已验证的 jAccount 会话尝试静默续期
   const exp = extractJwtExpiry(saved.jwtToken)
   if (exp && Date.now() > exp) {
-    console.log('[auth] 持久化 JWT 已过期，需重新登录')
-    clearAuthState()
+    console.log('[auth] 持久化 JWT 已过期，尝试静默续期…')
+    if (probeStatus === 'valid') {
+      const refreshed = await refreshJwtToken()
+      if (refreshed) {
+        if (saved.cloudUserToken) setCachedUserToken(saved.cloudUserToken)
+        return await getAuthInfo()
+      }
+    }
+    jwtToken = null
+    _authCache = null
+    _isSessionExpired = true
     return { loggedIn: false, expired: true }
   }
 
   jwtToken = saved.jwtToken
-  accountName = saved.accountName ?? null
   studentId = saved.studentId ?? null
-
-  // 严苛会话守卫：作为 All-in-One 下载器，除本地 JWT 外，Canvas、CNMOOC、交大云盘及 JWT 静默续期
-  // 均强依赖 persist:sjtu 中的 jAccount 统一身份认证会话 Cookie（JAUSER / JASESSIONID 等）。
-  // 若应用重启后 Chromium 丢弃了会话 Cookie（只剩 JATrustCookie 或为空），说明会话已断开，
-  // 必须判定为未登录并清除孤立凭据，直接引导用户进入登录界面。
-  let hasJaSession = false
-  try {
-    const jaCookies = await sjtuSession().cookies.get({ domain: 'jaccount.sjtu.edu.cn' })
-    hasJaSession = jaCookies.some(c => c.name !== 'JATrustCookie' && c.name.length > 0)
-  } catch {
-    hasJaSession = false
-  }
-
-  if (!hasJaSession) {
-    console.log('[auth] 缺少有效 jAccount 会话 Cookie，已恢复的会话视为过期，需重新登录')
-    clearAuthState()
-    return { loggedIn: false, expired: true }
-  }
+  accountName = pickDisplayName([saved.accountName], studentId) ?? null
+  _isSessionExpired = false
 
   // 恢复主进程缓存的云盘 token
   if (saved.cloudUserToken) {
     setCachedUserToken(saved.cloudUserToken)
   }
 
-  // 关键提速：本地存储的 JWT Token 仍未过期且 jAccount 会话凭据有效，立刻认定为有效登录并放行首屏
-  // 后续在后台静默发起增量验真，绝不阻塞应用主窗口与图形界面首次渲染
-  if (exp && Date.now() < exp) {
+  if (!exp || Date.now() < exp) {
     _authCache = {
       result: {
         loggedIn: true,
@@ -743,9 +1160,18 @@ export async function hydrateSjtuSession(): Promise<AuthInfo> {
       },
       ts: Date.now()
     }
-    void getAuthInfo(true).catch(err => {
-      console.warn('[auth] 后台会话刷新校验异常（不影响已恢复状态）:', err)
-    })
+    if (!deps?.skipBackgroundRefresh && probeStatus === 'valid') {
+      void getAuthInfo(true)
+        .then(info => {
+          if (info.loggedIn && !accountName) {
+            return enrichAccountNameFromPlatforms()
+          }
+          return undefined
+        })
+        .catch(err => {
+          console.warn('[auth] 后台会话刷新校验异常（不影响已恢复状态）:', err)
+        })
+    }
     return _authCache.result
   }
 
@@ -753,4 +1179,22 @@ export async function hydrateSjtuSession(): Promise<AuthInfo> {
   _authCache = null
   const auth = await getAuthInfo()
   return auth
+}
+
+/** 启动时触发单次会话恢复并缓存 Promise，供 auth:status 等待，彻底消除启动竞态 */
+export function startStartupHydration(): Promise<AuthInfo> {
+  if (!_hydratePromise) {
+    _hydratePromise = hydrateSjtuSession().catch(err => {
+      console.error('[startup] 会话恢复异常:', err)
+      return { loggedIn: false }
+    })
+  }
+  return _hydratePromise
+}
+
+/** 等待主进程启动会话恢复完成（若未触发过则直接返回） */
+export async function waitForStartupHydration(): Promise<void> {
+  if (_hydratePromise) {
+    await _hydratePromise
+  }
 }

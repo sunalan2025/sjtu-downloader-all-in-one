@@ -9,6 +9,7 @@ import { fetchCanvasUpcomingDeadlines } from './canvas-schedule'
 import { fetchExamEvents, tagExamCourseConflicts, invalidateExamEventsCache } from './exam-service'
 import { invalidateJiaowuLogin } from './jiaowu-adapter'
 import { invalidateStudyAtSjtuLogin } from './study-adapter'
+import { snapshotSjtuSessionCookies } from '../auth'
 
 // 向后兼容统一重导出子模块 API
 export * from './canvas-schedule'
@@ -188,6 +189,7 @@ export async function ensureCalendarLoggedIn(ses: Electron.Session): Promise<boo
       const ok = await completeCalendarSso(ses)
       if (ok) {
         _calendarSsoDone = true
+        void snapshotSjtuSessionCookies(ses).catch(() => {})
         return true
       }
       return false
@@ -197,21 +199,6 @@ export async function ensureCalendarLoggedIn(ses: Electron.Session): Promise<boo
   })()
 
   return _calendarLoginPromise
-}
-
-/** 根据当前时间从周次列表中匹配当前教学周 */
-export function findCurrentWeek(weeks: ScheduleWeek[]): ScheduleWeek | undefined {
-  if (!weeks || weeks.length === 0) return undefined
-  const now = Date.now()
-  return weeks.find(w => {
-    try {
-      const s = new Date(w.startTime.replace(/-/g, '/')).getTime()
-      const e = new Date(w.endTime.replace(/-/g, '/')).getTime()
-      return now >= s && now <= e
-    } catch {
-      return false
-    }
-  })
 }
 
 /** 计算默认学期查询时间窗口（若未指定，默认覆盖本学期前后约 5 个月） */

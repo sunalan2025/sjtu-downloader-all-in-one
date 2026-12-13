@@ -1,10 +1,12 @@
 import { useClickOutside } from '../hooks/useClickOutside'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/shallow'
 import { useAppStore, type Theme } from '../store/app'
 import { Segmented, type SegmentedOption } from './Segmented'
 import { formatBytes } from './DownloadUI'
 import { handleWindowAction } from './WindowConfirmModal'
-import type { UpdateCheckResult, UpdateProgress } from '@shared/types'
+import { IconCloud, IconDownload, IconLibrary, IconSettings } from './Icons'
+import type { ActiveTab, UpdateCheckResult, UpdateProgress } from '@shared/types'
 
 /** 应用主题：直接设置 data-theme，瞬时切换（无过渡动画）。 */
 function applyTheme(theme: Theme): void {
@@ -29,6 +31,107 @@ const HEADER_CAPSULE_ACTIVE_CLS =
 const HEADER_CAPSULE_INACTIVE_CLS =
   'border-bd bg-surface-2 text-text-2 hover:bg-surface-1 hover:border-bd-strong hover:text-text-1'
 
+/** 独立的传输状态胶囊组件：仅订阅汇总指标与实时速率，避免进度高频更新触发整条 TitleBar 重渲染 */
+function TransferStatusCapsule({
+  activeTab,
+  recoverableCount,
+  onOpenTransfer
+}: {
+  activeTab: ActiveTab
+  recoverableCount: number
+  onOpenTransfer?: () => void
+}) {
+  const [speed, setSpeed] = useState<{ down: number; up: number }>({ down: 0, up: 0 })
+
+  useEffect(() => {
+    return window.api.download.onTransferSpeed(s => {
+      setSpeed(prev => (prev.down === s.down && prev.up === s.up ? prev : s))
+    })
+  }, [])
+
+  const { activeCount, doneCount, overallPct } = useAppStore(
+    useShallow(s => {
+      let active = 0
+      let done = 0
+      let totalBytes = 0
+      let receivedBytes = 0
+      for (const p of Object.values(s.progress)) {
+        if (p.taskId.endsWith('_cloud') || p.taskId.includes('_scan_')) continue
+        if (p.state === 'downloading' || p.state === 'pending' || p.state === 'paused') {
+          active++
+          if (p.total > 0) {
+            totalBytes += p.total
+            receivedBytes += p.received
+          }
+        } else if (p.state === 'done' || p.state === 'skipped') {
+          done++
+        }
+      }
+      const pct = active > 0 && totalBytes > 0 ? Math.min(99, Math.round((receivedBytes / totalBytes) * 100)) : 0
+      return { activeCount: active, doneCount: done, overallPct: pct }
+    })
+  )
+
+  const speedText =
+    speed.down > 1024
+      ? ` · ↓ ${formatBytes(speed.down)}/s`
+      : speed.up > 1024
+        ? ` · ↑ ${formatBytes(speed.up)}/s`
+        : ''
+
+  return (
+    <button
+      type="button"
+      onClick={onOpenTransfer}
+      className={`${HEADER_CAPSULE_BASE_CLS} ${
+        activeTab === 'transfer'
+          ? HEADER_CAPSULE_ACTIVE_CLS
+          : activeCount > 0
+            ? 'border border-accent/30 bg-accent/10 text-accent hover:bg-accent/20 hover:border-accent/50'
+            : HEADER_CAPSULE_INACTIVE_CLS
+      }`}
+      title={`传输中心：${recoverableCount ? `${recoverableCount} 项任务待恢复 · ` : ''}${activeCount > 0 ? `${activeCount} 项任务进行中` : '查看传输队列与历史'}`}
+    >
+      {activeCount > 0 ? (
+        <>
+          <span className="relative flex h-2 w-2">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent opacity-75" />
+            <span className="relative inline-flex rounded-full h-2 w-2 bg-accent" />
+          </span>
+          <IconDownload size={13} />
+          <span className="tabular-nums">
+            传输 ({activeCount} 项{speedText}
+            {overallPct > 0 ? ` · ${overallPct}%` : ''})
+          </span>
+        </>
+      ) : (
+        <>
+          <IconDownload size={13} />
+          <span>传输中心</span>
+          {recoverableCount > 0 && (
+            <span
+              className={`rounded-full px-1.5 font-mono text-2xs ${
+                activeTab === 'transfer' ? 'bg-white/20 text-white' : 'bg-danger text-white'
+              }`}
+            >
+              {recoverableCount}
+            </span>
+          )}
+          {doneCount > 0 && (
+            <span
+              className={`rounded-full px-1.5 py-0.2 font-mono text-2xs ${
+                activeTab === 'transfer' ? 'bg-white/20 text-white' : 'bg-surface-3 text-text-3'
+              }`}
+            >
+              {doneCount}
+            </span>
+          )}
+        </>
+      )}
+    </button>
+  )
+}
+
 export function TitleBar({
   onOpenSettings,
   onOpenTransfer
@@ -42,9 +145,7 @@ export function TitleBar({
   const setActiveTab = useAppStore(s => s.setActiveTab)
   const cloudUserToken = useAppStore(s => s.cloudUserToken)
   const cloudConnStatus = useAppStore(s => s.cloudConnStatus)
-  const progress = useAppStore(s => s.progress)
 
-  const [speed, setSpeed] = useState<{ down: number; up: number }>({ down: 0, up: 0 })
   const [recoverableCount, setRecoverableCount] = useState(0)
   const [updateCourseCount, setUpdateCourseCount] = useState(0)
   useEffect(() => {
@@ -55,42 +156,6 @@ export function TitleBar({
     const unsubscribe = window.api.backup.onChanged(refresh)
     return () => { mounted = false; unsubscribe() }
   }, [stage])
-  useEffect(() => {
-    return window.api.download.onTransferSpeed(s => setSpeed(s))
-  }, [])
-
-  const activeItems = useMemo(
-    () => Object.values(progress).filter(
-      p => (p.state === 'downloading' || p.state === 'pending' || p.state === 'paused') &&
-        !p.taskId.endsWith('_cloud') && !p.taskId.includes('_scan_')
-    ),
-    [progress]
-  )
-  const activeCount = activeItems.length
-
-  const doneCount = useMemo(
-    () => Object.values(progress).filter(
-      p => (p.state === 'done' || p.state === 'skipped') &&
-        !p.taskId.endsWith('_cloud') && !p.taskId.includes('_scan_')
-    ).length,
-    [progress]
-  )
-
-  const overallPct = useMemo(() => {
-    if (activeCount === 0) return 0
-    let totalBytes = 0
-    let receivedBytes = 0
-    for (const item of activeItems) {
-      if (item.total > 0) {
-        totalBytes += item.total
-        receivedBytes += item.received
-      }
-    }
-    if (totalBytes > 0) {
-      return Math.min(99, Math.round((receivedBytes / totalBytes) * 100))
-    }
-    return 0
-  }, [activeItems, activeCount])
 
   const isMac = window.api.platform === 'darwin'
 
@@ -125,8 +190,28 @@ export function TitleBar({
               <span>返回课程</span>
             </button>
             <span className="text-text-4 font-mono text-xs">/</span>
-            <span className="text-xs font-semibold text-text-1">
-              {activeTab === 'library' ? '资源库' : activeTab === 'transfer' ? '📥 传输中心' : activeTab === 'cloudpan' ? '☁️ 交大云盘' : '⚙️ 全局设置'}
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-text-1">
+              {activeTab === 'library' ? (
+                <>
+                  <IconLibrary size={13} />
+                  <span>资源库</span>
+                </>
+              ) : activeTab === 'transfer' ? (
+                <>
+                  <IconDownload size={13} />
+                  <span>传输中心</span>
+                </>
+              ) : activeTab === 'cloudpan' ? (
+                <>
+                  <IconCloud size={13} />
+                  <span>交大云盘</span>
+                </>
+              ) : (
+                <>
+                  <IconSettings size={13} />
+                  <span>全局设置</span>
+                </>
+              )}
             </span>
           </div>
         ) : (
@@ -158,7 +243,7 @@ export function TitleBar({
               activeTab === 'library' ? HEADER_CAPSULE_ACTIVE_CLS : HEADER_CAPSULE_INACTIVE_CLS
             }`}
           >
-            <span aria-hidden="true">▤</span>
+            <IconLibrary size={13} />
             <span>资源库</span>
             {updateCourseCount > 0 && (
               <span
@@ -209,65 +294,24 @@ export function TitleBar({
             ) : cloudUserToken ? (
               <>
                 <span className="inline-block h-2 w-2 rounded-full bg-success" />
-                <span>☁️ 交大云盘</span>
+                <IconCloud size={13} />
+                <span>交大云盘</span>
               </>
             ) : (
               <>
                 <span className="inline-block h-2 w-2 rounded-full bg-surface-4" />
-                <span>☁️ 连接云盘</span>
+                <IconCloud size={13} />
+                <span>连接云盘</span>
               </>
             )}
           </button>
 
-          {/* 全局传输看板胶囊入口 */}
-          <button
-            type="button"
-            onClick={onOpenTransfer}
-            className={`${HEADER_CAPSULE_BASE_CLS} ${
-              activeTab === 'transfer'
-                ? HEADER_CAPSULE_ACTIVE_CLS
-                : activeCount > 0
-                  ? 'border border-accent/30 bg-accent/10 text-accent hover:bg-accent/20 hover:border-accent/50'
-                  : HEADER_CAPSULE_INACTIVE_CLS
-            }`}
-            title={`传输中心：${recoverableCount ? `${recoverableCount} 项任务待恢复 · ` : ''}${activeCount > 0 ? `${activeCount} 项任务进行中` : '查看传输队列与历史'}`}
-          >
-            {activeCount > 0 ? (
-              <>
-                <span className="relative flex h-2 w-2">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent opacity-75" />
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-accent" />
-                </span>
-                <span>
-                  📥 传输 ({activeCount} 项
-                  {speed.down > 1024 ? ` · ↓ ${formatBytes(speed.down)}/s` : ''}
-                  {overallPct > 0 ? ` · ${overallPct}%` : ''})
-                </span>
-              </>
-            ) : (
-              <>
-                <span>📥 传输中心</span>
-                {recoverableCount > 0 && (
-                  <span
-                    className={`rounded-full px-1.5 font-mono text-2xs ${
-                      activeTab === 'transfer' ? 'bg-white/20 text-white' : 'bg-danger text-white'
-                    }`}
-                  >
-                    {recoverableCount}
-                  </span>
-                )}
-                {doneCount > 0 && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.2 font-mono text-2xs ${
-                      activeTab === 'transfer' ? 'bg-white/20 text-white' : 'bg-surface-3 text-text-3'
-                    }`}
-                  >
-                    {doneCount}
-                  </span>
-                )}
-              </>
-            )}
-          </button>
+          {/* 全局传输看板胶囊入口（独立子组件隔离高频重渲染） */}
+          <TransferStatusCapsule
+            activeTab={activeTab}
+            recoverableCount={recoverableCount}
+            onOpenTransfer={onOpenTransfer}
+          />
 
           <UpdateBadge />
 

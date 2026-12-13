@@ -1,66 +1,12 @@
 /**
- * Browser 与 CanvasBrowser 共享的 hooks
+ * 各课程浏览页面共享的下载状态 hooks
  *
- * 抽取云盘连接/断开、缓存 token 验证、下载进度订阅、下载完成检测等
- * 两个页面高度重复的逻辑。
+ * 抽取下载进度订阅、主进程快照恢复以及批次下载完成检测等通用逻辑。
  */
 import { useCallback, useEffect, useRef } from 'react'
 import { useAppStore } from '../store/app'
 import { useShallow } from 'zustand/shallow'
-import { prefetchCloudConnection } from '../services/prefetch'
 import { restoreDownloadSnapshot, computeBatchStats, isRestoredBatchActive, clearRestoredBatchActive } from '../download/progress'
-
-// ─── 云盘连接状态类型 ──────────────────────────────────────────
-
-export type CloudConnState =
-  | { status: 'idle' }
-  | { status: 'connecting' }
-  | { status: 'error'; message: string }
-
-// ─── useCloudConnection ────────────────────────────────────────
-
-/**
- * [2.14] 封装云盘连接/断开操作及连接状态管理。
- * cloudConn 状态已移至 zustand store，跨 tab 共享。
- * 返回 { cloudConn, onConnectCloud, onDisconnectCloud }
- *
- * 云盘连接逻辑提取到 services/prefetch.ts 的 prefetchCloudConnection，
- * 登录后 App.tsx 也会调它自动连接（无需用户手动点按钮）。
- */
-export function useCloudConnection(): {
-  cloudConn: CloudConnState
-  onConnectCloud: () => Promise<void>
-  onDisconnectCloud: () => void
-} {
-  const { setCloudUserToken, setCloudSpaceInfo, cloudConnStatus, cloudConnMessage, setCloudConnStatus } = useAppStore(
-    useShallow(s => ({
-      setCloudUserToken: s.setCloudUserToken,
-      setCloudSpaceInfo: s.setCloudSpaceInfo,
-      cloudConnStatus: s.cloudConnStatus,
-      cloudConnMessage: s.cloudConnMessage,
-      setCloudConnStatus: s.setCloudConnStatus
-    }))
-  )
-
-  const cloudConn: CloudConnState = cloudConnStatus === 'connecting'
-    ? { status: 'connecting' }
-    : cloudConnStatus === 'error'
-      ? { status: 'error', message: cloudConnMessage }
-      : { status: 'idle' }
-
-  const onConnectCloud = useCallback(async (): Promise<void> => {
-    await prefetchCloudConnection()
-  }, [])
-
-  const onDisconnectCloud = useCallback((): void => {
-    setCloudUserToken(null)
-    setCloudSpaceInfo(null)
-    setCloudConnStatus('idle')
-    void window.api.cloudpan.logout()
-  }, [setCloudUserToken, setCloudSpaceInfo, setCloudConnStatus])
-
-  return { cloudConn, onConnectCloud, onDisconnectCloud }
-}
 
 // ─── useDownloadProgressSubscription ───────────────────────────
 
@@ -187,4 +133,26 @@ export function useGlobalDownloadCompletion(): void {
     const body = failed > 0 ? `成功 ${done} 项，失败 ${failed} 项` : `全部 ${done} 项完成`
     window.api.notify('下载完成', body).catch(() => undefined)
   }, [downloading, batchTaskIds, progress, setDownloading])
+}
+
+// ─── useRelogin ───────────────────────────────────────────────
+
+/**
+ * 统一的运行中重新登录入口（不清空正在进行的本地下载任务）：
+ * 将认证状态标记为过期、清空旧扫描错误态并直接切回登录页续期。
+ */
+export function useRelogin(): () => void {
+  const { setAuth, resetScanResults, setStage } = useAppStore(
+    useShallow(s => ({
+      setAuth: s.setAuth,
+      resetScanResults: s.resetScanResults,
+      setStage: s.setStage
+    }))
+  )
+
+  return useCallback(() => {
+    setAuth({ loggedIn: false, expired: true })
+    resetScanResults()
+    setStage('login')
+  }, [setAuth, resetScanResults, setStage])
 }

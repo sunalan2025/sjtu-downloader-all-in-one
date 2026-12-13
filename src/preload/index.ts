@@ -41,7 +41,8 @@ import type {
   PrivateWorkerTunnelConfig,
   PrivateWorkerTaskPayload,
   PrivateWorkerTaskResponse,
-  SshTunnelStatus
+  SshTunnelStatus,
+  SshDeployWorkerResult
 } from '../shared/types'
 
 import pkg from '../../package.json'
@@ -65,10 +66,7 @@ const api = {
     checkSubscription: id => ipcRenderer.invoke('backup:check', id),
     fillMissing: id => ipcRenderer.invoke('backup:fill', id),
     recover: ids => ipcRenderer.invoke('backup:recover', ids),
-    dismissRecovery: ids => ipcRenderer.invoke('backup:dismiss', ids),
     cancelRecovery: ids => ipcRenderer.invoke('backup:cancel-recovery', ids),
-    verifyLocal: () => ipcRenderer.invoke('backup:verify'),
-    openCopy: (resourceId, copyKey) => ipcRenderer.invoke('backup:open-copy', resourceId, copyKey),
     onChanged: cb => subscribe('backup:changed', cb)
   } satisfies BackupApi,
   /** 应用当前版本号（直接从 package.json 读取，与安装包和 GitHub Release 对齐） */
@@ -91,10 +89,13 @@ const api = {
   /** 在系统默认浏览器打开外部 URL（仅限 github.com，防任意 URL 打开） */
   openExternal: (url: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('app:open-external', url),
   /** 在系统资源管理器中打开/高亮指定文件或文件夹 */
-  showInFolder: (fullPath: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('app:show-in-folder', fullPath),
+  showInFolder: (
+    fullPath: string
+  ): Promise<{ ok: boolean; fallbackOpened?: boolean; message?: string; error?: string }> =>
+    ipcRenderer.invoke('app:show-in-folder', fullPath),
   /** 用系统默认关联应用打开指定文件或文件夹 */
   openPath: (fullPath?: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('app:open-path', fullPath),
-  /** 获取系统默认下载目录路径（Downloads） */
+  /** 获取系统默认下载目录路径（Downloads/SJTU课程） */
   getDefaultDownloadsDir: (): Promise<string> => ipcRenderer.invoke('app:get-default-downloads-dir'),
   // ─── 应用内自动更新（asset 取 check-update 缓存；下载到 temp → spawn 安装器 → quit 释放文件锁） ───
   /** 下载当前平台安装包到临时目录（进度经 onUpdateProgress 推送） */
@@ -138,8 +139,6 @@ const api = {
     status: (force?: boolean): Promise<AuthStatus> => ipcRenderer.invoke('auth:status', force),
     /** 登出并清除 sjtu session 的 cookies/localStorage */
     logout: (): Promise<AuthStatus> => ipcRenderer.invoke('auth:logout'),
-    /** 显式清理凭据与会话 */
-    clear: (): Promise<AuthStatus> => ipcRenderer.invoke('auth:clear'),
     /** 将 v.sjtu SPA 写入 localStorage 的 jwt-token 与用户信息传给 main 进程缓存 */
     setJwtToken: (
       token: string | null,
@@ -151,7 +150,9 @@ const api = {
       ipcRenderer.invoke('auth:exchange-code', code),
     /** 调用极客协会验证码识别服务自动识别验证码 */
     solveCaptcha: (dataUrl: string): Promise<{ ok: boolean; code?: string; error?: string }> =>
-      ipcRenderer.invoke('auth:solve-captcha', dataUrl)
+      ipcRenderer.invoke('auth:solve-captcha', dataUrl),
+    /** 订阅主进程异步补全或刷新后的最新认证用户信息 */
+    onUpdated: (cb: (auth: AuthStatus) => void): (() => void) => subscribe('auth:updated', cb)
   },
   vsjtu: {
     /** 分页扫描旁听课程申请列表 */
@@ -183,7 +184,7 @@ const api = {
     cancelAll: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('download:cancel-all'),
     /** 恢复所有任务 */
     resumeAll: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('download:resume-all'),
-    /** 设置并发数；传 0 启用自动并发模式（AIMD） */
+    /** 设置并发数；传 0 使用默认并发 */
     setConcurrency: (n: number): Promise<{ ok: boolean; concurrency: number; auto?: boolean }> =>
       ipcRenderer.invoke('download:set-concurrency', n),
     /** 设置全局下载限速 (KB/s，0 = 不限速) */
@@ -209,16 +210,11 @@ const api = {
     purgeTrash: ((id) => ipcRenderer.invoke('cloudpan:purge-trash', id)) as CloudDriveApi['purgeTrash'],
     operate: ((request) => ipcRenderer.invoke('cloudpan:operate', request)) as CloudDriveApi['operate'],
     queryTasks: ((ids) => ipcRenderer.invoke('cloudpan:query-tasks', ids)) as CloudDriveApi['queryTasks'],
-    downloadEntries: ((entries, targetDir) => ipcRenderer.invoke('cloudpan:download-entries', entries, targetDir)) as CloudDriveApi['downloadEntries'],
+    downloadEntries: ((entries, targetDir, useSubfolder) =>
+      ipcRenderer.invoke('cloudpan:download-entries', entries, targetDir, useSubfolder)) as CloudDriveApi['downloadEntries'],
     /** 获取 main 进程缓存的 USER_TOKEN */
     getCachedToken: (): Promise<string | null> =>
       ipcRenderer.invoke('cloudpan:get-cached-token'),
-    /** [Bug Fix] 启动恢复时把 localStorage 持久化的 token 同步给 main 缓存 */
-    setCachedToken: (token: string | null): Promise<{ ok: boolean }> =>
-      ipcRenderer.invoke('cloudpan:set-cached-token', token),
-    /** [2.2] 验证 main 进程缓存的 USER_TOKEN 是否有效（不再从 renderer 传 token） */
-    validateToken: (): Promise<{ ok: boolean; error?: string }> =>
-      ipcRenderer.invoke('cloudpan:validate-token'),
     /** [2.2] 查询 main 进程缓存的 USER_TOKEN 对应的云盘空间容量信息 */
     spaceInfo: (): Promise<{ ok: boolean; info?: CloudPanSpaceInfo; error?: string }> =>
       ipcRenderer.invoke('cloudpan:space-info'),
@@ -246,9 +242,6 @@ const api = {
     /** 获取交大云盘文件的下载直链 */
     getDownloadUrl: (filePath: string[]): Promise<{ ok: boolean; url?: string; error?: string }> =>
       ipcRenderer.invoke('cloudpan:get-download-url', filePath),
-    /** 下载交大云盘文件到本地并加入传输队列 */
-    downloadFile: (remotePath: string[], targetDir?: string): Promise<{ ok: boolean; taskId?: string; error?: string }> =>
-      ipcRenderer.invoke('cloudpan:download-file', remotePath, targetDir),
     /** 调起本地文件选择框并将选中文件上传到交大云盘 */
     uploadFiles: (targetDirPath: string[], folder?: boolean): Promise<{ ok: boolean; count?: number; error?: string }> =>
       ipcRenderer.invoke('cloudpan:upload-files', targetDirPath, folder),
@@ -526,7 +519,10 @@ const api = {
     ipcRenderer.invoke('ssh-tunnel:stop'),
   /** 获取当前 SSH 隧道运行状态 */
   getSshTunnelStatus: (): Promise<SshTunnelStatus> =>
-    ipcRenderer.invoke('ssh-tunnel:status')
+    ipcRenderer.invoke('ssh-tunnel:status'),
+  /** 通过 SSH 一键在远端校内主机部署并拉起加速节点 */
+  deployWorkerViaSsh: (config: PrivateWorkerTunnelConfig): Promise<SshDeployWorkerResult> =>
+    ipcRenderer.invoke('ssh-worker:deploy', config)
 }
 
 

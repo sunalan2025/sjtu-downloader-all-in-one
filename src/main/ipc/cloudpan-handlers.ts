@@ -14,8 +14,8 @@ import {
 import { operateCloudEntries, queryCloudTasks } from '../cloudpan/operations'
 import type { CloudOperationRequest } from '../../shared/cloud-drive'
 import { listCloudTrash, mutateCloudTrash } from '../cloudpan/trash'
-import { downloadCloudFile, downloadCloudEntries, uploadCloudFiles, openCloudInBrowser } from '../cloudpan-transfer'
-import { saveSessionStore, loadSessionStoreRaw } from '../auth'
+import { downloadCloudEntries, uploadCloudFiles, openCloudInBrowser } from '../cloudpan-transfer'
+import { saveSessionStore, loadSessionStoreRaw, snapshotSjtuSessionCookies } from '../auth'
 import { sjtuSession } from '../session'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 
@@ -48,7 +48,9 @@ export function registerCloudPanHandlers(): void {
       return { ok: false, error: err instanceof Error ? err.message : '查询失败' }
     }
   })
-  handle('cloudpan:download-entries', (_event, entries, targetDir) => downloadCloudEntries(entries, targetDir))
+  handle('cloudpan:download-entries', (_event, entries, targetDir, useSubfolder) =>
+    downloadCloudEntries(entries, targetDir, useSubfolder)
+  )
   handle('cloudpan:list-trash', async (_event, page = 1) => {
     const token = getCachedUserToken()
     if (!token) return { ok: false, error: '未登录云盘' }
@@ -70,18 +72,6 @@ export function registerCloudPanHandlers(): void {
       }
     })
   handle('cloudpan:get-cached-token', () => getCachedUserToken())
-
-  handle('cloudpan:set-cached-token', (_e, token: string | null) => {
-    setCachedUserToken(token)
-    saveSessionStore({ cloudUserToken: token ?? '' })
-    return { ok: true }
-  })
-
-  handle('cloudpan:validate-token', async () => {
-    const userToken = getCachedUserToken()
-    if (!userToken) return { ok: false, error: '未登录云盘' }
-    return validateUserToken(userToken)
-  })
 
   handle('cloudpan:space-info', async () => {
     const userToken = getCachedUserToken()
@@ -153,10 +143,6 @@ export function registerCloudPanHandlers(): void {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : '获取下载链接失败' }
     }
-  })
-
-  handle('cloudpan:download-file', async (_e, remotePath: string[], targetDir?: string) => {
-    return downloadCloudFile(remotePath, targetDir)
   })
 
   handle('cloudpan:upload-files', async (_e, targetDirPath: string[] = [], folder = false) => {
@@ -243,6 +229,7 @@ export function registerCloudPanHandlers(): void {
           if (ut) {
             setCachedUserToken(ut.value)
             saveSessionStore({ cloudUserToken: ut.value })
+            void snapshotSjtuSessionCookies(ses).catch(() => {})
             return { ok: true, userToken: ut.value }
           }
         }

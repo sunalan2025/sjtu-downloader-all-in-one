@@ -9,7 +9,7 @@
  * cloudConnStatus 为 error，由用户在页面手动重试，不弹通知打扰。
  *
  * 同时被各页面组件复用以去重：CanvasBrowser.loadCourses / CnmoocBrowser.runScan /
- * useCloudConnection.onConnectCloud 内部调这些函数，避免逻辑重复。
+ * 云盘连接按钮均复用这些函数，避免逻辑重复。
  */
 import { useAppStore } from '../store/app'
 
@@ -71,7 +71,7 @@ export async function prefetchCnmoocCourses(): Promise<void> {
 
 /** 自动连接云盘：directLogin（隐式 SSO，复用 jAccount 会话）→ setCloudUserToken +
  *  setCloudConnStatus('idle'/'error') + 拉取 spaceInfo。失败置 error，用户可手动重连。
- *  提取自 useCloudConnection.onConnectCloud，供 hook 与 App.tsx 登录预加载共用。 */
+ *  供 App.tsx 登录后预加载与云盘页面/设置页手动重连共用。 */
 export async function prefetchCloudConnection(): Promise<void> {
   const store = useAppStore.getState()
   store.setCloudConnStatus('connecting')

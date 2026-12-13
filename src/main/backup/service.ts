@@ -1,4 +1,4 @@
-import { app, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
 import { realpath, stat, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import type {
@@ -27,6 +27,7 @@ import { getMainWindow, getIsQuitting } from '../window'
 import { getCachedUserToken } from '../cloudpan'
 import { getWorkerAuthToken } from '../credentials'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR, setIpcGuardWindowGetter } from '../utils/ipc-guard'
+import { getDefaultLocalDownloadsDir } from '../utils/paths'
 setIpcGuardWindowGetter(getMainWindow)
 import { startDownloadBatch } from '../ipc/download-handlers'
 import {
@@ -38,6 +39,7 @@ import {
   pausedCloudIds,
   tasks,
   cloudTasks,
+  cloudPausedStates,
   conflictStrategyByTask,
   workerConfigByTask
 } from '../download-engine/shared'
@@ -262,19 +264,62 @@ async function recoverOne(task: BackupTask): Promise<BackupResult> {
       await refresh()
       return await dispatchWorkerBatch([spec], options)
     }
-    await refresh()
     if (task.backend === 'cloud') {
       const token = getCachedUserToken()
-      if (!token) throw Error('请先连接交大云盘，上传将从头重新开始')
+      if (!token) throw Error('请先连接交大云盘，再恢复云盘上传任务')
+
+      let preservedSession = task.uploadSession
+      let resumeNotice = preservedSession ? '已恢复云盘任务，将尝试从分片断点继续上传' : '已恢复任务，将重新上传云盘'
+
+      if (spec.localSourcePath) {
+        let fileInfo: Awaited<ReturnType<typeof stat>>
+        try {
+          fileInfo = await stat(spec.localSourcePath)
+        } catch {
+          throw Error('原本地文件已移动或删除，无法继续上传')
+        }
+        assertOwner()
+        if (!fileInfo.isFile()) throw Error('原本地路径不是有效文件，无法继续上传')
+        if (preservedSession && task.sourceFileFingerprint) {
+          const sameFile =
+            fileInfo.size === task.sourceFileFingerprint.size &&
+            Math.abs(fileInfo.mtimeMs - task.sourceFileFingerprint.mtimeMs) < 1000
+          if (!sameFile) {
+            preservedSession = undefined
+            task.uploadSession = undefined
+            task.sourceFileFingerprint = { size: fileInfo.size, mtimeMs: fileInfo.mtimeMs }
+            resumeNotice = '检测到本地文件已更新，将从头重新上传至交大云盘'
+          }
+        }
+      } else {
+        await refresh()
+      }
+
       spec = { ...spec, cloudUserToken: token, cloudDestRoot: options.cloudDestRoot ?? spec.cloudDestRoot }
       persistDownloadBatch([{ spec, backend: 'cloud', options }])
+      if (preservedSession) {
+        const persisted = store().data.tasks[task.id]
+        if (persisted) persisted.uploadSession = preservedSession
+        cloudPausedStates?.set(taskId, preservedSession)
+      }
       pendingCloud.push(spec)
       pendingCloudIds.add(taskId)
       if (options.conflictStrategy) conflictStrategyByTask.set(taskId, options.conflictStrategy)
       registerTaskMeta(taskId, spec)
-      emitProgress({ taskId, state: 'pending', received: 0, total: 0, message: '已恢复任务，将重新上传云盘' })
+      emitProgress({
+        taskId,
+        state: 'pending',
+        received: preservedSession ? preservedSession.bytesReceived : 0,
+        total: task.progress.total,
+        storageMode: 'cloudpan',
+        transferKind: spec.source === 'cloudpan-upload' ? 'manual-upload' : 'cloud-stream',
+        canPause: true,
+        resumeMode: 'cos-multipart',
+        message: resumeNotice
+      })
       cloudScheduleNext()
     } else {
+      await refresh()
       if (
         !task.filePath ||
         !task.partPath ||
@@ -428,7 +473,7 @@ export function initializeBackupService(): void {
       throw Error('请选择要订阅的资源类型')
     if (input.course.source === 'audited' && !input.selection.videos) throw Error('旁听课程仅提供视频订阅')
     const options = input.options && { ...input.options }
-    if (options && options.mode !== 'cloud' && !options.localDestRoot) options.localDestRoot = app.getPath('downloads')
+    if (options && options.mode !== 'cloud' && !options.localDestRoot) options.localDestRoot = getDefaultLocalDownloadsDir()
     if (
       !options ||
       !['local', 'cloud', 'both'].includes(options.mode || '') ||
@@ -510,18 +555,6 @@ export function initializeBackupService(): void {
     if (errors.length) return { ok: false, count, error: `已恢复 ${count} 项，${errors.length} 项未完成：${errors[0]}` }
     return { ok: true, count }
   })
-  handle('dismiss', ids => {
-    for (const id of checkedStrings(ids)) {
-      const task = catalog.data.tasks[id]
-      if (!task || task.owner !== currentBackupOwner() || isLive(task.spec.taskId)) continue
-      task.progress.state = 'cancelled'
-      task.recovered = false
-    }
-    catalog.markDirty()
-    catalog.flush()
-    notifyBackupChanged()
-    return { ok: true }
-  })
   handle('cancel-recovery', async ids => {
     let count = 0
     for (const id of checkedStrings(ids)) {
@@ -546,15 +579,6 @@ export function initializeBackupService(): void {
     catalog.flush()
     notifyBackupChanged()
     return { ok: true, count }
-  })
-  handle('verify', async () => ({ ok: true, count: await verifyCopies(backupSnapshot().resources) }))
-  handle('open-copy', async (resourceId, copyKey) => {
-    const resource = catalog.data.resources[resourceId]
-    const copy = resource?.owner === currentBackupOwner() ? resource.copies.find(c => c.key === copyKey) : undefined
-    if (!copy?.filePath || copy.backend !== 'local') throw Error('此副本不在本机，请在云盘或远端服务器查看')
-    await stat(copy.filePath)
-    shell.showItemInFolder(copy.filePath)
-    return { ok: true }
   })
   const startupOwners = new Set<string>()
   timer = setInterval(() => {

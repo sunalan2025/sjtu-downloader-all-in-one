@@ -2,7 +2,7 @@
 //
 // mainWindow / isQuitting / tray 是跨模块共享状态：
 // - mainWindow 被 emitProgress / emitUpdate / canvas/cnmooc emitter / window:* IPC 读取（getMainWindow）
-// - isQuitting 被调度器 / AIMD / cleanup / IPC 读写（getIsQuitting / setIsQuitting）
+// - isQuitting 被调度器 / cleanup / IPC 读写（getIsQuitting / setIsQuitting）
 // - tray 仅本模块内部用（createTray / destroyTray）
 //
 // 依赖 auth（托盘菜单显示账号）+ concurrency（托盘菜单显示速度）。
@@ -254,7 +254,7 @@ export function createTray(): void {
   tray.on('right-click', () => {
     if (!tray) return
     const menu = Menu.buildFromTemplate([
-      { label: `账号：${getAccountName() ?? '未登录'}${getStudentId() ? ` (${getStudentId()})` : ''}`, enabled: false },
+      { label: `账号：${getAccountName() ?? (getStudentId() ? '当前已登录' : '未登录')}`, enabled: false },
       { label: `↓ ${formatBytes(getSpeedEma().down)}/s   ↑ ${formatBytes(getSpeedEma().up)}/s`, enabled: false },
       { type: 'separator' },
       { label: '显示主窗口', click: () => showMainWindow() },

@@ -5,10 +5,10 @@
  * 1. 验证调用来源是否来自顶层 Frame（禁止嵌套 iframe / webview 跨上下文越权）；
  * 2. 校验 Frame URL 是否属于合法受信任的本地资源 (file://) 或本地开发服务器 (ELECTRON_RENDERER_URL)；
  * 3. 当窗口实例存在时，断言 sender 必须与 BrowserWindow.webContents 严格匹配；
- * 4. 提供统一的标准拦截错误提示与高阶包装器，消除各业务模块各自为战的 DRY 重复实现。
+ * 4. 提供统一的标准拦截错误提示，消除各业务模块各自为战的 DRY 重复实现。
  */
 
-import { ipcMain, type IpcMainInvokeEvent } from 'electron'
+import type { IpcMainInvokeEvent } from 'electron'
 
 export const DEFAULT_UNTRUSTED_IPC_ERROR = '安全拦截：拒绝来自未受信任来源的高权限系统调用'
 
@@ -65,24 +65,4 @@ export function validateIpcSender(event: IpcMainInvokeEvent): boolean {
   }
 
   return false
-}
-
-/**
- * 统一 IPC 通道注册工具（自动挂载安全来源断言）
- */
-export function registerGuardedHandler<T = unknown>(
-  channel: string,
-  handler: (event: IpcMainInvokeEvent, ...args: any[]) => Promise<T> | T,
-  options?: { throwOnInvalid?: boolean; customError?: string }
-): void {
-  ipcMain.handle(channel, async (event, ...args: any[]) => {
-    if (!validateIpcSender(event)) {
-      const msg = options?.customError || DEFAULT_UNTRUSTED_IPC_ERROR
-      if (options?.throwOnInvalid) {
-        throw new Error(msg)
-      }
-      return { ok: false, error: msg }
-    }
-    return handler(event, ...args)
-  })
 }

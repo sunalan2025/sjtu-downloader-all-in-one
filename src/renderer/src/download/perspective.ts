@@ -10,7 +10,6 @@
  * 真正控制音频的 videoQualityOption 只有设置页/向导能改，两条链路从未接通。
  * 本函数是唯一的桥：任何机位选择 UI 都经它同步全局画质偏好。
  */
-import type { VideoQualityOption } from '@shared/types'
 import { useAppStore } from '../store/app'
 import type { VideoPerspective } from '../components/FloatingCommandIsland'
 
@@ -36,7 +35,3 @@ export function applyVideoPerspectivePreference(p: VideoPerspectiveChoice): void
   }
 }
 
-/** 画质选项到机位语义的反向映射：audio_only → 'audio'，其余 → undefined（非机位语义） */
-export function qualityToPerspective(q: VideoQualityOption): VideoPerspective | undefined {
-  return q === 'audio_only' ? 'audio' : undefined
-}

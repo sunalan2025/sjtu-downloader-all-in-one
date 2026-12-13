@@ -55,12 +55,12 @@ module.exports = {
           '100%': { transform: 'translateX(100%)' }
         },
         fadeIn: {
-          '0%': { opacity: '0', transform: 'translateY(8px)' },
-          '100%': { opacity: '1', transform: 'translateY(0)' }
+          '0%': { opacity: '0', translate: '0 8px' },
+          '100%': { opacity: '1', translate: '0 0' }
         },
         fadeInUp: {
-          '0%': { opacity: '0', transform: 'translateY(16px)' },
-          '100%': { opacity: '1', transform: 'translateY(0)' }
+          '0%': { opacity: '0', translate: '0 16px' },
+          '100%': { opacity: '1', translate: '0 0' }
         },
         pulse: {
           '0%, 100%': { opacity: '1' },

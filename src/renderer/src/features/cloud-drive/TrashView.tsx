@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import type { CloudTrashItem } from '@shared/cloud-drive'
 import { formatBytes, formatDate } from '@shared/utils'
-import { Button, Dialog, EmptyState, Page, PageHeader, Toolbar } from '../../components/ui'
+import { Button, Dialog, EmptyState, Page, Toolbar } from '../../components/ui'
 import { NetdiskViewModeSwitch } from '../../components/DownloadUI'
+import { Toast } from '../../components/Toast'
+import { FloatingDock } from '../../components/FloatingDock'
+import { IconArrowLeft } from '../../components/Icons'
+import { useToast } from '../../hooks/useToast'
 import { SelectionSurface } from '../file-manager/SelectionSurface'
 import { FileIcon } from './FileViews'
 
@@ -45,14 +49,14 @@ export function TrashView({
     }
   }
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null)
-  const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
+  const { toast, showToast, hideToast } = useToast(4000)
   const lock = useRef(false)
 
   // 读取回收站列表
   useEffect(() => {
     let cancelled = false
     setLoading(true)
-    setNotice(null)
+    hideToast()
     setSelected(new Set())
     void window.api.cloudpan
       .listTrash(page)
@@ -67,7 +71,7 @@ export function TrashView({
         setTotal(res.data.totalNum)
       })
       .catch(err => {
-        if (!cancelled) setNotice({ error: true, text: err instanceof Error ? err.message : '读取失败' })
+        if (!cancelled) showToast(err instanceof Error ? err.message : '读取失败', 'error', 5000)
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -75,7 +79,7 @@ export function TrashView({
     return () => {
       cancelled = true
     }
-  }, [page, revision])
+  }, [page, revision, hideToast, showToast])
 
   // 回收站列表项
   const filteredItems = items
@@ -96,18 +100,18 @@ export function TrashView({
     if (!targets.length || lock.current) return
     lock.current = true
     setBusy(true)
-    setNotice(null)
+    hideToast()
     try {
       const results = await Promise.allSettled(targets.map(it => window.api.cloudpan.restoreTrash(it.id)))
       const succeeded = results.filter(r => r.status === 'fulfilled' && r.value.ok).length
       const failed = targets.length - succeeded
       const msg = `已恢复 ${succeeded} 个项目${failed > 0 ? `（${failed} 项失败）` : ''}`
-      setNotice({ text: msg, error: failed > 0 && succeeded === 0 })
+      showToast(msg, failed > 0 && succeeded === 0 ? 'error' : 'success')
       onChanged?.(msg)
       setSelected(new Set())
       setRevision(r => r + 1)
     } catch (err) {
-      setNotice({ error: true, text: err instanceof Error ? err.message : '还原操作失败' })
+      showToast(err instanceof Error ? err.message : '还原操作失败', 'error', 5000)
     } finally {
       lock.current = false
       setBusy(false)
@@ -119,19 +123,19 @@ export function TrashView({
     if (!targets.length || lock.current) return
     lock.current = true
     setBusy(true)
-    setNotice(null)
+    hideToast()
     setConfirmAction(null)
     try {
       const results = await Promise.allSettled(targets.map(it => window.api.cloudpan.purgeTrash(it.id)))
       const succeeded = results.filter(r => r.status === 'fulfilled' && r.value.ok).length
       const failed = targets.length - succeeded
       const msg = `已永久删除 ${succeeded} 个项目${failed > 0 ? `（${failed} 项失败）` : ''}`
-      setNotice({ text: msg, error: failed > 0 && succeeded === 0 })
+      showToast(msg, failed > 0 && succeeded === 0 ? 'error' : 'success')
       onChanged?.(msg)
       setSelected(new Set())
       setRevision(r => r + 1)
     } catch (err) {
-      setNotice({ error: true, text: err instanceof Error ? err.message : '彻底删除失败' })
+      showToast(err instanceof Error ? err.message : '彻底删除失败', 'error', 5000)
     } finally {
       lock.current = false
       setBusy(false)
@@ -143,18 +147,18 @@ export function TrashView({
     if (!items.length || lock.current) return
     lock.current = true
     setBusy(true)
-    setNotice(null)
+    hideToast()
     setConfirmAction(null)
     try {
       const results = await Promise.allSettled(items.map(it => window.api.cloudpan.purgeTrash(it.id)))
       const succeeded = results.filter(r => r.status === 'fulfilled' && r.value.ok).length
       const msg = `已清空当前 ${succeeded} 个回收站项目`
-      setNotice({ text: msg })
+      showToast(msg, 'success')
       onChanged?.(msg)
       setSelected(new Set())
       setRevision(r => r + 1)
     } catch (err) {
-      setNotice({ error: true, text: err instanceof Error ? err.message : '清空回收站失败' })
+      showToast(err instanceof Error ? err.message : '清空回收站失败', 'error', 5000)
     } finally {
       lock.current = false
       setBusy(false)
@@ -166,17 +170,17 @@ export function TrashView({
     if (lock.current) return
     lock.current = true
     setBusy(true)
-    setNotice(null)
+    hideToast()
     setConfirmAction(null)
     try {
       const res = await window.api.cloudpan.restoreTrash(item.id)
       if (!res.ok) throw new Error(res.error || '还原失败')
       const msg = `已恢复「${item.name}」`
-      setNotice({ text: msg })
+      showToast(msg, 'success')
       onChanged?.(msg)
       setRevision(r => r + 1)
     } catch (err) {
-      setNotice({ error: true, text: err instanceof Error ? err.message : '还原失败' })
+      showToast(err instanceof Error ? err.message : '还原失败', 'error', 5000)
     } finally {
       lock.current = false
       setBusy(false)
@@ -219,33 +223,28 @@ export function TrashView({
 
   return (
     <Page tabIndex={0} onKeyDown={onKeyDown}>
-      {/* 第 1 行：回收站全局页头 */}
-      <PageHeader
-        title="回收站"
-        description="被删除的项目保留在此，原路径不存在时将恢复至根目录"
-        actions={
+      {/* 单行 Finder 导航与操作工具栏 */}
+      <Toolbar className="flex-nowrap justify-between gap-2 px-4 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Button disabled={busy} onClick={onBack} title="返回我的文件列表" className="!h-8 !px-2.5 !text-xs inline-flex items-center gap-1.5">
+            <IconArrowLeft size={14} />
+            <span>返回我的文件</span>
+          </Button>
+          <span className="text-text-4 text-xs">›</span>
+          <span className="text-xs font-semibold text-text-1">回收站</span>
+          <span className="hidden text-2xs text-text-3 md:inline">· 原路径不存在时将恢复至根目录</span>
+        </div>
+
+        <div className="ml-3 flex shrink-0 items-center gap-2">
           <Button
             variant="danger"
             disabled={busy || loading || !items.length}
             onClick={() => setConfirmAction({ type: 'purge-all' })}
             title="彻底清空回收站中所有文件"
+            className="!h-8 !px-2.5 !text-xs"
           >
             清空回收站
           </Button>
-        }
-      />
-
-      {/* 第 2 行：浏览与控制工具栏 */}
-      <Toolbar className="justify-between">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <Button disabled={busy} onClick={onBack} title="返回我的文件列表">
-            ← 返回我的文件
-          </Button>
-          <span className="text-text-4 font-mono text-xs">/</span>
-          <span className="text-xs font-semibold text-text-1">回收站</span>
-        </div>
-
-        <div className="ml-3 flex shrink-0 items-center gap-2">
           <NetdiskViewModeSwitch
             mode={mode}
             modes={['grid', 'list']}
@@ -253,74 +252,6 @@ export function TrashView({
           />
         </div>
       </Toolbar>
-
-      {/* 第 3 行：条件浮现批量操作栏（平滑折叠展开动效） */}
-      <div
-        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-in-out ${
-          selected.size > 0 ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
-        }`}
-      >
-        <div className="overflow-hidden">
-          <Toolbar className="border-b border-accent/20 bg-accent/5 justify-between">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <label className="mr-1 flex items-center gap-1.5 text-xs font-medium text-text-1 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  className="h-4 w-4 rounded accent-accent cursor-pointer"
-                  checked={allSelected}
-                  disabled={!filteredItems.length}
-                  onChange={toggleAll}
-                />
-                全选
-              </label>
-              <Button
-                variant="primary"
-                disabled={busy}
-                onClick={() => void handleBatchRestore()}
-                title="将所选文件还原至原路径"
-              >
-                还原已选 ({selected.size})
-              </Button>
-              <Button
-                variant="danger"
-                disabled={busy}
-                onClick={() => {
-                  const targets = filteredItems.filter(it => selected.has(it.id))
-                  setConfirmAction({ type: 'purge-selected', items: targets })
-                }}
-                title="彻底删除所选文件，无法恢复"
-              >
-                永久删除 ({selected.size})
-              </Button>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                onClick={() => setSelected(new Set())}
-                title="取消选择 (Esc)"
-                className="text-text-3 hover:text-text-1"
-              >
-                ✕ 取消选择
-              </Button>
-            </div>
-          </Toolbar>
-        </div>
-      </div>
-
-      {/* 提示消息浮条 */}
-      {notice && (
-        <div
-          className={`mx-4 mt-3 flex shrink-0 items-start gap-3 rounded-lg border border-bd p-3 text-xs ${
-            notice.error ? 'bg-danger-bg text-danger' : 'bg-surface-2 text-text-2'
-          }`}
-          role={notice.error ? 'alert' : 'status'}
-        >
-          <p className="min-w-0 flex-1 whitespace-pre-wrap break-words">{notice.text}</p>
-          <button aria-label="关闭提示" onClick={() => setNotice(null)} className="cursor-pointer hover:text-text-1">
-            ✕
-          </button>
-        </div>
-      )}
 
       {/* 通用文件管理器画布：SelectionSurface 承载拖拽框选与多选 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -340,7 +271,7 @@ export function TrashView({
           items={filteredItems.map(item => ({ id: item.id, selected: selected.has(item.id), directory: item.type === 'dir' }))}
           onSelectionChange={next => setSelected(next)}
           onOpen={handleItemOpen}
-          className={`min-h-0 flex-1 overflow-auto ${mode === 'grid' ? 'ui-content' : 'pb-6'}`}
+          className={`min-h-0 flex-1 overflow-auto ${mode === 'grid' ? 'ui-content pb-24' : 'pb-24'}`}
         >
           {loading ? (
             <EmptyState title="正在读取回收站…">正在拉取已删除文件列表，请稍候。</EmptyState>
@@ -370,6 +301,7 @@ export function TrashView({
                     aria-label={`选择 ${item.name}`}
                     checked={selected.has(item.id)}
                     onClick={e => e.stopPropagation()}
+                    onDoubleClick={e => e.stopPropagation()}
                     onChange={() => {
                       const next = new Set(selected)
                       if (next.has(item.id)) next.delete(item.id)
@@ -412,6 +344,7 @@ export function TrashView({
                     aria-label={`选择 ${item.name}`}
                     checked={selected.has(item.id)}
                     onClick={e => e.stopPropagation()}
+                    onDoubleClick={e => e.stopPropagation()}
                     onChange={() => {
                       const next = new Set(selected)
                       if (next.has(item.id)) next.delete(item.id)
@@ -570,6 +503,54 @@ export function TrashView({
           </div>
         </Dialog>
       )}
+      <FloatingDock
+        open={selected.size > 0}
+        role="toolbar"
+        ariaLabel="回收站已选项目批量操作"
+        testId="trash-selection-bar"
+        surfaceClassName="bg-surface-1/95 backdrop-blur-xl border border-bd shadow-2xl shadow-black/20 dark:shadow-[0_20px_50px_rgba(0,0,0,0.5)] rounded-2xl px-3 py-1.5 flex flex-nowrap items-center gap-1.5 select-none whitespace-nowrap"
+      >
+        <label className="flex shrink-0 items-center gap-1.5 text-xs font-semibold text-accent cursor-pointer pr-2 border-r border-bd whitespace-nowrap">
+          <input
+            type="checkbox"
+            className="h-4 w-4 rounded accent-accent cursor-pointer"
+            checked={allSelected}
+            disabled={!filteredItems.length}
+            onChange={toggleAll}
+          />
+          <span>已选 {selected.size} 项</span>
+        </label>
+        <Button
+          variant="primary"
+          className="shrink-0 whitespace-nowrap"
+          disabled={busy}
+          onClick={() => void handleBatchRestore()}
+          title="将所选文件还原至原路径"
+        >
+          还原已选 ({selected.size})
+        </Button>
+        <Button
+          variant="danger"
+          className="shrink-0 whitespace-nowrap"
+          disabled={busy}
+          onClick={() => {
+            const targets = filteredItems.filter(it => selected.has(it.id))
+            setConfirmAction({ type: 'purge-selected', items: targets })
+          }}
+          title="彻底删除所选文件，无法恢复"
+        >
+          永久删除 ({selected.size})
+        </Button>
+        <Button
+          onClick={() => setSelected(new Set())}
+          title="取消选择 (Esc)"
+          aria-label="取消选择"
+          className="shrink-0 text-text-3 hover:text-text-1"
+        >
+          ✕
+        </Button>
+      </FloatingDock>
+      <Toast toast={toast} position={selected.size > 0 ? 'bottom-raised' : 'bottom-center'} onClose={hideToast} />
     </Page>
   )
 }

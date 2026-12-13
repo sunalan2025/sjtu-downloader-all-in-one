@@ -32,8 +32,9 @@ export interface CloudDriveApi {
   queryTasks: (ids: string[]) => Promise<{ ok: boolean; results?: CloudTaskResult[]; error?: string }>
   downloadEntries: (
     entries: CloudEntry[],
-    targetDir?: string
-  ) => Promise<{ ok: boolean; count?: number; errors?: string[]; error?: string }>
+    targetDir?: string,
+    useSubfolder?: boolean
+  ) => Promise<{ ok: boolean; count?: number; targetDir?: string; errors?: string[]; error?: string }>
 }
 export interface CloudTrashItem {
   id: string

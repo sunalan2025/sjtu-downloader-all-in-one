@@ -14,6 +14,7 @@ import type Electron from 'electron'
 import { sanitizeForLog } from './safe-fetch'
 import type { PrivateWorkerConfig } from '../../shared/types'
 import { wrapWorkerProxyUrl } from '../private-worker'
+import { globalSpeedLimiter } from '../../shared/utils'
 
 /** 跟踪所有活跃的 ffmpeg 子进程，退出时 kill 防止残留 */
 const activeFfmpegProcesses = new Set<ChildProcess>()
@@ -363,9 +364,11 @@ function fetchSegment(
   return new Promise((resolve, reject) => {
     let activeReq: any = null
     let activeTimer: NodeJS.Timeout | null = null
+    let throttleTimer: NodeJS.Timeout | null = null
 
     const onAbort = () => {
       if (activeTimer) clearTimeout(activeTimer)
+      if (throttleTimer) { clearTimeout(throttleTimer); throttleTimer = null }
       if (activeReq) {
         try { activeReq.destroy(new Error('AbortError')) } catch { /* ignore */ }
       }
@@ -381,6 +384,7 @@ function fetchSegment(
         signal.removeEventListener('abort', onAbort)
       }
       if (activeTimer) clearTimeout(activeTimer)
+      if (throttleTimer) { clearTimeout(throttleTimer); throttleTimer = null }
     }
 
     const attempt = (retryCount: number): void => {
@@ -432,6 +436,16 @@ function fetchSegment(
             }
             chunks.push(c)
             totalLen += c.length
+            const delay = globalSpeedLimiter.acquireDelay(c.length)
+            if (delay > 0 && !throttleTimer) {
+              try { resp.pause() } catch { /* ignore */ }
+              throttleTimer = setTimeout(() => {
+                throttleTimer = null
+                if (!signal?.aborted && !resp.destroyed) {
+                  try { resp.resume() } catch { /* ignore */ }
+                }
+              }, delay)
+            }
           })
           resp.on('end', () => {
             if (signal?.aborted) {

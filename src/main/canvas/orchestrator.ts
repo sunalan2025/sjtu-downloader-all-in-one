@@ -27,7 +27,6 @@ import {
   fetchPageBody,
   extractVideoIframes,
   extractVshareLinks,
-  fetchFileMeta,
   sanitizeFsName
 } from './api'
 import {
@@ -195,16 +194,6 @@ export function registerCanvasHandlers(): void {
       return { ok: true, specs }
     }
   )
-
-  // ─── 获取单个 Canvas 文件 meta（用于 lazy resolution） ───
-  handle('canvas:file-meta', async (_e, fileId: number) => {
-    try {
-      const meta = await fetchFileMeta(getSession(), fileId)
-      return { ok: true, meta }
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
-    }
-  })
 
   // ─── 课堂视频扫描 ───
   handle('canvas:class-video-scan', (_e, courseId: number) => scanCanvasClassVideos(courseId))

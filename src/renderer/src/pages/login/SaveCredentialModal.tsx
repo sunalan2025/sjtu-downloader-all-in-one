@@ -1,11 +1,12 @@
-import React from 'react'
+import { useRef } from 'react'
+import { usePresenceTransition } from '../../components/FloatingDock'
 
 export interface SaveCredentialModalProps {
   pendingSaveCred: {
     username: string
     password: string
     defaultLabel?: string
-  }
+  } | null
   customLabel: string
   setCustomLabel: (v: string) => void
   isSavingCred: boolean
@@ -21,9 +22,26 @@ export function SaveCredentialModal({
   onConfirm,
   onSkip
 }: SaveCredentialModalProps) {
+  const isOpen = Boolean(pendingSaveCred)
+  const { rendered, visible } = usePresenceTransition(isOpen, 240)
+  const lastCredRef = useRef(pendingSaveCred)
+  if (pendingSaveCred) lastCredRef.current = pendingSaveCred
+
+  const cred = pendingSaveCred ?? lastCredRef.current
+  if (!rendered || !cred) return null
+
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-sm rounded-2xl border border-bd bg-surface-1 p-6 shadow-2xl space-y-4">
+    <div
+      className={`ui-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm ${
+        visible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+      }`}
+    >
+      <div
+        data-state={visible ? 'open' : 'closed'}
+        className={`ui-modal-card w-full max-w-sm rounded-2xl border border-bd bg-surface-1 p-6 shadow-2xl space-y-4 ${
+          visible ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-lg text-accent">
             🔐
@@ -37,7 +55,7 @@ export function SaveCredentialModal({
         <div className="rounded-xl border border-bd bg-surface-2 p-3 space-y-1.5">
           <div className="flex items-center justify-between text-xs">
             <span className="text-text-3">登录账号</span>
-            <span className="font-mono font-medium text-text-1">{pendingSaveCred.username}</span>
+            <span className="font-mono font-medium text-text-1">{cred.username}</span>
           </div>
           <div className="flex items-center justify-between text-xs">
             <span className="text-text-3">密码保护</span>

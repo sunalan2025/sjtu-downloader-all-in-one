@@ -3,8 +3,6 @@ import type {
   VideoPerspective
 } from '@shared/types'
 
-export type SettingsNav = 'general' | 'storage' | 'media' | 'network' | 'account' | 'about'
-
 export interface SettingsProps {
   onLogout?: () => void
   initialNav?: string

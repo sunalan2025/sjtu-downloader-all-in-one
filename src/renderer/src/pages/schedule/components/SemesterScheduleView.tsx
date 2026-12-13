@@ -144,7 +144,9 @@ export function SemesterScheduleView({
             <span className="text-xs text-text-3">
               {isCurrentMode
                 ? `项 (${ddlSubmittedCount} 项已交)`
-                : currentJiaowuResult?.studentId || '教务认证'}
+                : currentJiaowuResult?.studentName
+                  ? '教务已同步'
+                  : '教务认证'}
             </span>
           </div>
         </div>

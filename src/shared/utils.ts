@@ -18,6 +18,65 @@ export function sanitizeFsName(name: string): string {
 /** 默认命名模板 */
 export const DEFAULT_NAMING_TEMPLATE = APP_DEFAULTS.defaultNamingTemplate
 
+/** 默认本地下载子目录（位于系统「下载」目录下） */
+export const DEFAULT_LOCAL_SUBDIR = 'SJTU课程'
+
+/** 交大云盘下载默认归档子目录（位于本地保存根目录下） */
+export const CLOUDPAN_DOWNLOAD_SUBDIR = '交大云盘'
+
+/** 命名模板内置预设列表（设置页与校验共享唯一真相） */
+export const NAMING_TEMPLATE_PRESETS = [
+  '{term}/{course}/{category}/{fileName}',
+  '{course}/{category}/{fileName}',
+  '{course}/{fileName}'
+] as const
+
+/** 判断字符串是否为跨平台合法绝对本地路径（不依赖 node:path，供主进程与渲染进程共享） */
+export function isAbsoluteLocalPath(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.includes('\0')) return false
+  return /^[a-zA-Z]:[\\/]/.test(trimmed) || /^\\\\[^\\]+\\[^\\]+/.test(trimmed) || /^\//.test(trimmed)
+}
+
+/** 清洗本地保存根目录偏好：合法绝对路径原样保留，空值或遗留相对路径（如旧版 'SJTU课程'）归一为 ''（跟随系统默认目录） */
+export function sanitizeLocalDestRootPreference(value: unknown): string {
+  return isAbsoluteLocalPath(value) ? value.trim() : ''
+}
+
+/** 判断字符串是否疑似学号/工号（纯数字 >= 6 位，或与已知 studentId 相同），避免误作为用户姓名展示 */
+export function isLikelyStudentId(value?: string | null, studentId?: string | null): boolean {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  if (!trimmed) return false
+  if (studentId && trimmed.toLowerCase() === studentId.trim().toLowerCase()) return true
+  return /^\d{6,}$/.test(trimmed)
+}
+
+/** 从多个候选字段中选取首个真实姓名（过滤空串与纯数字学号/工号） */
+export function pickDisplayName(
+  candidates: Array<string | null | undefined>,
+  studentId?: string | null
+): string | undefined {
+  for (const raw of candidates) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : ''
+    if (trimmed && !isLikelyStudentId(trimmed, studentId)) {
+      return trimmed
+    }
+  }
+  return undefined
+}
+
+/** 提取文件路径的父目录文本用于界面展示（纯字符串实现，兼容 Windows 与 POSIX 分隔符） */
+export function getParentDirDisplay(fullPath?: string): string {
+  if (!fullPath) return ''
+  const trimmed = fullPath.trim().replace(/[\\/]+$/, '')
+  if (!trimmed) return ''
+  const lastSep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  if (lastSep <= 0) return trimmed
+  if (lastSep === 2 && /^[a-zA-Z]:/.test(trimmed)) return trimmed.slice(0, 3)
+  return trimmed.slice(0, lastSep)
+}
+
 /** 根据自定义模板格式化落盘路径 */
 export function formatPathFromTemplate(
   template: string,
@@ -155,37 +214,6 @@ export function sortAcademicTerms(terms: string[]): string[] {
     if (b === '未标注学期' || b === '(无学期)') return -1
     return b.localeCompare(a, 'zh-CN', { numeric: true })
   })
-}
-
-/**
- * 递归/循环深度级联展开路径生成器（用于分栏文件管理器 Miller Columns 路径水合还原）
- */
-export function buildAncestorPathChain(path: string[]): Array<{ path: string[]; name: string; selectedName: string | null }> {
-  const chain: Array<{ path: string[]; name: string; selectedName: string | null }> = [
-    { path: [], name: '根目录', selectedName: path[0] || null }
-  ]
-  for (let i = 0; i < path.length; i++) {
-    const subPath = path.slice(0, i + 1)
-    const nextSelected = i + 1 < path.length ? path[i + 1] : null
-    chain.push({
-      path: subPath,
-      name: path[i],
-      selectedName: nextSelected
-    })
-  }
-  return chain
-}
-
-/**
- * 判断目录列表是否符合单子目录自动穿透条件（仅有 1 个子文件夹且 0 个文件）
- */
-export function canAutoPenetrateSingleSubdir(items: Array<{ type: 'dir' | 'file'; name: string }>): { canPenetrate: boolean; singleSubdirName?: string } {
-  const dirs = items.filter(i => i.type === 'dir')
-  const files = items.filter(i => i.type === 'file')
-  if (dirs.length === 1 && files.length === 0) {
-    return { canPenetrate: true, singleSubdirName: dirs[0].name }
-  }
-  return { canPenetrate: false }
 }
 
 /**
@@ -514,4 +542,196 @@ export function isNewerVersion(latest: string, current: string): boolean {
     if (ai < bi) return false
   }
   return false
+}
+
+// ─────────────────────────────────────────────────────────────
+// 传输能力元数据推导与校内节点配置导入/导出（单一真相来源）
+// ─────────────────────────────────────────────────────────────
+
+export type TransferKind = 'course-download' | 'cloud-stream' | 'manual-upload' | 'worker-relay'
+export type TransferResumeMode = 'range' | 'cos-multipart' | 'remote-reattach' | 'restart'
+
+export interface TransferCapabilityInfo {
+  kind: TransferKind
+  kindLabel: string
+  canPause: boolean
+  resumeMode: TransferResumeMode
+  resumeLabel: string
+}
+
+/** 根据任务进度或持久化记录推导标准化的控制与断点恢复能力，确保传输中心各视图口径一致 */
+export function inferTransferCapabilities(input: {
+  taskId: string
+  transferKind?: TransferKind
+  canPause?: boolean
+  resumeMode?: TransferResumeMode
+  storageMode?: string
+  isHls?: boolean
+  backend?: 'local' | 'cloud' | 'worker'
+  hasUploadSession?: boolean
+}): TransferCapabilityInfo {
+  const kind: TransferKind =
+    input.transferKind ??
+    (input.backend === 'worker' || input.storageMode === 'server_local'
+      ? 'worker-relay'
+      : input.taskId.startsWith('cloudpan_up_')
+        ? 'manual-upload'
+        : input.backend === 'cloud' || input.storageMode === 'cloudpan'
+          ? 'cloud-stream'
+          : 'course-download')
+
+  const resumeMode: TransferResumeMode =
+    input.resumeMode ??
+    (kind === 'worker-relay'
+      ? 'remote-reattach'
+      : kind === 'manual-upload' || kind === 'cloud-stream'
+        ? input.backend === 'cloud' && input.hasUploadSession === false
+          ? 'restart'
+          : 'cos-multipart'
+        : input.isHls
+          ? 'restart'
+          : 'range')
+
+  const canPause = input.canPause ?? (kind !== 'worker-relay' && !input.isHls)
+
+  const kindLabel =
+    kind === 'manual-upload'
+      ? '云盘上传'
+      : kind === 'cloud-stream'
+        ? '云盘备份'
+        : kind === 'worker-relay'
+          ? '校内节点'
+          : '课程下载'
+
+  const resumeLabel =
+    resumeMode === 'range'
+      ? '本地断点续传'
+      : resumeMode === 'cos-multipart'
+        ? '分片断点续传'
+        : resumeMode === 'remote-reattach'
+          ? '远端状态同步'
+          : '安全重新传输'
+
+  return { kind, kindLabel, canPause, resumeMode, resumeLabel }
+}
+
+export interface SharedWorkerProfile {
+  endpointUrl: string
+  storageMode?: 'cloudpan' | 'server_local'
+  serverDownloadDir?: string
+  tunnel?: {
+    enabled: boolean
+    host: string
+    remotePort: number
+    localPort: number
+  }
+}
+
+/** 导出脱敏的校内加速节点配置（默认不携带任何密钥，方便宿舍/课题组安全共享） */
+export function serializeWorkerShareConfig(cfg: SharedWorkerProfile): string {
+  const payload: SharedWorkerProfile = {
+    endpointUrl: (cfg.endpointUrl || '').trim(),
+    storageMode: cfg.storageMode === 'server_local' ? 'server_local' : 'cloudpan',
+    ...(cfg.storageMode === 'server_local' && cfg.serverDownloadDir
+      ? { serverDownloadDir: cfg.serverDownloadDir.trim() }
+      : {}),
+    ...(cfg.tunnel?.enabled
+      ? {
+          tunnel: {
+            enabled: true,
+            host: (cfg.tunnel.host || '').trim(),
+            remotePort: Number(cfg.tunnel.remotePort) || 6880,
+            localPort: Number(cfg.tunnel.localPort) || 6880
+          }
+        }
+      : {})
+  }
+  return JSON.stringify(payload, null, 2)
+}
+
+/** 解析并校验导入的校内加速节点 JSON 配置（严防异常字段与非法端口） */
+export function parseWorkerShareConfig(raw: string): { ok: boolean; profile?: SharedWorkerProfile; error?: string } {
+  if (!raw || typeof raw !== 'string' || !raw.trim()) {
+    return { ok: false, error: '请粘贴有效的节点配置 JSON' }
+  }
+  try {
+    const parsed = JSON.parse(raw.trim()) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: '配置格式无效，应为 JSON 对象' }
+    }
+    const endpointUrl = typeof parsed.endpointUrl === 'string' ? parsed.endpointUrl.trim() : ''
+    if (!endpointUrl) {
+      return { ok: false, error: '配置缺少有效的服务节点地址 (endpointUrl)' }
+    }
+    const normalizedUrl = /^https?:\/\//i.test(endpointUrl) ? endpointUrl : `http://${endpointUrl}`
+    const u = new URL(normalizedUrl)
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) {
+      return { ok: false, error: '节点地址仅支持标准 HTTP/HTTPS 且不可内嵌账号密码' }
+    }
+    const storageMode = parsed.storageMode === 'server_local' ? 'server_local' : 'cloudpan'
+    const serverDownloadDir =
+      typeof parsed.serverDownloadDir === 'string' && parsed.serverDownloadDir.trim()
+        ? parsed.serverDownloadDir.trim().slice(0, 512)
+        : undefined
+    let tunnel: SharedWorkerProfile['tunnel']
+    if (parsed.tunnel && typeof parsed.tunnel === 'object' && !Array.isArray(parsed.tunnel)) {
+      const t = parsed.tunnel as Record<string, unknown>
+      const host = typeof t.host === 'string' ? t.host.trim() : ''
+      const remotePort = Number(t.remotePort ?? 6880)
+      const localPort = Number(t.localPort ?? 6880)
+      if (
+        !Number.isInteger(remotePort) ||
+        remotePort < 1 ||
+        remotePort > 65535 ||
+        !Number.isInteger(localPort) ||
+        localPort < 1 ||
+        localPort > 65535
+      ) {
+        return { ok: false, error: 'SSH 端口必须在 1 到 65535 之间' }
+      }
+      if (host && !/^[a-zA-Z0-9_.-]{1,255}$/.test(host)) {
+        return { ok: false, error: 'SSH 主机名包含非法字符' }
+      }
+      tunnel = { enabled: Boolean(t.enabled), host, remotePort, localPort }
+    }
+    return {
+      ok: true,
+      profile: {
+        endpointUrl: normalizedUrl.replace(/\/+$/, ''),
+        storageMode,
+        serverDownloadDir,
+        tunnel
+      }
+    }
+  } catch {
+    return { ok: false, error: 'JSON 解析失败，请检查粘贴内容是否完整' }
+  }
+}
+
+/**
+ * 统一判断平台错误信息是否属于登录态/会话过期问题（Single Source of Truth），
+ * 供各页面决定是否呈现「重新登录」操作入口。
+ */
+export function isAuthSessionError(message?: string | null): boolean {
+  if (!message || typeof message !== 'string') return false
+  const text = message.trim()
+  if (!text) return false
+  const lower = text.toLowerCase()
+  return (
+    lower.includes('need_login') ||
+    lower.includes('unauthorized') ||
+    /\b401\b/.test(lower) ||
+    text.includes('未登录') ||
+    text.includes('请先登录') ||
+    text.includes('登录失败') ||
+    text.includes('登录已过期') ||
+    text.includes('重新登录') ||
+    text.includes('会话失效') ||
+    text.includes('会话已过期') ||
+    text.includes('会话过期') ||
+    text.includes('认证失效') ||
+    text.includes('认证已过期') ||
+    text.includes('授权失效') ||
+    text.includes('授权已过期')
+  )
 }

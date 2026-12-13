@@ -1,4 +1,6 @@
+import { useRef } from 'react'
 import { isSafeExternalUrl, cleanParenthesesInTitle } from '@shared/utils'
+import { usePresenceTransition } from '../../../components/FloatingDock'
 import type { SemesterCourseDetail } from '../schedule-types'
 import {
   getAssignmentStatusInfo,
@@ -12,16 +14,27 @@ interface CourseDetailModalProps {
   onClose: () => void
 }
 
-export function CourseDetailModal({ course, onClose }: CourseDetailModalProps) {
-  if (!course) return null
+export function CourseDetailModal({ course: propCourse, onClose }: CourseDetailModalProps) {
+  const isOpen = Boolean(propCourse)
+  const { rendered, visible } = usePresenceTransition(isOpen, 240)
+  const lastCourseRef = useRef<SemesterCourseDetail | null>(propCourse)
+  if (propCourse) lastCourseRef.current = propCourse
+
+  const course = propCourse ?? lastCourseRef.current
+  if (!rendered || !course) return null
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in duration-150"
+      className={`ui-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center bg-black/45 backdrop-blur-sm p-4 ${
+        visible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+      }`}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl rounded-2xl border border-bd-strong bg-surface-1 shadow-2xl flex flex-col max-h-[85vh] overflow-hidden animate-in zoom-in-95 duration-150"
+        data-state={visible ? 'open' : 'closed'}
+        className={`ui-modal-card w-full max-w-2xl rounded-2xl border border-bd-strong bg-surface-1 shadow-2xl flex flex-col max-h-[85vh] overflow-hidden ${
+          visible ? 'opacity-100' : 'opacity-0'
+        }`}
         onClick={e => e.stopPropagation()}
       >
         {/* 顶栏 Header */}

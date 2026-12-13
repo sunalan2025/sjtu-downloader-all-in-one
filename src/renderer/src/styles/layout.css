@@ -9,18 +9,6 @@
   .ui-page {
     @apply relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-surface-1 text-text-1;
   }
-  .ui-page-header {
-    @apply flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-bd bg-surface-1;
-    min-height: 76px;
-    padding: 16px var(--page-gutter);
-  }
-  .ui-page-title {
-    @apply text-lg font-semibold leading-6 text-text-1;
-    overflow-wrap: anywhere;
-  }
-  .ui-page-description {
-    @apply mt-1 text-xs leading-5 text-text-2;
-  }
   .ui-toolbar {
     @apply flex shrink-0 flex-wrap items-center gap-2 border-b border-bd bg-surface-1;
     padding: 10px var(--page-gutter);
@@ -70,9 +58,6 @@
   }
   .ui-dialog[open] {
     @apply flex flex-col;
-  }
-  .ui-dialog::backdrop {
-    background: rgb(0 0 0 / 0.4);
   }
   .ui-dialog-header {
     @apply flex shrink-0 items-center justify-between gap-3 border-b border-bd p-4;
@@ -128,5 +113,99 @@
     :root {
       --page-gutter: 16px;
     }
+  }
+}
+
+/* Native top-layer <dialog> 240ms macOS open/close transitions + scroll containment */
+.ui-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+}
+
+.ui-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.ui-dialog[open]:where(:not([data-closing])) {
+  opacity: 1;
+}
+
+@starting-style {
+  .ui-dialog[open]:where(:not([data-closing])) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-dialog {
+    transform: translateY(8px) scale(0.96);
+  }
+
+  .ui-dialog[open]:where(:not([data-closing])) {
+    transform: translateY(0) scale(1);
+  }
+
+  @starting-style {
+    .ui-dialog[open]:where(:not([data-closing])) {
+      transform: translateY(8px) scale(0.96);
+    }
+  }
+}
+
+.ui-dialog::backdrop {
+  background-color: rgb(0 0 0 / 0);
+  backdrop-filter: blur(0px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+}
+
+.ui-dialog[open]:where(:not([data-closing]))::backdrop {
+  background-color: rgb(0 0 0 / 0.42);
+  backdrop-filter: blur(4px);
+}
+
+@starting-style {
+  .ui-dialog[open]:where(:not([data-closing]))::backdrop {
+    background-color: rgb(0 0 0 / 0);
+    backdrop-filter: blur(0px);
+  }
+}
+
+/* Shared 240ms macOS transitions for custom React modal overlays */
+.ui-modal-backdrop {
+  transition-property: opacity;
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ui-modal-card {
+  transition-property: opacity, transform;
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-modal-card[data-state='closed'] {
+    transform: translateY(8px) scale(0.96);
+  }
+
+  .ui-modal-card[data-state='open'] {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-dialog,
+  .ui-dialog::backdrop,
+  .ui-modal-backdrop,
+  .ui-modal-card {
+    transition-duration: 100ms;
   }
 }

@@ -1,10 +1,11 @@
-import { PageHeader } from '../components/ui'
 import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react'
 import { useShallow } from 'zustand/shallow'
 import { useAppStore, useDownloadStats, useEffectiveProgress } from '../store/app'
 import {
-  useDownloadCompletion
+  useDownloadCompletion,
+  useRelogin
 } from '../hooks/useSharedBrowserHooks'
+import { isAuthSessionError } from '@shared/utils'
 import { prefetchCnmoocCourses } from '../services/prefetch'
 import {
   GlobalCtrlButton,
@@ -521,9 +522,10 @@ export function CnmoocBrowser() {
     [courseData]
   )
 
+  const handleRelogin = useRelogin()
+
   return (
     <div className="ui-page">
-      <PageHeader title="好大学在线" description="浏览课程章节、课件与视频" />
       {/* 顶部单行置顶操作栏 (对齐设计图：搜索框 + 资源类型筛选 + 统计 + 全选 + 立即下载) */}
       <div className="ui-toolbar justify-between sticky top-0 z-30 no-drag">
         {/* 左侧：搜索框 + 资源类型筛选胶囊 + 刷新 */}
@@ -566,7 +568,7 @@ export function CnmoocBrowser() {
       {/* 课程列表：网盘资源浏览器 */}
       <div className="flex-1 overflow-y-auto">
         {scanState === 'scanning' && courses.length === 0 && <ScanningHero msg={scanMessage} />}
-        {scanState === 'error' && <ErrorHero msg={scanMessage} onRetry={() => void runScan()} />}
+        {scanState === 'error' && <ErrorHero msg={scanMessage} onRetry={() => void runScan()} onRelogin={handleRelogin} />}
         {scanState === 'done' && courses.length === 0 && <EmptyHero />}
         {scanState === 'done' && courses.length > 0 && filteredCourses.length === 0 && (
           <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
@@ -611,7 +613,16 @@ const ScanningHero = memo(function ScanningHero({ msg }: { msg: string }) {
   )
 })
 
-const ErrorHero = memo(function ErrorHero({ msg, onRetry }: { msg: string; onRetry: () => void }) {
+const ErrorHero = memo(function ErrorHero({
+  msg,
+  onRetry,
+  onRelogin
+}: {
+  msg: string
+  onRetry: () => void
+  onRelogin?: () => void
+}) {
+  const isAuthIssue = isAuthSessionError(msg)
   return (
     <div className="relative mx-auto flex h-full max-w-md flex-col items-center justify-center text-center">
       <div className="pointer-events-none absolute inset-0 -z-10 bg-hero-radial opacity-60 blur-2xl" />
@@ -619,13 +630,24 @@ const ErrorHero = memo(function ErrorHero({ msg, onRetry }: { msg: string; onRet
         <path d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
       </svg>
       <div className="mt-4 max-w-sm rounded-xl bg-warning-bg px-4 py-2.5 text-sm font-medium text-warning ring-1 ring-warning-ring">{msg}</div>
-      <button
-        type="button"
-        onClick={onRetry}
-        className="mt-5 inline-flex h-10 items-center gap-1.5 rounded-xl bg-accent px-5 text-sm font-semibold text-white shadow-glow-sm transition-all duration-200 hover:scale-[1.02] hover:bg-accent-light hover:shadow-glow active:scale-[0.98]"
-      >
-        重试扫描
-      </button>
+      <div className="mt-5 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={onRetry}
+          className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-accent px-5 text-sm font-semibold text-white shadow-glow-sm transition-all duration-200 hover:scale-[1.02] hover:bg-accent-light hover:shadow-glow active:scale-[0.98] cursor-pointer"
+        >
+          重试扫描
+        </button>
+        {isAuthIssue && onRelogin && (
+          <button
+            type="button"
+            onClick={onRelogin}
+            className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-4 text-sm font-medium text-text-1 shadow-2xs transition-all duration-200 hover:bg-surface-1 hover:border-bd-strong active:scale-[0.98] cursor-pointer"
+          >
+            重新登录
+          </button>
+        )}
+      </div>
     </div>
   )
 })

@@ -16,7 +16,8 @@ import type {
   PrivateWorkerTaskPayload,
   PrivateWorkerTaskResponse,
   PrivateWorkerTaskRecord,
-  PrivateWorkerTaskQueryResponse
+  PrivateWorkerTaskQueryResponse,
+  PrivateWorkerBatchQueryResponse
 } from '../shared/types'
 import { startSshTunnel, registerDevWorkerCleanupHook } from './ssh-tunnel'
 import { isAllowedSjtuUrl } from './download-engine/domain-guard'
@@ -170,6 +171,35 @@ export async function startEmbeddedDevWorker(startPort = 6880, maxPort = 6889): 
                   ? '开发测试节点已接收任务，将保存在中转服务器本地磁盘'
                   : '开发测试节点已接收任务，将转存至交大云盘'
               })
+              res.writeHead(200, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Access-Control-Allow-Origin': '*',
+                'Content-Length': Buffer.byteLength(body)
+              })
+              res.end(body)
+            } catch {
+              res.writeHead(400, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }))
+            }
+          })
+          return
+        }
+
+        if (pathname === '/api/tasks/batch-status' && req.method === 'POST') {
+          let rawBody = ''
+          req.on('data', chunk => {
+            rawBody += chunk
+          })
+          req.on('end', () => {
+            try {
+              const parsed = JSON.parse(rawBody || '{}') as { taskIds?: string[] }
+              const taskIds = Array.isArray(parsed.taskIds) ? parsed.taskIds : []
+              const found: Record<string, PrivateWorkerTaskRecord> = {}
+              for (const id of taskIds) {
+                const rec = devTasks.get(id)
+                if (rec) found[id] = rec
+              }
+              const body = JSON.stringify({ ok: true, tasks: found })
               res.writeHead(200, {
                 'Content-Type': 'application/json; charset=utf-8',
                 'Access-Control-Allow-Origin': '*',
@@ -579,6 +609,69 @@ export async function queryPrivateWorkerTask(
       return { ok: false, error: '查询中转任务超时' }
     }
     return { ok: false, error: `查询中转任务异常: ${errMessage}` }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 批量查询私有中转服务上多个任务的执行状态（单次 HTTP 请求聚合轮询，兼容旧版节点回退）
+ */
+export async function queryPrivateWorkerTasksBatch(
+  workerUrl: string,
+  taskIds: string[],
+  token?: string,
+  timeoutMs = 5000
+): Promise<PrivateWorkerBatchQueryResponse & { unsupported?: boolean }> {
+  const normalized = normalizeWorkerUrl(workerUrl)
+  if (!normalized || !Array.isArray(taskIds) || taskIds.length === 0) {
+    return { ok: true, tasks: {} }
+  }
+
+  let endpoint = ''
+  try {
+    const urlObj = new URL(normalized)
+    urlObj.pathname = '/api/tasks/batch-status'
+    endpoint = urlObj.toString()
+  } catch {
+    return { ok: false, error: '中转服务节点地址格式无效' }
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  }
+  if (token && token.trim()) {
+    headers['Authorization'] = `Bearer ${token.trim()}`
+  }
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ taskIds }),
+      signal: controller.signal
+    })
+    if (res.status === 404) {
+      return { ok: false, unsupported: true, error: 'Endpoint Not Found' }
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, error: '授权失败：访问密钥不匹配或已失效' }
+    }
+    if (!res.ok) {
+      return { ok: false, error: `批量查询任务状态失败: HTTP ${res.status}` }
+    }
+    const data = (await res.json()) as { ok: boolean; tasks?: Record<string, PrivateWorkerTaskRecord>; error?: string }
+    return {
+      ok: Boolean(data.ok),
+      tasks: data.tasks || {},
+      error: data.error
+    }
+  } catch (err: unknown) {
+    const errMessage = err instanceof Error ? err.message : String(err)
+    return { ok: false, error: `批量查询任务异常: ${errMessage}` }
   } finally {
     clearTimeout(timer)
   }

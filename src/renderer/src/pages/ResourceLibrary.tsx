@@ -3,7 +3,8 @@ import type { BackupCourse, BackupResult, BackupSnapshot, BackupSource, CourseSu
 import { useAppStore } from '../store/app'
 import { DropdownSelect, type DropdownOption } from '../components/DownloadUI'
 import { pendingSubscriptionResources } from '@shared/backup'
-import { PageHeader } from '../components/ui'
+import { Button, Dialog } from '../components/ui'
+import { IconLibrary } from '../components/Icons'
 
 const sourceOptions: DropdownOption<BackupSource>[] = [
   { value: 'canvas', label: 'Canvas' },
@@ -146,24 +147,48 @@ export function ResourceLibrary() {
   const update = (subscription: CourseSubscription, change: Partial<Pick<CourseSubscription, 'enabled'>>): void => {
     void run(() => window.api.backup.saveSubscription({ ...subscription, ...change }), '订阅设置已保存')
   }
+  const openNewForm = (): void => {
+    setEditingId(undefined)
+    setFormEnabled(true)
+    setShowForm(true)
+  }
+
+  const closeForm = (): void => {
+    if (working) return
+    setShowForm(false)
+    setEditingId(undefined)
+  }
+
+  const hasSubscriptions = data.subscriptions.length > 0
+
   return (
     <div className="ui-page">
-      <PageHeader title="资源库" description="收藏课程，及时发现尚未下载的新文件和新版本。" actions={
+      {hasSubscriptions ? (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-bd bg-surface-1 px-6 py-2.5">
+          <span className="text-xs font-medium text-text-3">已收藏 {data.subscriptions.length} 门课程</span>
           <button
             type="button"
             className={`${button} border-accent bg-accent text-white hover:brightness-110`}
-            onClick={() => {
-              setEditingId(undefined)
-              setFormEnabled(true)
-              setShowForm(v => !v)
-            }}
-            aria-expanded={showForm}
-            aria-controls="subscription-form"
+            onClick={openNewForm}
+            data-testid="resource-library-add-btn"
           >
-            {showForm ? '收起订阅设置' : '+ 收藏课程'}
+            + 收藏课程
           </button>
-      } />
-      <div className="ui-content">
+        </div>
+      ) : (
+        <div className="pointer-events-none absolute right-6 top-4 z-10">
+          <button
+            type="button"
+            className={`${button} pointer-events-auto border-accent bg-accent text-white hover:brightness-110 shadow-sm`}
+            onClick={openNewForm}
+            data-testid="resource-library-add-btn"
+          >
+            + 收藏课程
+          </button>
+        </div>
+      )}
+
+      <div className={`ui-content ${!hasSubscriptions ? 'flex flex-col' : ''}`}>
         {data.storageError && (
           <div role="alert" className="mb-4 rounded-xl border border-danger bg-danger-bg p-4 text-sm text-danger">
             {data.storageError}
@@ -177,101 +202,22 @@ export function ResourceLibrary() {
             {notice.text}
           </div>
         )}
-        {showForm && (
-          <form
-            id="subscription-form"
-            className="mb-6 rounded-xl border border-bd bg-surface-2 p-5"
-            onSubmit={e => {
-              e.preventDefault()
-              save()
-            }}
+
+        {!hasSubscriptions ? (
+          <div
+            data-testid="resource-library-empty"
+            className="flex flex-1 flex-col items-center justify-center px-6 text-center"
           >
-            <h2 className="font-semibold">{editingId ? '调整收藏课程' : '添加收藏课程'}</h2>
-            <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div className="flex flex-col gap-2 text-sm">
-                <span>课程来源</span>
-                <DropdownSelect<BackupSource>
-                  value={source}
-                  onChange={next => {
-                    setSource(next)
-                    setCourses([])
-                    setCourseId('')
-                    setFiles(next !== 'audited')
-                    setVideos(next === 'audited')
-                  }}
-                  options={sourceOptions}
-                  disabled={working || !!editingId}
-                  fullWidth
-                />
-              </div>
-              <div className="flex items-end">
-                <button type="button" className={button} disabled={working || !!editingId} onClick={loadCourses}>
-                  {working ? '处理中…' : '读取可访问的课程'}
-                </button>
-              </div>
-              <div className="flex flex-col gap-2 text-sm md:col-span-2">
-                <span>课程</span>
-                <DropdownSelect<string>
-                  value={courseId}
-                  onChange={setCourseId}
-                  options={courseOptions}
-                  placeholder={!courses.length ? '请先读取课程列表' : '请选择课程'}
-                  disabled={!courses.length || !!editingId}
-                  fullWidth
-                />
-              </div>
-              <fieldset className="flex flex-wrap items-center gap-4 text-sm">
-                <legend className="mb-2">关注内容</legend>
-                {source !== 'audited' && (
-                  <label className="flex items-center gap-2">
-                    <input type="checkbox" checked={files} onChange={e => setFiles(e.target.checked)} />
-                    课件
-                  </label>
-                )}
-                <label className="flex items-center gap-2">
-                  <input type="checkbox" checked={videos} onChange={e => setVideos(e.target.checked)} />
-                  视频
-                </label>
-                {videos && source !== 'cnmooc' && (
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-text-3">录播视角:</span>
-                    <DropdownSelect<'teacher' | 'ppt' | 'all'>
-                      value={perspective}
-                      onChange={setPerspective}
-                      options={perspectiveOptions}
-                      size="sm"
-                    />
-                  </div>
-                )}
-              </fieldset>
-
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-bd bg-surface-2 text-accent shadow-2xs">
+              <IconLibrary size={22} />
             </div>
-
-            <p className="mt-3 text-sm text-text-2">
-              保存目标：{destination(currentOptions())}。保存时使用当前设置中的目录，之后固定此目标；不同版本单独保留。
+            <h2 className="text-lg font-medium text-text-1">让课程资料持续更新</h2>
+            <p className="mt-2 max-w-md text-sm leading-relaxed text-text-2">
+              添加课程后，先检查新增与更新，再一键补齐。下载后可在传输中心查看。
             </p>
-            <p className="mt-1 break-all text-xs text-text-2">{destinationPaths(currentOptions())}</p>
-            <div className="mt-4 flex gap-2">
-              <button type="submit" className={`${button} bg-accent text-white`} disabled={working || !courseId || (!files && !videos)}>
-                保存收藏
-              </button>
-              <button type="button" className={button} onClick={() => useAppStore.getState().setActiveTab('settings')}>
-                调整保存目录
-              </button>
-            </div>
-          </form>
-        )}
-        {(
+          </div>
+        ) : (
           <div className="space-y-4">
-            {!data.subscriptions.length && (
-              <div className="rounded-xl border border-dashed border-bd p-10 text-center">
-                <h2 className="text-lg font-medium">让课程资料持续更新</h2>
-                <p className="mt-2 text-sm text-text-2">添加课程后，先检查新增与更新，再一键补齐。下载后可在传输中心查看。</p>
-                <button className={`${button} mt-5`} onClick={() => setShowForm(true)}>
-                  收藏第一门课程
-                </button>
-              </div>
-            )}
             {data.subscriptions.map(sub => {
               const blocked = working || data.busySubscriptionIds.includes(sub.id)
               const resources = data.resources.filter(
@@ -368,6 +314,108 @@ export function ResourceLibrary() {
           </div>
         )}
       </div>
+
+      {showForm && (
+        <Dialog
+          title={editingId ? '调整收藏课程' : '收藏课程'}
+          onClose={closeForm}
+          busy={working}
+          overflowVisible
+          actions={
+            <>
+              <Button
+                disabled={working}
+                onClick={() => {
+                  closeForm()
+                  useAppStore.getState().setActiveTab('settings')
+                }}
+              >
+                调整保存目录
+              </Button>
+              <Button
+                variant="primary"
+                type="submit"
+                form="subscription-form"
+                disabled={working || !courseId || (!files && !videos)}
+              >
+                保存收藏
+              </Button>
+            </>
+          }
+        >
+          <form
+            id="subscription-form"
+            className="space-y-4"
+            onSubmit={e => {
+              e.preventDefault()
+              save()
+            }}
+          >
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="flex flex-col gap-1.5 text-sm">
+                <span className="text-xs font-medium text-text-2">课程来源</span>
+                <DropdownSelect<BackupSource>
+                  value={source}
+                  onChange={next => {
+                    setSource(next)
+                    setCourses([])
+                    setCourseId('')
+                    setFiles(next !== 'audited')
+                    setVideos(next === 'audited')
+                  }}
+                  options={sourceOptions}
+                  disabled={working || !!editingId}
+                  fullWidth
+                />
+              </div>
+              <div className="flex items-end">
+                <button type="button" className={`${button} w-full justify-center`} disabled={working || !!editingId} onClick={loadCourses}>
+                  {working ? '处理中…' : '读取可访问的课程'}
+                </button>
+              </div>
+              <div className="flex flex-col gap-1.5 text-sm sm:col-span-2">
+                <span className="text-xs font-medium text-text-2">课程</span>
+                <DropdownSelect<string>
+                  value={courseId}
+                  onChange={setCourseId}
+                  options={courseOptions}
+                  placeholder={!courses.length ? '请先读取课程列表' : '请选择课程'}
+                  disabled={!courses.length || !!editingId}
+                  fullWidth
+                />
+              </div>
+              <fieldset className="flex flex-wrap items-center gap-4 text-sm sm:col-span-2">
+                <legend className="mb-1.5 text-xs font-medium text-text-2">关注内容</legend>
+                {source !== 'audited' && (
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={files} onChange={e => setFiles(e.target.checked)} className="accent-accent" />
+                    课件
+                  </label>
+                )}
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={videos} onChange={e => setVideos(e.target.checked)} className="accent-accent" />
+                  视频
+                </label>
+                {videos && source !== 'cnmooc' && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-text-3">录播视角:</span>
+                    <DropdownSelect<'teacher' | 'ppt' | 'all'>
+                      value={perspective}
+                      onChange={setPerspective}
+                      options={perspectiveOptions}
+                      size="sm"
+                    />
+                  </div>
+                )}
+              </fieldset>
+            </div>
+            <div className="rounded-xl border border-bd bg-surface-2/70 p-3 text-xs leading-relaxed text-text-2">
+              <p>保存目标：{destination(currentOptions())}。保存时使用当前设置中的目录，之后固定此目标；不同版本单独保留。</p>
+              <p className="mt-1 break-all font-mono text-2xs text-text-3">{destinationPaths(currentOptions())}</p>
+            </div>
+          </form>
+        </Dialog>
+      )}
     </div>
   )
 }

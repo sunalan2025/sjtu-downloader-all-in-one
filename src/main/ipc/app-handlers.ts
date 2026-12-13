@@ -6,9 +6,10 @@ import {
   Notification,
   shell
 } from 'electron'
-import { join, extname, normalize } from 'node:path'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, extname, isAbsolute, normalize } from 'node:path'
 import { request as httpsRequest } from 'node:https'
+import { getDefaultLocalDownloadsDir, normalizeComparePath } from '../utils/paths'
 import type {
   UpdateCheckResult,
   PrivateWorkerTunnelConfig,
@@ -16,6 +17,7 @@ import type {
 } from '../../shared/types'
 import { cancelAll } from '../download-engine/local'
 import { cloudCancelAll } from '../download-engine/cloud'
+import { cancelAllWorkerTasks } from '../download-engine/worker-dispatch'
 import { hasOngoingTasks } from '../download-engine/shared'
 import { cleanupStaleDownloads } from '../cleanup'
 import { checkpointBackupBeforeQuit, getBackupCatalog } from '../backup/runtime'
@@ -47,6 +49,7 @@ import {
   stopSshTunnel,
   getSshTunnelStatus
 } from '../ssh-tunnel'
+import { deployRemoteWorkerViaSsh } from '../worker-bootstrap'
 import {
   getMainWindow,
   minimizeToTaskbar,
@@ -96,6 +99,7 @@ export function registerAppHandlers(): void {
   ipcMain.handle('window:cancel-and-quit', () => {
     cancelAll()
     cloudCancelAll()
+    cancelAllWorkerTasks()
     setIsQuitting(true)
     app.quit()
     return { ok: true }
@@ -247,27 +251,44 @@ export function registerAppHandlers(): void {
   })
 
   // ─── 本地文件/文件夹在资源管理器中打开/定位 ───
-  ipcMain.handle('app:show-in-folder', (event, fullPath: unknown): { ok: boolean; error?: string } => {
-    if (!validateIpcSender(event)) {
-      return { ok: false, error: '安全拦截：拒绝来自未受信任来源的高权限系统调用' }
+  ipcMain.handle(
+    'app:show-in-folder',
+    async (
+      event,
+      fullPath: unknown
+    ): Promise<{ ok: boolean; fallbackOpened?: boolean; message?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: '安全拦截：拒绝来自未受信任来源的高权限系统调用' }
+      }
+      if (typeof fullPath !== 'string' || !fullPath.trim() || fullPath.includes('\0')) {
+        return { ok: false, error: '路径参数包含非法字符' }
+      }
+      const trimmed = fullPath.trim()
+      if (!isAbsolute(trimmed)) {
+        return { ok: false, error: '本地保存路径无效，请在设置中重新选择' }
+      }
+      const normalizedTarget = normalize(trimmed)
+      try {
+        if (existsSync(normalizedTarget)) {
+          shell.showItemInFolder(normalizedTarget)
+          return { ok: true }
+        }
+        const parentDir = dirname(normalizedTarget)
+        if (parentDir && parentDir !== normalizedTarget && existsSync(parentDir)) {
+          const err = await shell.openPath(parentDir)
+          if (!err) {
+            return { ok: true, fallbackOpened: true, message: '未找到原文件，已为您打开所在目录' }
+          }
+        }
+        return { ok: false, error: '未找到目标文件或目录，可能已被移动或删除' }
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : '无法打开所在目录' }
+      }
     }
-    if (typeof fullPath !== 'string' || !fullPath.trim() || fullPath.includes('\0')) {
-      return { ok: false, error: '路径参数包含非法字符' }
-    }
-    try {
-      shell.showItemInFolder(fullPath)
-      return { ok: true }
-    } catch {
-      return { ok: false }
-    }
-  })
+  )
 
   ipcMain.handle('app:get-default-downloads-dir', (): string => {
-    try {
-      return app.getPath('downloads')
-    } catch {
-      return join(tmpdir(), 'downloads')
-    }
+    return getDefaultLocalDownloadsDir()
   })
 
   ipcMain.handle('app:open-path', async (event, fullPath?: unknown): Promise<{ ok: boolean; error?: string }> => {
@@ -277,13 +298,11 @@ export function registerAppHandlers(): void {
     if (fullPath !== undefined && (typeof fullPath !== 'string' || fullPath.includes('\0'))) {
       return { ok: false, error: '路径参数包含非法字符' }
     }
-    let target = typeof fullPath === 'string' ? fullPath.trim() : ''
-    if (!target) {
-      try {
-        target = app.getPath('downloads')
-      } catch {
-        target = app.getPath('home')
-      }
+    const defaultDir = getDefaultLocalDownloadsDir()
+    const rawTarget = typeof fullPath === 'string' ? fullPath.trim() : ''
+    const target = rawTarget || defaultDir
+    if (!isAbsolute(target)) {
+      return { ok: false, error: '本地保存路径无效，请在设置中重新选择' }
     }
     const normalizedTarget = normalize(target)
     const ext = extname(normalizedTarget).toLowerCase()
@@ -296,8 +315,15 @@ export function registerAppHandlers(): void {
       return { ok: false, error: '安全拦截：出于系统安全考虑，禁止直接打开可执行程序与脚本文件' }
     }
     try {
+      if (!existsSync(normalizedTarget)) {
+        if (normalizeComparePath(normalizedTarget) === normalizeComparePath(defaultDir)) {
+          mkdirSync(normalizedTarget, { recursive: true })
+        } else {
+          return { ok: false, error: '未找到目标文件或目录，可能已被移动或删除' }
+        }
+      }
       const err = await shell.openPath(normalizedTarget)
-      if (err) return { ok: false, error: err }
+      if (err) return { ok: false, error: '无法打开目标目录，请检查磁盘权限或重新选择目录' }
       return { ok: true }
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) }
@@ -406,5 +432,11 @@ export function registerAppHandlers(): void {
       return { running: false, ok: false, error: '安全拦截：拒绝来自未受信任来源的高权限系统调用' }
     }
     return getSshTunnelStatus()
+  })
+  ipcMain.handle('ssh-worker:deploy', (event, config: PrivateWorkerTunnelConfig) => {
+    if (!validateIpcSender(event)) {
+      return { success: false, error: '安全拦截：拒绝来自未受信任来源的高权限系统调用' }
+    }
+    return deployRemoteWorkerViaSsh(config)
   })
 }

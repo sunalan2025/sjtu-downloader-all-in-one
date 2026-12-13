@@ -2,7 +2,7 @@
 //
 // 状态（tasks/active/queues/cookies）在 shared.ts，本模块通过 import 直接操作同一引用。
 // 调度器与 cloud 调度器通过 concurrency 的 reschedule 回调联动，不互相 import。
-// AIMD note* 在 data 事件 / finally 里调用，喂入 concurrency 模块。
+// 传输字节统计通过 noteBytes 在 data 事件中汇报给 concurrency 模块以推送实时速率。
 
 import { Agent as HttpsAgent } from 'node:https'
 import { createWriteStream, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
@@ -61,6 +61,34 @@ import { notifyConcurrencySlotAvailable } from '../canvas/orchestrator'
 import { sanitizeForLog } from '../canvas/safe-fetch'
 import { globalSpeedLimiter } from '../../shared/utils'
 import { updateBackupRuntimeSpec } from '../backup/runtime'
+import type { DownloadTaskSpec } from '../../shared/types'
+
+/** 双备份「先落盘、后复传」回调：本地落盘并校验完成后自动触发关联的云盘上传（避免循环导入 cloud.ts） */
+let deferredCloudUploadHandler: ((spec: DownloadTaskSpec, localFilePath: string) => void) | null = null
+
+export function setDeferredCloudUploadHandler(
+  fn: ((spec: DownloadTaskSpec, localFilePath: string) => void) | null
+): void {
+  deferredCloudUploadHandler = fn
+}
+
+function triggerDeferredCloudUpload(spec: DownloadTaskSpec, localFilePath: string): void {
+  if (!spec.deferredCloudUpload) return
+  deferredCloudUploadHandler?.(spec, localFilePath)
+}
+
+function localProgressMeta(spec: DownloadTaskSpec): {
+  transferKind: 'course-download'
+  canPause: boolean
+  resumeMode: 'range' | 'restart'
+} {
+  const hls = isHlsStreamTask(spec)
+  return {
+    transferKind: 'course-download',
+    canPause: !hls,
+    resumeMode: hls ? 'restart' : 'range'
+  }
+}
 
 export function scheduleNext(): void {
   if (getIsQuitting()) return
@@ -128,8 +156,10 @@ async function runTask(t: TaskRuntime): Promise<void> {
           received: 0,
           total: 0,
           filePath: t.filePath,
+          ...localProgressMeta(t.spec),
           message: '已存在，跳过'
         })
+        triggerDeferredCloudUpload(t.spec, t.filePath)
         scheduleCleanupTask(t.spec.taskId, false)
         return
       }
@@ -154,7 +184,8 @@ async function runTask(t: TaskRuntime): Promise<void> {
     taskId: t.spec.taskId,
     state: 'downloading',
     received: t.received,
-    total: t.total
+    total: t.total,
+    filePath: t.filePath
   })
 
   try {
@@ -195,8 +226,10 @@ async function runTask(t: TaskRuntime): Promise<void> {
           state: 'done',
           received: t.received,
           total: t.total || t.received,
-          filePath: t.filePath
+          filePath: t.filePath,
+          ...localProgressMeta(t.spec)
         })
+        triggerDeferredCloudUpload(t.spec, t.filePath)
         scheduleCleanupTask(t.spec.taskId, false)
         return
       } catch (err) {
@@ -270,8 +303,10 @@ async function runTask(t: TaskRuntime): Promise<void> {
       state: 'done',
       received: t.received,
       total: t.total || t.received,
-      filePath: t.filePath
+      filePath: t.filePath,
+      ...localProgressMeta(t.spec)
     })
+    triggerDeferredCloudUpload(t.spec, t.filePath)
     scheduleCleanupTask(t.spec.taskId, false)
   } catch (err) {
     // 经过 await 后 pauseTask / cancelTask 可能已经把 state 改了；TS narrow 看不到，强转一下
@@ -572,6 +607,9 @@ function cancelTaskCore(id: string): void {
     t.state = 'cancelled'
     active.delete(id)
     emitProgress({ taskId: id, state: 'cancelled', received: t.received, total: t.total, message: '已取消' })
+    if (t.spec.deferredCloudUpload && !id.endsWith('_cloud')) {
+      emitProgress({ taskId: id + '_cloud', state: 'cancelled', received: 0, total: 0, message: '已取消' })
+    }
     if (wasActive) {
       destroyLocalHandles(t, 'cancelled')
     } else {
@@ -590,6 +628,9 @@ function cancelTaskCore(id: string): void {
       try { unlinkSync(stopped.partPath) } catch { /* already removed or locked; never touch the completed file */ }
     }
     emitProgress({ taskId: id, state: 'cancelled', received: 0, total: 0, message: '已取消' })
+    if (stopped?.spec.deferredCloudUpload && !id.endsWith('_cloud')) {
+      emitProgress({ taskId: id + '_cloud', state: 'cancelled', received: 0, total: 0, message: '已取消' })
+    }
     pendingLocalIds.delete(id)
     pausedLocalIds.delete(id)
     scheduleCleanupTask(id, false)

@@ -1,6 +1,7 @@
 import { ipcMain } from 'electron'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import type {
   DownloadMode,
   DownloadTaskSpec
@@ -38,7 +39,8 @@ import {
   resumeTask,
   pauseAll,
   cancelAll,
-  resumeAll
+  resumeAll,
+  setDeferredCloudUploadHandler
 } from '../download-engine/local'
 import {
   cloudScheduleNext,
@@ -47,18 +49,109 @@ import {
   cloudResumeTask,
   cloudPauseAll,
   cloudCancelAll,
-  cloudResumeAll
+  cloudResumeAll,
+  enqueueUnifiedCloudUpload
 } from '../download-engine/cloud'
 import {
   isWorkerDelegated,
   dispatchWorkerBatch,
   cancelWorkerTask,
+  cancelAllWorkerTasks,
   isWorkerTask
 } from '../download-engine/worker-dispatch'
 import { globalSpeedLimiter, formatPathFromTemplate } from '../../shared/utils'
 import type { DownloadOptions } from '../../shared/backup'
-import { persistDownloadBatch, tryRecoverBackupTask } from '../backup/runtime'
+import { persistDownloadBatch, tryRecoverBackupTask, updateBackupUploadSession } from '../backup/runtime'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
+import { resolveLocalRootPath } from '../utils/paths'
+
+function hashCloudToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex')
+}
+
+/** 双备份「先落盘、后复传」：本地下载落盘并校验完整后，直接复用本地成品上传云盘，省去 50% CDN 流量 */
+function handoffLocalFileToCloudUpload(localSpec: DownloadTaskSpec, localFilePath: string): void {
+  const cfg = localSpec.deferredCloudUpload
+  if (!cfg) return
+  const cloudTaskId = localSpec.taskId.endsWith('_cloud') ? localSpec.taskId : `${localSpec.taskId}_cloud`
+  const cloudToken = getCachedUserToken()
+  if (!cloudToken) {
+    emitProgress({
+      taskId: cloudTaskId,
+      state: 'error',
+      received: 0,
+      total: 0,
+      fileName: basename(localFilePath) || localSpec.fileName,
+      courseName: effectiveCourseName(localSpec),
+      storageMode: 'cloudpan',
+      transferKind: 'cloud-stream',
+      canPause: true,
+      resumeMode: 'cos-multipart',
+      message: '本地已保存，但交大云盘未登录，无法自动备份至云盘'
+    })
+    return
+  }
+  if (cfg.expectedTokenHash && hashCloudToken(cloudToken) !== cfg.expectedTokenHash) {
+    emitProgress({
+      taskId: cloudTaskId,
+      state: 'error',
+      received: 0,
+      total: 0,
+      fileName: basename(localFilePath) || localSpec.fileName,
+      courseName: effectiveCourseName(localSpec),
+      storageMode: 'cloudpan',
+      transferKind: 'cloud-stream',
+      canPause: true,
+      resumeMode: 'cos-multipart',
+      message: '本地已保存，但云盘账号已切换，已停止自动备份以防传错账号'
+    })
+    return
+  }
+
+  let fingerprint: { size: number; mtimeMs: number } | undefined
+  try {
+    const info = statSync(localFilePath)
+    if (info.isFile()) fingerprint = { size: info.size, mtimeMs: info.mtimeMs }
+  } catch {
+    /* ignore */
+  }
+
+  const finalFileName = basename(localFilePath) || localSpec.fileName
+  const cloudSpec: DownloadTaskSpec = {
+    ...localSpec,
+    taskId: cloudTaskId,
+    url: '',
+    fileName: finalFileName,
+    localSourcePath: localFilePath,
+    deferredCloudUpload: undefined,
+    cloudUserToken: cloudToken,
+    cloudDestRoot: cfg.cloudDestRoot ?? localSpec.cloudDestRoot,
+    resourceSize: fingerprint?.size ?? localSpec.resourceSize
+  }
+
+  try {
+    persistDownloadBatch([
+      {
+        spec: cloudSpec,
+        backend: 'cloud',
+        options: {
+          mode: 'cloud',
+          cloudDestRoot: cloudSpec.cloudDestRoot,
+          conflictStrategy: cfg.conflictStrategy
+        }
+      }
+    ])
+    if (fingerprint) {
+      updateBackupUploadSession(cloudTaskId, undefined, fingerprint)
+    }
+  } catch {
+    /* 资源库未就绪时不阻塞本地成品上传 */
+  }
+
+  enqueueUnifiedCloudUpload(cloudSpec, cfg.conflictStrategy)
+}
+
+setDeferredCloudUploadHandler(handoffLocalFileToCloudUpload)
 
 /**
  * 注册下载子系统所有 IPC 通道 (download:*)
@@ -101,14 +194,11 @@ export async function startDownloadBatch(
               : '当前为云盘模式，但未连接交大云盘，请先连接云盘或切换为本地下载'
           }
         }
-        if ((mode === 'local' || mode === 'both') && !(options?.localDestRoot || destRoot)) {
-          return { ok: false, error: '请先选择本地下载目录' }
-        }
+        const useTwoStageBoth = mode === 'both' && !isWorkerDelegated('cloud', options?.privateWorker)
 
         // ─── 本地下载 ───
         if (mode === 'local' || mode === 'both') {
-          const root = options?.localDestRoot || destRoot
-          if (!root) throw new Error('请先选择本地下载目录')
+          const root = resolveLocalRootPath(options?.localDestRoot || destRoot)
 
           const isCanvas = specs.some(s => isCanvasSpec(s))
           const isCnmooc = specs.some(s => isCnmoocSpec(s))
@@ -125,7 +215,7 @@ export async function startDownloadBatch(
               '',
               '未完成任务会保存到资源库，重启后可在「资源库 → 任务恢复」继续。',
               '请保留 .part 文件。支持 Range 且资源版本未变时会继续下载；',
-              'HLS、云盘上传或无法验证来源的文件会安全地重新传输。',
+              '分段视频流或已过期的云盘会话会安全地重新传输。',
               '',
               '已下载完成的 .mp4 视频不会被清理，可放心保留。',
               '',
@@ -153,24 +243,63 @@ export async function startDownloadBatch(
             })
             const filePath = join(localBase, ...relPath.split('/'))
             const partPath = filePath + '.part'
-            admissions.push({ spec, filePath, partPath })
+            const localSpec: DownloadTaskSpec = useTwoStageBoth
+              ? {
+                  ...spec,
+                  cloudUserToken: undefined,
+                  deferredCloudUpload: {
+                    cloudDestRoot: options?.cloudDestRoot ?? spec.cloudDestRoot,
+                    conflictStrategy: options?.conflictStrategy,
+                    expectedTokenHash: cloudToken ? hashCloudToken(cloudToken) : undefined
+                  }
+                }
+              : { ...spec, cloudUserToken: undefined }
+            admissions.push({ spec: localSpec, filePath, partPath })
           }
           persistDownloadBatch(admissions.map(({ spec, filePath, partPath }) => ({ spec, backend: 'local', options: { ...options, localDestRoot: root, mode: 'local' }, paths: { filePath, partPath } })))
           for (const { spec, filePath, partPath } of admissions) {
-            pendingLocal.push({ spec: { ...spec, cloudUserToken: undefined }, filePath, partPath })
+            pendingLocal.push({ spec, filePath, partPath })
             pendingLocalIds.add(spec.taskId)
             if (options?.conflictStrategy) conflictStrategyByTask.set(spec.taskId, options.conflictStrategy)
             if (options?.privateWorker?.enabled && options.privateWorker.endpointUrl?.trim()) {
               workerConfigByTask.set(spec.taskId, options.privateWorker)
             }
             registerTaskMeta(spec.taskId, { fileName: spec.fileName, courseName: effectiveCourseName(spec) })
-            emitProgress({ taskId: spec.taskId, state: 'pending', received: 0, total: 0, fileName: spec.fileName, courseName: effectiveCourseName(spec) })
+            emitProgress({
+              taskId: spec.taskId,
+              state: 'pending',
+              received: 0,
+              total: 0,
+              fileName: spec.fileName,
+              courseName: effectiveCourseName(spec),
+              filePath,
+              transferKind: 'course-download',
+              canPause: !spec.isHls,
+              resumeMode: spec.isHls ? 'restart' : 'range'
+            })
+            if (useTwoStageBoth) {
+              const cloudTaskId = `${spec.taskId}_cloud`
+              registerTaskMeta(cloudTaskId, { fileName: spec.fileName, courseName: effectiveCourseName(spec) })
+              emitProgress({
+                taskId: cloudTaskId,
+                state: 'pending',
+                received: 0,
+                total: 0,
+                fileName: spec.fileName,
+                courseName: effectiveCourseName(spec),
+                storageMode: 'cloudpan',
+                transferKind: 'cloud-stream',
+                canPause: true,
+                resumeMode: 'cos-multipart',
+                message: '等待本地下载完成后自动上传云盘…'
+              })
+            }
           }
           scheduleNext()
         }
 
-        // ─── 云盘上传 ───
-        if ((mode === 'cloud' || mode === 'both') && (cloudToken || remoteLocal)) {
+        // ─── 云盘上传（仅单云盘模式，或启用了校内远端节点的双备份并行代传） ───
+        if ((mode === 'cloud' || (mode === 'both' && !useTwoStageBoth)) && (cloudToken || remoteLocal)) {
           const cloudSpecs = mode === 'both'
             ? specs.map(s => ({
                 ...s,
@@ -301,6 +430,7 @@ export function registerDownloadHandlers(): void {
   handle('download:cancel-all', () => {
     cancelAll()
     cloudCancelAll()
+    cancelAllWorkerTasks()
     return { ok: true }
   })
 

@@ -24,7 +24,7 @@ import { invalidateCalendarLogin } from './schedule/schedule-fetcher'
 import { cancelUpdate } from './updater'
 import { cleanupStaleDownloads } from './cleanup'
 import { sjtuSession } from './session'
-import { hydrateSjtuSession } from './auth'
+import { startStartupHydration, snapshotSjtuSessionCookies } from './auth'
 import { startEmbeddedDevWorker, stopEmbeddedDevWorker } from './private-worker'
 import { stopSshTunnel } from './ssh-tunnel'
 import {
@@ -72,6 +72,7 @@ import {
 } from './download-engine/shared'
 import { scheduleNext } from './download-engine/local'
 import { cloudScheduleNext } from './download-engine/cloud'
+import { cancelAllWorkerTasks } from './download-engine/worker-dispatch'
 import { isSafeExternalUrl } from '../shared/utils'
 
 // IPC 领域模块
@@ -157,18 +158,17 @@ app.whenReady().then(async () => {
   setSession(sjtuSession()) // 云盘 API 使用 Electron session（走系统代理）
   setCanvasSession(sjtuSession()) // Canvas 使用同一个持久化 session（共享 jAccount 登录态）
 
-  // ─── 会话持久化与启动恢复（R1-F1, R1-F3） ───
-  void (async () => {
-    try {
-      const hydAuth = await hydrateSjtuSession()
+  // ─── 会话持久化与启动恢复（R1-F1, R1-F3；通过单例 Promise 与 auth:status 同步，彻底消除启动竞态） ───
+  void startStartupHydration()
+    .then(hydAuth => {
       console.log(
         '[startup] 会话恢复状态:',
         hydAuth.loggedIn ? '已登录' : '未登录/需重新认证'
       )
-    } catch (e) {
+    })
+    .catch(e => {
       console.error('[startup] 会话恢复失败（不阻塞启动）:', e)
-    }
-  })()
+    })
 
   setCanvasEmitter((channel, data) => {
     const w = getMainWindow()
@@ -229,6 +229,7 @@ app.whenReady().then(async () => {
 
 /** 退出前清理：销毁所有活跃的 HTTP 请求、文件流、定时器 */
 function cleanupOnQuit(): void {
+  void snapshotSjtuSessionCookies().catch(() => {})
   checkpointBackupBeforeQuit()
   stopBackupService()
   setIsQuitting(true)
@@ -252,6 +253,7 @@ function cleanupOnQuit(): void {
   stopEmbeddedDevWorker().catch(() => undefined)
   stopSshTunnel().catch(() => undefined)
   stopNetworkResumeTimer()
+  cancelAllWorkerTasks()
 
   for (const [, t] of tasks) {
     if (t.state === 'downloading' || t.state === 'pending') {

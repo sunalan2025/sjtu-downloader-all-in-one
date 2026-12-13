@@ -68,6 +68,21 @@ export interface BackupResource {
   excludedReason?: string
 }
 
+export interface UploadSessionSnapshot {
+  confirmKey: string
+  domain: string
+  uploadId: string
+  cosPath: string
+  nextPart: number
+  bytesReceived: number
+  uploadedParts: number[]
+}
+
+export interface SourceFileFingerprint {
+  size: number
+  mtimeMs: number
+}
+
 export interface BackupTask {
   id: string
   owner: string
@@ -81,6 +96,10 @@ export interface BackupTask {
   options: DownloadOptions
   filePath?: string
   partPath?: string
+  /** Persisted sanitized COS multipart session for cross-restart cloud upload resume (no credentials stored). */
+  uploadSession?: UploadSessionSnapshot
+  /** Local source file size/mtime fingerprint for manual/deferred uploads to detect file modifications before resuming. */
+  sourceFileFingerprint?: SourceFileFingerprint
   progress: DownloadProgress
   createdAt: number
   updatedAt: number
@@ -135,10 +154,7 @@ export interface BackupApi {
   checkSubscription: (id: string) => Promise<BackupResult>
   fillMissing: (id: string) => Promise<BackupResult>
   recover: (taskIds: string[]) => Promise<BackupResult>
-  dismissRecovery: (taskIds: string[]) => Promise<BackupResult>
   cancelRecovery: (taskIds: string[]) => Promise<BackupResult>
-  verifyLocal: () => Promise<BackupResult>
-  openCopy: (resourceId: string, copyKey: string) => Promise<BackupResult>
   onChanged: (cb: () => void) => () => void
 }
 

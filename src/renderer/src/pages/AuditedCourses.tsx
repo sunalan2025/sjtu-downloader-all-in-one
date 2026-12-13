@@ -1,9 +1,9 @@
-import { PageHeader } from '../components/ui'
 import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react'
 import { useAppStore, useDownloadStats, useEffectiveProgress } from '../store/app'
 import { useShallow } from 'zustand/shallow'
 import { Spinner } from '../components/Spinner'
-import { useDownloadCompletion } from '../hooks/useSharedBrowserHooks'
+import { useDownloadCompletion, useRelogin } from '../hooks/useSharedBrowserHooks'
+import { isAuthSessionError } from '@shared/utils'
 import { submitDownloadBatch } from '../download/submit'
 import { auditedTaskId } from '../download/taskIds'
 import { computeBatchStats } from '../download/progress'
@@ -87,7 +87,7 @@ export function AuditedCourses() {
 
   // PERF: batch related primitive selectors with useShallow to reduce selector calls per render
   const {
-    setAuth, setStage, scanState, scanMessage, courses, tasksByCourse,
+    scanState, scanMessage, courses, tasksByCourse,
     downloadMode,
     cloudLinkedIds, downloading, setScan, setCourses, setTasksForCourse,
     resetScanResults,
@@ -95,8 +95,6 @@ export function AuditedCourses() {
     courseViewMode, setCourseViewMode,
     videoQualityOption
   } = useAppStore(useShallow(s => ({
-    setAuth: s.setAuth,
-    setStage: s.setStage,
     scanState: s.scanState,
     scanMessage: s.scanMessage,
     courses: s.courses,
@@ -270,7 +268,7 @@ export function AuditedCourses() {
     const chosen = allTasks.filter(t => selected.has(t.taskId))
 
     // 清空上一轮 batchTaskIds（不动 progress——progress 的 done 态用于下方跳过已完成），
-    // 防 OverallProgressBar total 跨批次累积。
+    // 避免底部动作岛进度环的 total 跨批次累积。
     useAppStore.getState().resetBatchTaskIds()
 
     // 按 lecture (videoId) 分组：一次 vod-info 同时解出教师 + PPT 两路
@@ -378,9 +376,7 @@ export function AuditedCourses() {
     window.api.download.resumeAll().catch(() => undefined)
   }, [])
 
-  // completed/failed 直接取自 useDownloadStats 的编码结果，
-  // 不再订阅整个 progress map（避免每 2s 进度回调重算 + 重渲染 ActionBar）
-  // 下载进度统计改由 OverallProgressBar（订阅全局 progress map）统一展示
+  // 批量下载进度环由 NetdiskCourseExplorer / FloatingCommandIsland 基于 batchTaskIds 统一展示
 
   const progressMap = useAppStore(s => s.progress)
 
@@ -515,11 +511,7 @@ export function AuditedCourses() {
     videoQualityOption, handleSingleDownloadTask
   ])
 
-  const handleRelogin = useCallback(() => {
-    setAuth({ loggedIn: false, expired: true })
-    resetScanResults()
-    setStage('login')
-  }, [setAuth, resetScanResults, setStage])
+  const handleRelogin = useRelogin()
 
   // ── 导航与选择态解耦：进入子文件夹/分类时自动清空全选态，保持未选择状态 ──
   const handleNavigate = useCallback(
@@ -542,7 +534,6 @@ export function AuditedCourses() {
 
   return (
     <div className="ui-page">
-      <PageHeader title="旁听课程" description="浏览旁听课程与录播资源" />
       {/* 顶部粘性操作栏 (搜索 + 刷新 + 已选统计 + 全选 + 立即下载) */}
       <div className="ui-toolbar justify-between sticky top-0 z-30 no-drag">
         <div className="flex min-w-0 flex-wrap items-center gap-3">
@@ -639,7 +630,7 @@ const ErrorHero = memo(function ErrorHero({
   onRetry: () => void
   onRelogin?: () => void
 }) {
-  const isAuthIssue = msg.includes('失效') || msg.includes('过期') || msg.includes('登录')
+  const isAuthIssue = isAuthSessionError(msg)
   return (
     <div className="relative mx-auto flex h-full max-w-md flex-col items-center justify-center text-center">
       <div className="pointer-events-none absolute inset-0 -z-10 bg-hero-radial opacity-60 blur-2xl" />
@@ -663,7 +654,7 @@ const ErrorHero = memo(function ErrorHero({
             onClick={onRelogin}
             className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-4 text-sm font-medium text-text-1 shadow-2xs transition-all duration-200 hover:bg-surface-1 hover:border-bd-strong active:scale-[0.98] cursor-pointer"
           >
-            重新登录授权
+            重新登录
           </button>
         )}
       </div>

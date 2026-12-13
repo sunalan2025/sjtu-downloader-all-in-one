@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron'
 import type Electron from 'electron'
 import type { ScheduleEvent, JiaowuCourseItem, JiaowuScheduleResult } from '../../shared/types'
 import { safeFetch } from '../canvas/safe-fetch'
+import { updateAccountIdentity, snapshotSjtuSessionCookies } from '../auth'
 
 export const JIAOWU_BASE = 'https://i.sjtu.edu.cn'
 const JIAOWU_LOGIN_URL = 'https://i.sjtu.edu.cn/jaccountlogin'
@@ -160,6 +161,7 @@ export async function ensureJiaowuLoggedIn(ses: Electron.Session): Promise<boole
       const ok = await completeJiaowuSso(ses)
       if (ok) {
         _jiaowuSsoDone = true
+        void snapshotSjtuSessionCookies(ses).catch(() => {})
         return true
       }
       return false
@@ -267,6 +269,10 @@ export async function fetchJiaowuSchedule(
       : json.xsxx?.XH && json.xsxx.XH.length >= 3
         ? '20' + json.xsxx.XH.slice(1, 3)
         : undefined
+
+    if (json.xsxx?.XM || json.xsxx?.XH) {
+      updateAccountIdentity({ name: json.xsxx?.XM, studentId: json.xsxx?.XH })
+    }
 
     return {
       ok: true,

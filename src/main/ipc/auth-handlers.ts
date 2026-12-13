@@ -12,7 +12,8 @@ import {
   setJwtToken,
   clearAuthState,
   exchangeVsjtuJwtByCode,
-  ensureVsjtuLogin
+  ensureVsjtuLogin,
+  waitForStartupHydration
 } from '../auth'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 
@@ -51,14 +52,8 @@ export function registerAuthHandlers(): void {
     return { loggedIn: false, checkedAt: new Date().toISOString() }
   })
 
-  handle('auth:clear', async () => {
-    clearAuthState()
-    clearCachedCredentials()
-    await clearSjtuSession()
-    return { loggedIn: false, checkedAt: new Date().toISOString() }
-  })
-
   handle('auth:status', async (_e, force?: boolean) => {
+    await waitForStartupHydration()
     const info = await getAuthInfo(force)
     return {
       loggedIn: info.loggedIn,

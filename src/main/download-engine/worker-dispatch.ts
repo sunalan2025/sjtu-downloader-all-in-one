@@ -10,15 +10,17 @@
 
 import type { DownloadMode, DownloadTaskSpec, PrivateWorkerConfig, DownloadState, PrivateWorkerTaskPayload } from '../../shared/types'
 import { registerTaskMeta, emitProgress, getDownloadSnapshot } from './progress'
-import { effectiveCourseName, resolveDirectUrl } from './shared'
+import { effectiveCourseName, resolveDirectUrl, activeWorkerIds } from './shared'
 import { sjtuSession } from '../session'
 import { CANVAS_BASE_URL } from '../../shared/types'
 import {
   isWorkerDelegated,
   dispatchPrivateWorkerTask,
   queryPrivateWorkerTask,
+  queryPrivateWorkerTasksBatch,
   cancelPrivateWorkerTask
 } from '../private-worker'
+import type { PrivateWorkerTaskRecord } from '../private-worker'
 import { cloudRemotePath } from './cloud'
 import { getCachedUserToken } from '../cloudpan'
 import { getWorkerAuthToken } from '../credentials'
@@ -78,24 +80,86 @@ export function buildWorkerPayload(params: BuildWorkerPayloadParams): PrivateWor
 }
 
 const activeWorkerTrackers = new Map<string, { abort: () => void; workerUrl: string; authToken?: string }>()
+const pendingWorkerBatchIds = new Set<string>()
+const cancelledWorkerIds = new Set<string>()
+const batchPollCache = new Map<string, { expiresAt: number; promise: Promise<Record<string, PrivateWorkerTaskRecord> | null> }>()
+const batchUnsupportedUrls = new Set<string>()
 
 /**
  * 查询指定任务当前是否正在由 Worker 代理执行
  */
 export function isWorkerTask(taskId: string): boolean {
-  return activeWorkerTrackers.has(taskId) || (!taskId.endsWith('_cloud') && activeWorkerTrackers.has(taskId + '_cloud'))
+  return (
+    activeWorkerTrackers.has(taskId) ||
+    pendingWorkerBatchIds.has(taskId) ||
+    (!taskId.endsWith('_cloud') &&
+      (activeWorkerTrackers.has(taskId + '_cloud') || pendingWorkerBatchIds.has(taskId + '_cloud')))
+  )
 }
 
 /**
- * 取消当前正在中转执行的指定任务
+ * 取消当前正在中转执行的指定任务（覆盖尚在直链解析/排队等待派发中的批次任务）
  */
 export function cancelWorkerTask(taskId: string): void {
+  const wasPending = pendingWorkerBatchIds.delete(taskId)
   const tracker = activeWorkerTrackers.get(taskId)
+  if (wasPending || tracker) {
+    cancelledWorkerIds.add(taskId)
+    activeWorkerIds.delete(taskId)
+  }
   if (tracker) {
     tracker.abort()
     activeWorkerTrackers.delete(taskId)
     void cancelPrivateWorkerTask(tracker.workerUrl, taskId, tracker.authToken).catch(() => {})
   }
+}
+
+/**
+ * 取消所有正在中转执行的任务（供全局取消与应用退出清理调用）
+ */
+export function cancelAllWorkerTasks(): void {
+  const ids = new Set<string>([...activeWorkerTrackers.keys(), ...pendingWorkerBatchIds])
+  for (const id of ids) {
+    cancelWorkerTask(id)
+    emitProgress({ taskId: id, state: 'cancelled', received: 0, total: 0, message: '已取消' })
+  }
+}
+
+async function fetchWorkerTaskState(
+  workerUrl: string,
+  taskId: string,
+  authToken: string | undefined,
+  pollIntervalMs: number
+): Promise<PrivateWorkerTaskRecord | undefined> {
+  const peerIds: string[] = []
+  for (const [id, tr] of activeWorkerTrackers.entries()) {
+    if (tr.workerUrl === workerUrl && tr.authToken === authToken) peerIds.push(id)
+  }
+
+  // 多任务共节点时走批量查询接口，将 N 次/秒 HTTP 轮询合并为 1 次
+  if (peerIds.length > 1 && !batchUnsupportedUrls.has(workerUrl)) {
+    const cacheKey = `${workerUrl}::${authToken || ''}`
+    const now = Date.now()
+    let cached = batchPollCache.get(cacheKey)
+    if (!cached || cached.expiresAt <= now) {
+      const promise = queryPrivateWorkerTasksBatch(workerUrl, peerIds, authToken).then(res => {
+        if (res.unsupported) {
+          batchUnsupportedUrls.add(workerUrl)
+          return null
+        }
+        return res.ok && res.tasks ? res.tasks : null
+      })
+      cached = { expiresAt: now + Math.max(80, Math.floor(pollIntervalMs * 0.8)), promise }
+      batchPollCache.set(cacheKey, cached)
+    }
+    const batchMap = await cached.promise
+    if (batchMap && batchMap[taskId]) {
+      return batchMap[taskId]
+    }
+  }
+
+  const queryRes = await queryPrivateWorkerTask(workerUrl, taskId, authToken)
+  return queryRes.ok ? queryRes.task : undefined
 }
 
 /**
@@ -152,24 +216,32 @@ export async function pollWorkerTaskProgress(
   }
   const tracker = { abort, workerUrl, authToken: authToken?.trim() || undefined }
   activeWorkerTrackers.set(taskId, tracker)
+  activeWorkerIds.add(taskId)
 
   const effectiveAuth = tracker.authToken || (await getWorkerAuthToken()) || undefined
   tracker.authToken = effectiveAuth
 
   const startTime = Date.now()
 
+  const storageMode: 'server_local' | 'cloudpan' = isServerLocal ? 'server_local' : 'cloudpan'
+  const workerMeta = {
+    storageMode,
+    transferKind: 'worker-relay' as const,
+    canPause: false,
+    resumeMode: 'remote-reattach' as const
+  }
+
   try {
     while (!aborted && Date.now() - startTime < maxPollTimeMs) {
       await new Promise(r => setTimeout(r, pollIntervalMs))
       if (aborted) break
 
-      const queryRes = await queryPrivateWorkerTask(workerUrl, taskId, effectiveAuth)
-      if (!queryRes.ok || !queryRes.task) {
+      const task = await fetchWorkerTaskState(workerUrl, taskId, effectiveAuth, pollIntervalMs)
+      if (!task) {
         // 网络抖动，继续轮询重试
         continue
       }
 
-      const task = queryRes.task
       const resolvedPath = task.targetPath || fallbackTargetPath || fileName
       const totalBytes = task.totalBytes || fileSize || 0
       const receivedBytes = task.receivedBytes || 0
@@ -184,12 +256,29 @@ export async function pollWorkerTaskProgress(
           courseName: course,
           filePath: isServerLocal ? resolvedPath : undefined,
           cloudPath: !isServerLocal ? resolvedPath : undefined,
-          message: isServerLocal ? '已保存至中转服务器磁盘' : '已转存至交大云盘'
+          ...workerMeta,
+          message: isServerLocal ? '已保存至校内节点磁盘' : '已由校内节点转存至交大云盘'
         })
         return
       }
 
-      if (task.status === 'failed') {
+      if (task.status === 'skipped') {
+        emitProgress({
+          taskId,
+          state: 'skipped',
+          received: totalBytes || receivedBytes,
+          total: totalBytes || receivedBytes,
+          fileName,
+          courseName: course,
+          filePath: isServerLocal ? resolvedPath : undefined,
+          cloudPath: !isServerLocal ? resolvedPath : undefined,
+          ...workerMeta,
+          message: isServerLocal ? '校内节点已存在同名文件，已跳过' : '云盘已存在同名文件，已跳过'
+        })
+        return
+      }
+
+      if (task.status === 'failed' || task.status === 'error') {
         emitProgress({
           taskId,
           state: 'error',
@@ -197,7 +286,8 @@ export async function pollWorkerTaskProgress(
           total: totalBytes,
           fileName,
           courseName: course,
-          message: task.error || '中转服务器处理失败'
+          ...workerMeta,
+          message: task.error || '校内节点处理失败'
         })
         return
       }
@@ -210,7 +300,8 @@ export async function pollWorkerTaskProgress(
           total: totalBytes,
           fileName,
           courseName: course,
-          message: '中转任务已取消'
+          ...workerMeta,
+          message: '远端任务已取消'
         })
         return
       }
@@ -223,7 +314,8 @@ export async function pollWorkerTaskProgress(
         total: totalBytes,
         fileName,
         courseName: course,
-        message: isServerLocal ? '中转服务器下载中…' : '中转服务器转存云盘中…'
+        ...workerMeta,
+        message: isServerLocal ? '校内节点下载中…' : '校内节点转存云盘中…'
       })
     }
 
@@ -239,6 +331,7 @@ export async function pollWorkerTaskProgress(
         total: fileSize,
         fileName,
         courseName: course,
+        ...workerMeta,
         message: '中转任务已停止'
       })
       return
@@ -252,10 +345,12 @@ export async function pollWorkerTaskProgress(
       total: fileSize,
       fileName,
       courseName: course,
-      message: '中转任务等待超时'
+      ...workerMeta,
+      message: '远端节点任务等待超时'
     })
   } finally {
     activeWorkerTrackers.delete(taskId)
+    activeWorkerIds.delete(taskId)
   }
 }
 
@@ -285,6 +380,9 @@ export async function dispatchWorkerBatch(
   catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
 
   for (const spec of specs) {
+    cancelledWorkerIds.delete(spec.taskId)
+    pendingWorkerBatchIds.add(spec.taskId)
+    activeWorkerIds.add(spec.taskId)
     const course = effectiveCourseName(spec)
     const rawSpec = spec as { fileSize?: number; destRelPath?: string; categoryName?: string }
     const fileSize = rawSpec.fileSize || 0
@@ -300,7 +398,11 @@ export async function dispatchWorkerBatch(
       total: fileSize,
       fileName: spec.fileName,
       courseName: course,
-      message: '正在向中转服务器派发…'
+      storageMode: isServerLocal ? 'server_local' : 'cloudpan',
+      transferKind: 'worker-relay',
+      canPause: false,
+      resumeMode: 'remote-reattach',
+      message: '正在派发至校内节点…'
     })
   }
 
@@ -312,6 +414,12 @@ export async function dispatchWorkerBatch(
     const runWorkerSlot = async (): Promise<void> => {
       while (nextIndex < specs.length) {
         const spec = specs[nextIndex++]
+        if (cancelledWorkerIds.has(spec.taskId)) {
+          pendingWorkerBatchIds.delete(spec.taskId)
+          cancelledWorkerIds.delete(spec.taskId)
+          activeWorkerIds.delete(spec.taskId)
+          continue
+        }
         const course = effectiveCourseName(spec)
         const rawSpec = spec as { fileSize?: number; destRelPath?: string; categoryName?: string }
         const fileSize = rawSpec.fileSize || 0
@@ -333,6 +441,7 @@ export async function dispatchWorkerBatch(
               total: fileSize
             }
             const resolvedOk = await resolveDirectUrl(taskCtx, !isServerLocal)
+            if (cancelledWorkerIds.has(spec.taskId)) continue
             updateBackupRuntimeSpec(spec)
             if (!resolvedOk || !spec.url) {
               emitProgress({
@@ -348,7 +457,9 @@ export async function dispatchWorkerBatch(
             }
           }
 
-          // 2. 协议检查：当前远端中转机未部署 ffmpeg，暂不支持 HLS (.m3u8) 切片合成，需提示回退本地处理
+          if (cancelledWorkerIds.has(spec.taskId)) continue
+
+          // 2. 协议检查：当前远端节点未部署 ffmpeg，暂不支持分段流媒体 (.m3u8) 合并，需提示回退本地处理
           if (spec.isHls || (spec.url && spec.url.includes('.m3u8'))) {
             emitProgress({
               taskId: spec.taskId,
@@ -357,13 +468,18 @@ export async function dispatchWorkerBatch(
               total: fileSize,
               fileName: spec.fileName,
               courseName: course,
-              message: '该视频为 HLS 分片流，中转机暂不支持 remux，请使用本地下载'
+              storageMode: isServerLocal ? 'server_local' : 'cloudpan',
+              transferKind: 'worker-relay',
+              canPause: false,
+              resumeMode: 'restart',
+              message: '该课程视频为分段流媒体，远端节点暂不支持合并，请切换为本地下载'
             })
             continue
           }
 
           // 3. 预解析可能需要鉴权的 Canvas 文件端点为纯净 S3 签名直链
           const directUrl = await resolveDirectCanvasUrl(spec.url)
+          if (cancelledWorkerIds.has(spec.taskId)) continue
           if (!directUrl) {
             emitProgress({
               taskId: spec.taskId,
@@ -404,7 +520,15 @@ export async function dispatchWorkerBatch(
             effectiveWorkerAuth
           )
 
+          if (cancelledWorkerIds.has(spec.taskId)) {
+            if (res.ok) {
+              void cancelPrivateWorkerTask(worker.endpointUrl, spec.taskId, effectiveWorkerAuth).catch(() => {})
+            }
+            continue
+          }
+
           if (res.ok) {
+            pendingWorkerBatchIds.delete(spec.taskId)
             await pollWorkerTaskProgress(
               worker.endpointUrl,
               spec.taskId,
@@ -427,6 +551,7 @@ export async function dispatchWorkerBatch(
             })
           }
         } catch (err) {
+          if (cancelledWorkerIds.has(spec.taskId)) continue
           emitProgress({
             taskId: spec.taskId,
             state: 'error',
@@ -436,6 +561,12 @@ export async function dispatchWorkerBatch(
             courseName: course,
             message: err instanceof Error ? err.message : '中转派发异常'
           })
+        } finally {
+          pendingWorkerBatchIds.delete(spec.taskId)
+          cancelledWorkerIds.delete(spec.taskId)
+          if (!activeWorkerTrackers.has(spec.taskId)) {
+            activeWorkerIds.delete(spec.taskId)
+          }
         }
       }
     }

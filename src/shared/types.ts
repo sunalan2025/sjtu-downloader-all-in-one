@@ -285,7 +285,7 @@ export interface DownloadTaskSpec {
   category?: string
   /** 存储目标模式：中转服务器本地磁盘或转存至交大云盘 */
   storageMode?: PrivateWorkerStorageMode
-  /** 任务来源（如 'canvas-files' | 'cloudpan' 等） */
+  /** 任务来源（如 'canvas-files' | 'cloudpan' | 'cloudpan-upload' 等） */
   source?: string
   /** 原始文件 ID（用于恢复直链，避免依赖 taskId 字符串切分） */
   rawFileId?: number
@@ -293,6 +293,17 @@ export interface DownloadTaskSpec {
   courseId?: number
   /** 云盘远程路径（单文件或路径分段数组） */
   cloudRemotePath?: string | string[]
+  /** 本地源文件路径（用于云盘手动上传或双备份「先落盘、后复传」阶段二直接读取本地成品上传） */
+  localSourcePath?: string
+  /** 显式指定的云盘完整目标路径（如 '2026/作业/a.pdf'；手动上传时优先使用） */
+  cloudTargetPath?: string
+  /** 双备份「先落盘、后复传」模式下，本地下载完成后自动触发云盘上传的附加配置 */
+  deferredCloudUpload?: {
+    cloudDestRoot?: string
+    conflictStrategy?: FileConflictStrategy
+    /** 提交任务时云盘账号 token 的单向 SHA-256 指纹（用于切号防串号校验，绝不落盘明文 token） */
+    expectedTokenHash?: string
+  }
 }
 
 /** 下载/上传任务状态机 */
@@ -327,6 +338,12 @@ export interface DownloadProgress {
   unit?: 'bytes' | 'count'
   /** 存储目标模式：中转服务器本地磁盘或转存至交大云盘 */
   storageMode?: PrivateWorkerStorageMode
+  /** 传输任务来源类型（用于传输中心筛选与能力标识） */
+  transferKind?: 'course-download' | 'cloud-stream' | 'manual-upload' | 'worker-relay'
+  /** 断点续传与控制能力标识 */
+  canPause?: boolean
+  /** 恢复策略语义：range=本地断点续传, cos-multipart=云盘分片续传, remote-reattach=远端状态重连, restart=安全重传 */
+  resumeMode?: 'range' | 'cos-multipart' | 'remote-reattach' | 'restart'
 }
 
 /** 实时传输速度（字节/秒），由主进程 1s 推送一次，EMA 平滑后 */
@@ -625,12 +642,6 @@ export interface CanvasLectureDownloadItem {
   ppt?: CanvasVideoSession
 }
 
-/** 课堂实录 AI 语音逐字稿与字幕导出选项 */
-export interface CanvasTranscriptExportOptions {
-  exportSrt?: boolean
-  exportMarkdown?: boolean
-}
-
 /** Canvas 课程作业与提交归档导出选项 */
 export interface CanvasAssignmentExportOptions {
   exportMarkdown: boolean
@@ -695,23 +706,6 @@ export interface CnmoocSelectedItem extends CnmoocItem {
 
 /** cnmooc 资源类型过滤 */
 export type CnmoocResourceFilter = 'all' | 'video' | 'document'
-
-// ─────────────────────────────────────────────────────────────
-// vod-info API 响应结构（用于 resolveDirectUrl 类型安全）
-// ─────────────────────────────────────────────────────────────
-
-/** vod-info-by-course-id 返回的单路视频信息 */
-export interface VodVideoInfo {
-  /** 视角编号：0=教师, 3=PPT */
-  angle: number
-  /** 各播放直链（通常只有一个元素） */
-  extendPlayUrls?: string[]
-}
-
-/** vod-info-by-course-id 接口返回的 data 字段结构 */
-export interface VodInfoData {
-  videoInfos?: VodVideoInfo[]
-}
 
 // ─────────────────────────────────────────────────────────────
 // Canvas PPT 课件下载相关
@@ -780,23 +774,12 @@ export interface DownloadHistoryItem {
   storageMode?: PrivateWorkerStorageMode
 }
 
-/** 任务元数据通用接口 */
-export interface DownloadTaskMeta {
-  taskId?: string
-  fileName?: string
-  courseName?: string
-  storageMode?: PrivateWorkerStorageMode
-  [key: string]: unknown
-}
-
 // ─────────────────────────────────────────────────────────────
 // Window API 契约（渲染进程与主进程 IPC）
 // ─────────────────────────────────────────────────────────────
 
 export interface CloudPanApi extends CloudDriveApi {
   getCachedToken: () => Promise<string | null>
-  setCachedToken: (token: string | null) => Promise<{ ok: boolean }>
-  validateToken: () => Promise<{ ok: boolean; error?: string }>
   spaceInfo: () => Promise<{ ok: boolean; info?: CloudPanSpaceInfo; error?: string }>
   directLogin: () => Promise<{ ok: boolean; userToken?: string; error?: string }>
   logout: () => Promise<{ ok: boolean }>
@@ -805,7 +788,6 @@ export interface CloudPanApi extends CloudDriveApi {
   deleteItem: (targetPath: string[], isDir: boolean) => Promise<{ ok: boolean; error?: string }>
   renameItem: (oldPath: string[], newName: string, isDir: boolean) => Promise<{ ok: boolean; error?: string }>
   getDownloadUrl: (filePath: string[]) => Promise<{ ok: boolean; url?: string; error?: string }>
-  downloadFile: (remotePath: string[], targetDir?: string) => Promise<{ ok: boolean; taskId?: string; error?: string }>
   uploadFiles: (targetDirPath: string[], folder?: boolean) => Promise<{ ok: boolean; count?: number; error?: string }>
   openInBrowser: (remotePath?: string[]) => Promise<{ ok: boolean; error?: string }>
 }
@@ -826,17 +808,6 @@ export interface MaskedCredential {
   maskedPassword: string
   createdAt: number
   lastUsedAt: number
-}
-
-export interface CredentialsApi {
-  list: () => Promise<MaskedCredential[]>
-  save: (username: string, password: string, label?: string) => Promise<{ ok: boolean; id?: string; error?: string }>
-  updateLabel: (id: string, label?: string) => Promise<{ ok: boolean; error?: string }>
-  delete: (id: string) => Promise<{ ok: boolean; error?: string }>
-  clearAll: () => Promise<{ ok: boolean; error?: string }>
-  getFillData: (id?: string) => Promise<{ ok: boolean; username?: string; password?: string; error?: string }>
-  getWorkerToken: () => Promise<string>
-  saveWorkerToken: (token: string) => Promise<void>
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -946,12 +917,6 @@ export interface IcsExportResult {
   cancelled?: boolean
 }
 
-export interface ScheduleApi {
-  fetchEvents: (options?: { startDate?: string; endDate?: string }) => Promise<ScheduleFetchResult>
-  fetchJiaowu: (xnm?: string, xqm?: string) => Promise<JiaowuScheduleResult>
-  exportIcs: (options: IcsExportOptions, events: ScheduleEvent[]) => Promise<IcsExportResult>
-}
-
 /** 校内私有中转服务存储目标模式 */
 export type PrivateWorkerStorageMode = 'cloudpan' | 'server_local'
 
@@ -1019,7 +984,7 @@ export interface PrivateWorkerTaskRecord {
   taskId: string
   fileName?: string
   storageMode?: PrivateWorkerStorageMode
-  status: 'queued' | 'downloading' | 'uploading' | 'completed' | 'failed' | 'cancelled'
+  status: 'queued' | 'downloading' | 'uploading' | 'completed' | 'failed' | 'error' | 'skipped' | 'cancelled'
   receivedBytes?: number
   totalBytes?: number
   speed?: number
@@ -1031,6 +996,25 @@ export interface PrivateWorkerTaskRecord {
 export interface PrivateWorkerTaskQueryResponse {
   ok: boolean
   task?: PrivateWorkerTaskRecord
+  error?: string
+}
+
+/** 校内私有中转服务批量任务查询响应 */
+export interface PrivateWorkerBatchQueryResponse {
+  ok: boolean
+  tasks?: Record<string, PrivateWorkerTaskRecord>
+  error?: string
+}
+
+/** 通过 SSH 一键部署远端节点结果 */
+export interface SshDeployWorkerResult {
+  success: boolean
+  endpointUrl?: string
+  authToken?: string
+  remoteNodeVersion?: string
+  latencyMs?: number
+  pid?: number
+  fallbackDockerCommand?: string
   error?: string
 }
 
@@ -1051,26 +1035,6 @@ export interface PrivateWorkerTestResult {
   version?: string
   serverName?: string
   error?: string
-}
-
-export interface WindowApi {
-  credentials: CredentialsApi
-  cloudpan: CloudPanApi
-  schedule: ScheduleApi
-  testPrivateWorker?: (
-    url: string,
-    token?: string,
-    tunnel?: PrivateWorkerTunnelConfig
-  ) => Promise<PrivateWorkerTestResult>
-  dispatchPrivateWorkerTask?: (
-    url: string,
-    task: PrivateWorkerTaskPayload,
-    token?: string
-  ) => Promise<PrivateWorkerTaskResponse>
-  getDevWorkerInfo?: () => Promise<{ isDev: boolean; devWorkerUrl: string | null }>
-  startSshTunnel?: (config: PrivateWorkerTunnelConfig) => Promise<{ success: boolean; pid?: number; error?: string }>
-  stopSshTunnel?: () => Promise<{ success: boolean; error?: string }>
-  getSshTunnelStatus?: () => Promise<SshTunnelStatus>
 }
 
 

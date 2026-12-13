@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdir, open as openAsync, rename as renameAsync, unlink as unlinkAsync } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { CanvasDownloadTaskSpec, DownloadProgress, DownloadTaskSpec } from '../../shared/types'
 import type {
@@ -10,7 +11,9 @@ import type {
   BackupResource,
   BackupTask,
   CourseSubscription,
-  DownloadOptions
+  DownloadOptions,
+  SourceFileFingerprint,
+  UploadSessionSnapshot
 } from '../../shared/backup'
 import { redactMessage, workerTarget } from './planning'
 
@@ -32,6 +35,8 @@ export function canRefreshSpec(spec: DownloadTaskSpec): boolean {
     s.refId ||
     (source === 'canvas-files' && (s.rawFileId || /_\d+$/.test(s.taskId.replace(/_cloud$/, '')))) ||
     (source === 'cloudpan' && s.cloudRemotePath) ||
+    (source === 'cloudpan-upload' && s.localSourcePath) ||
+    s.localSourcePath ||
     (source === 'cnmooc' && s.cnmoocItemId) ||
     (source === 'canvas-class-video' && s.canvasVideoId && s.canvasCourseId) ||
     (source === 'canvas-video' && s.canvasVideoId) ||
@@ -56,6 +61,9 @@ export function safeSpec(spec: DownloadTaskSpec): DownloadTaskSpec | CanvasDownl
     'courseId',
     'cloudRemotePath',
     'cloudDestRoot',
+    'localSourcePath',
+    'cloudTargetPath',
+    'deferredCloudUpload',
     'destRelPath',
     'fileSize',
     'categoryName',
@@ -126,6 +134,7 @@ export function resourceIdentity(owner: string, spec: DownloadTaskSpec): string 
   else if (s.canvasFileId) sourceId = s.canvasFileId
   else if (s.canvasVshareUuid) sourceId = s.canvasVshareUuid
   else if (s.refId) sourceId = `${s.refId}:${s.angle ?? 0}`
+  else if ((s.source as string | undefined) === 'cloudpan-upload' && s.localSourcePath) sourceId = `${s.localSourcePath}=>${s.cloudTargetPath || s.fileName}`
   else if (s.cloudRemotePath) sourceId = Array.isArray(s.cloudRemotePath) ? s.cloudRemotePath.join('/') : s.cloudRemotePath
   return digest(JSON.stringify([owner, s.source || 'audited', sourceId, !!s.extractAudio]))
 }
@@ -133,7 +142,11 @@ export function resourceIdentity(owner: string, spec: DownloadTaskSpec): string 
 export function inferCourse(spec: DownloadTaskSpec): BackupCourse {
   if (spec.backupCourse) return spec.backupCourse
   const s = spec as CanvasDownloadTaskSpec
-  const source = s.source?.startsWith('canvas') ? 'canvas' : s.source === 'cnmooc' ? 'cnmooc' : 'audited'
+  const rawSource = s.source as string | undefined
+  if (rawSource === 'cloudpan-upload' || rawSource === 'cloudpan') {
+    return { key: 'cloudpan:manual', id: 'manual', source: 'audited', name: s.courseName || '交大云盘上传' }
+  }
+  const source = rawSource?.startsWith('canvas') ? 'canvas' : rawSource === 'cnmooc' ? 'cnmooc' : 'audited'
   const id = String(s.canvasCourseId || s.courseId || s.courseName)
   return { key: `${source}:${id}`, id, source, name: s.courseName, term: s.term }
 }
@@ -146,6 +159,7 @@ export class BackupCatalog {
   private dirty = false
   private timer?: ReturnType<typeof setTimeout>
   private flushDueAt = 0
+  private flushChain: Promise<void> = Promise.resolve()
 
   constructor(
     readonly path: string,
@@ -204,7 +218,12 @@ export class BackupCatalog {
         if (!isFinished(t.progress.state)) {
           t.recovered = true
           t.progress.state = 'paused'
-          t.progress.message = t.backend === 'worker' ? '上次任务：请检查远端状态' : '上次任务已保留，点击继续恢复'
+          t.progress.message =
+            t.backend === 'worker'
+              ? '上次远端任务：请检查校内节点状态'
+              : t.backend === 'cloud' && t.uploadSession
+                ? '上次云盘上传已保留分片断点，点击继续恢复'
+                : '上次任务已保留，点击继续恢复'
         }
       }
     } catch (error) {
@@ -214,6 +233,9 @@ export class BackupCatalog {
       this.readOnly = true
     }
   }
+
+  private writeEpoch = 0
+  private lastFlushedEpoch = 0
 
   markDirty(): void {
     this.dirty = true
@@ -226,9 +248,10 @@ export class BackupCatalog {
     }
     if (this.readOnly) throw Error(this.storageError)
     if (!this.dirty) return
+    const epoch = ++this.writeEpoch
+    const temporary = `${this.path}.tmp.sync.${epoch}.${randomUUID().slice(0, 8)}`
     try {
       mkdirSync(dirname(this.path), { recursive: true })
-      const temporary = `${this.path}.tmp`
       const fd = openSync(temporary, 'w', 0o600)
       try {
         writeFileSync(fd, JSON.stringify(this.data))
@@ -237,12 +260,55 @@ export class BackupCatalog {
         closeSync(fd)
       }
       renameSync(temporary, this.path)
+      this.lastFlushedEpoch = epoch
       this.dirty = false
       this.storageError = undefined
     } catch (error) {
+      try { unlinkSync(temporary) } catch { /* ignore */ }
       this.storageError = `无法保存资源清单：${error instanceof Error ? error.message : String(error)}`
       throw error
     }
+  }
+
+  /** 非阻塞异步原子落盘，避免定时刷盘卡顿 Electron 主进程事件循环；按 writeEpoch 防止旧快照覆写同步新清单 */
+  flushAsync(): Promise<void> {
+    if (this.readOnly || !this.dirty) return this.flushChain
+    const epoch = ++this.writeEpoch
+    const snapshot = JSON.stringify(this.data)
+    this.dirty = false
+    this.flushChain = this.flushChain
+      .then(async () => {
+        if (this.readOnly || epoch <= this.lastFlushedEpoch) return
+        const temporary = `${this.path}.tmp.async.${epoch}.${randomUUID().slice(0, 8)}`
+        try {
+          await mkdir(dirname(this.path), { recursive: true })
+          const fh = await openAsync(temporary, 'w', 0o600)
+          try {
+            await fh.writeFile(snapshot, 'utf8')
+            await fh.sync()
+          } finally {
+            await fh.close()
+          }
+          // 同步 flush 若在异步写盘期间已写入更新世代，立即放弃 rename 并清理旧临时文件
+          if (this.readOnly || epoch <= this.lastFlushedEpoch) {
+            await unlinkAsync(temporary).catch(() => {})
+            return
+          }
+          await renameAsync(temporary, this.path)
+          this.lastFlushedEpoch = epoch
+          this.storageError = undefined
+        } catch (err) {
+          await unlinkAsync(temporary).catch(() => {})
+          throw err
+        }
+      })
+      .catch(error => {
+        if (epoch > this.lastFlushedEpoch) {
+          this.dirty = true
+          this.storageError = `无法保存资源清单：${error instanceof Error ? error.message : String(error)}`
+        }
+      })
+    return this.flushChain
   }
 
   scheduleFlush(delay = 1000): void {
@@ -254,11 +320,7 @@ export class BackupCatalog {
     this.flushDueAt = due
     this.timer = setTimeout(() => {
       this.timer = undefined
-      try {
-        this.flush()
-      } catch {
-        /* surfaced in snapshot */
-      }
+      void this.flushAsync()
     }, delay)
     this.timer.unref?.()
   }
@@ -385,6 +447,33 @@ export class BackupCatalog {
     if (filePath) task.filePath = filePath
     if (partPath) task.partPath = partPath
     this.scheduleFlush()
+  }
+
+  /** 持久化脱敏的 COS 分片会话（不含任何访问凭据）与本地源文件指纹，用于跨重启断点续传 */
+  updateUploadSession(
+    owner: string,
+    taskId: string,
+    session?: UploadSessionSnapshot,
+    fingerprint?: SourceFileFingerprint
+  ): void {
+    const task = this.data.tasks[`${owner}:${taskId}`]
+    if (!task) return
+    task.uploadSession = session
+      ? {
+          confirmKey: session.confirmKey,
+          domain: session.domain,
+          uploadId: session.uploadId,
+          cosPath: session.cosPath,
+          nextPart: session.nextPart,
+          bytesReceived: session.bytesReceived,
+          uploadedParts: [...session.uploadedParts]
+        }
+      : undefined
+    if (fingerprint !== undefined) {
+      task.sourceFileFingerprint = { size: fingerprint.size, mtimeMs: fingerprint.mtimeMs }
+    }
+    task.updatedAt = Date.now()
+    this.scheduleFlush(session ? 2000 : 1000)
   }
 
   saveSubscription(subscription: Omit<CourseSubscription, 'id'> & { id?: string }): CourseSubscription {

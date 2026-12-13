@@ -79,6 +79,8 @@ export const tasks = new Map<string, TaskRuntime>()
 export const active = new Set<string>()
 export const cloudTasks = new Map<string, CloudTaskRuntime>()
 export const cloudActive = new Set<string>()
+/** 活跃的远端校内节点追踪任务 ID（纳入 hasOngoingTasks 关窗拦截，避免循环导入） */
+export const activeWorkerIds = new Set<string>()
 
 // download:start 不再为每条 spec 建 TaskRuntime（3000 条会常驻占内存），
 // 而是把 spec 存进 pendingLocal/pendingCloud。调度器临下载才 shift 一个
@@ -191,6 +193,7 @@ export function sharedActiveCount(): number {
 export function hasOngoingTasks(): boolean {
   return active.size > 0
     || cloudActive.size > 0
+    || activeWorkerIds.size > 0
     || getHlsActive() > 0
     || pendingLocal.length > 0
     || pendingCloud.length > 0

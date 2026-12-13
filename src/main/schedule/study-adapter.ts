@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron'
 import type Electron from 'electron'
 import type { ScheduleEvent } from '../../shared/types'
 import { safeFetch } from '../canvas/safe-fetch'
+import { snapshotSjtuSessionCookies } from '../auth'
 
 export const STUDY_BASE = 'https://j.sjtu.edu.cn'
 const STUDY_LOGIN_URL = 'https://j.sjtu.edu.cn/app/ui/index'
@@ -238,6 +239,7 @@ export async function ensureStudyAtSjtuLoggedIn(ses: Electron.Session): Promise<
       const ok = await completeStudyAtSjtuSso(ses)
       if (ok) {
         _studyAtSjtuSsoDone = true
+        void snapshotSjtuSessionCookies(ses).catch(() => {})
         return true
       }
       return false

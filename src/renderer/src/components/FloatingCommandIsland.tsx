@@ -1,8 +1,10 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import type { DownloadMode, VideoQualityOption } from '@shared/types'
 import { getDownloadActionLabels } from '@shared/utils'
 import { useAppStore } from '../store/app'
 import { Spinner } from './Spinner'
+import { usePresenceTransition } from './FloatingDock'
+import { IconBolt, IconClipboard, IconFileText, IconFilm, IconMusic, IconServer, IconSlides } from './Icons'
 
 import type { VideoPerspective } from '@shared/types'
 export type { VideoPerspective }
@@ -38,23 +40,17 @@ export interface FloatingCommandIslandProps {
   onToggleCategory?: (category: 'files' | 'videos' | 'assignments' | 'pptPdf') => void
   /** 当前视频机位 */
   perspective?: VideoPerspective
-  /** 视频机位切换回调 */
-  onPerspectiveChange?: (perspective: VideoPerspective) => void
   /** 存储目标模式（'local' | 'cloud' | 'both'） */
   downloadMode?: DownloadMode
-  /** 存储目标模式切换回调 */
-  onDownloadModeChange?: (mode: DownloadMode) => void
   /** 触发立即下载主回调 */
   onStartDownload?: () => void
   /** 清空选择回调 */
   onClearSelection?: () => void
   /** 视频画质与音频模式偏好（可受控覆盖） */
   videoQualityOption?: VideoQualityOption
-  /** 初始是否展开视频机位悬浮菜单（静态渲染测试与受控场景用；生产挂载方不传） */
-  defaultPopoverOpen?: boolean
   /** 本轮批量下载进度（done/downloading/uploading/failed/total 及 inflight 比例和）。
    *  由挂载方（NetdiskCourseExplorer）基于 batchTaskIds 计算注入；下载中时主按钮
-   *  外圈渲染进度环并显示 done/total，替代已死亡的 OverallProgressBar 的职责。
+   *  外圈渲染进度环并显示 done/total。
    *  不传（undefined）时维持纯 CTA 形态（历史行为）。 */
   batchProgress?: {
     done: number
@@ -76,26 +72,9 @@ export const PERSPECTIVE_LABELS: Record<VideoPerspective, string> = {
   audio: '纯音频 MP3'
 }
 
-export const VIDEO_PERSPECTIVE_OPTIONS: Array<{
-  key: VideoPerspective
-  label: string
-  desc: string
-}> = [
-  { key: 'all', label: '双机位同时下载', desc: '包含教师画面与PPT投屏' },
-  { key: 'teacher', label: '仅教师视角', desc: '标准板书与教师全景' },
-  { key: 'ppt', label: '仅PPT投屏', desc: '高清讲义与屏幕共享' },
-  { key: 'audio', label: '纯音频 MP3', desc: '超省空间，随时听课' }
-]
-
-export const STORAGE_DEST_OPTIONS: Array<{ key: DownloadMode; label: string }> = [
-  { key: 'local', label: '📁 本地' },
-  { key: 'cloud', label: '☁️ 云盘' },
-  { key: 'both', label: '双备份' }
-]
-
 /**
  * 现代 Apple HIG / Raycast 风格底栏智能指挥动作岛
- * 提供选中资源容量动态计量、分类快捷过滤、视频视角下拉及主执行下载入口。
+ * 提供选中资源容量动态计量、分类快捷过滤及主执行下载入口。
  */
 export function FloatingCommandIsland({
   selectedSummary,
@@ -104,13 +83,10 @@ export function FloatingCommandIsland({
   categorySelection,
   onToggleCategory,
   perspective,
-  onPerspectiveChange: _onPerspectiveChange,
   downloadMode: _downloadMode,
-  onDownloadModeChange: _onDownloadModeChange,
   onStartDownload,
   onClearSelection,
   videoQualityOption: propVideoQuality,
-  defaultPopoverOpen: _defaultPopoverOpen = false,
   batchProgress,
   storeDownloading: propStoreDownloading
 }: FloatingCommandIslandProps): React.JSX.Element | null {
@@ -140,12 +116,12 @@ export function FloatingCommandIsland({
   const perspectiveLabel = PERSPECTIVE_LABELS[currentPerspective] || '仅教师视角'
 
   const videoChipLabel = isAudioOnly
-    ? `🎵 原声音频 ${selectedSummary.videoCount ?? 0}`
+    ? `原声音频 ${selectedSummary.videoCount ?? 0}`
     : currentPerspective === 'teacher'
-    ? `🎬 教师视频 ${selectedSummary.videoCount ?? 0}`
+    ? `教师视频 ${selectedSummary.videoCount ?? 0}`
     : currentPerspective === 'ppt'
-    ? `🎬 PPT视频 ${selectedSummary.videoCount ?? 0}`
-    : `🎬 双机位视频 ${selectedSummary.videoCount ?? 0}`
+    ? `PPT视频 ${selectedSummary.videoCount ?? 0}`
+    : `双机位视频 ${selectedSummary.videoCount ?? 0}`
 
   const videoChipTitle = isAudioOnly
     ? '当前下载模式: 仅下载原声音频（如需修改请前往「设置 - 课件与多媒体」）'
@@ -169,20 +145,20 @@ export function FloatingCommandIsland({
       if (privateWorkerConfig?.storageMode === 'server_local') {
         return {
           ...actionLabels,
-          ctaPrefix: '🖥️ 中转下载至服务器',
-          inProgressText: '中转下载中…'
+          ctaPrefix: '校内节点下载至主机',
+          inProgressText: '校内节点下载中…'
         }
       }
       return {
         ...actionLabels,
-        ctaPrefix: '⚡ 中转代传至云盘',
-        inProgressText: '中转代传中…'
+        ctaPrefix: '校内节点代传至云盘',
+        inProgressText: '校内节点代传中…'
       }
     }
     return {
       ...actionLabels,
-      ctaPrefix: '⚡ 中转下载至本地',
-      inProgressText: '中转下载中…'
+      ctaPrefix: '校内节点加速下载',
+      inProgressText: '校内节点下载中…'
     }
   }, [actionLabels, isWorkerActive, currentDownloadMode, privateWorkerConfig?.storageMode])
 
@@ -240,24 +216,39 @@ export function FloatingCommandIsland({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [handleStartDownload, onClearSelection, selectedSummary.totalItems, batchActive, storeDownloading])
 
-  // 当没有选中任何项目时平滑隐藏。
-  // [Bug Fix] 下载进行中不隐藏：岛的进度环是批量进度的唯一实时展示位（原
-  // OverallProgressBar 已死），下载中即使清空勾选也保持可见直到批次收尾。
-  if (selectedSummary.totalItems <= 0 && !batchActive) {
+  // 当没有选中任何项目时平滑隐藏（带 180ms 退场过渡，期间冻结最后展示文案避免闪变）。
+  // [Bug Fix] 下载进行中不隐藏：岛的进度环是批量进度的实时展示位，
+  // 下载中即使清空勾选也保持可见直到批次收尾。
+  const isOpen = selectedSummary.totalItems > 0 || batchActive
+  const { rendered, visible } = usePresenceTransition(isOpen, 180)
+  const lastSummaryRef = useRef(selectedSummary)
+  if (isOpen) {
+    lastSummaryRef.current = selectedSummary
+  }
+
+  if (!rendered) {
     return null
   }
 
+  const displaySummary = isOpen ? selectedSummary : lastSummaryRef.current
+
   // 左侧信息汇聚文案
   const infoText = isSingleCourse
-    ? `✦ ${typeof selectedSummary.categoryCount === 'number' ? `已选 ${selectedSummary.categoryCount} 个分类 · ` : ''}共 ${selectedSummary.totalItems} 项资源 · ${selectedSummary.formattedSize && selectedSummary.formattedSize !== '0 B' ? selectedSummary.formattedSize : '待获取体积'}`
-    : `✦ ${typeof selectedSummary.courseCount === 'number' ? `已选 ${selectedSummary.courseCount} 门课程 · ` : ''}共 ${selectedSummary.totalItems} 项资源 · ${selectedSummary.formattedSize && selectedSummary.formattedSize !== '0 B' ? selectedSummary.formattedSize : '待获取体积'}`
+    ? `✦ ${typeof displaySummary.categoryCount === 'number' ? `已选 ${displaySummary.categoryCount} 个分类 · ` : ''}共 ${displaySummary.totalItems} 项资源 · ${displaySummary.formattedSize && displaySummary.formattedSize !== '0 B' ? displaySummary.formattedSize : '待获取体积'}`
+    : `✦ ${typeof displaySummary.courseCount === 'number' ? `已选 ${displaySummary.courseCount} 门课程 · ` : ''}共 ${displaySummary.totalItems} 项资源 · ${displaySummary.formattedSize && displaySummary.formattedSize !== '0 B' ? displaySummary.formattedSize : '待获取体积'}`
+
+  const interactive = isOpen && visible
 
   return (
-    <div
-      role="toolbar"
-      aria-label="下载底栏智能指挥动作岛"
-      className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-2.5rem)] w-fit bg-surface-1/95 backdrop-blur-xl border border-bd shadow-2xl shadow-black/20 dark:shadow-[0_20px_50px_rgba(0,0,0,0.5)] rounded-2xl px-3.5 py-2 flex items-center gap-2.5 animate-fadeIn animate-in fade-in slide-in-from-bottom-4 duration-200 select-none overflow-visible"
-    >
+    <div className="fixed bottom-6 inset-x-0 z-40 flex justify-center px-4 pointer-events-none">
+      <div
+        role="toolbar"
+        aria-label="下载底栏智能指挥动作岛"
+        aria-hidden={!isOpen || undefined}
+        className={`max-w-full w-fit bg-surface-1/95 backdrop-blur-xl border border-bd shadow-2xl shadow-black/20 dark:shadow-[0_20px_50px_rgba(0,0,0,0.5)] rounded-2xl px-3.5 py-2 flex flex-nowrap items-center gap-2.5 select-none overflow-visible whitespace-nowrap transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none ${
+          visible ? 'opacity-100 translate-y-0 scale-100' : 'opacity-0 translate-y-3 scale-[0.98]'
+        } ${interactive ? 'pointer-events-auto' : 'pointer-events-none'}`}
+      >
       {/* ① 左侧信息汇聚胶囊 */}
       <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-surface-2 border border-bd text-xs text-text-2 shadow-2xs whitespace-nowrap shrink-0">
         {onClearSelection && (
@@ -288,13 +279,14 @@ export function FloatingCommandIsland({
               role="button"
               aria-pressed={activeCategoryState.files}
               onClick={() => handleToggleCategory('files')}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
                 activeCategoryState.files
                   ? 'bg-accent/10 text-accent font-semibold border-accent/30 shadow-2xs'
                   : 'border-bd text-text-3 hover:text-text-1 bg-surface-2 hover:bg-surface-3'
               }`}
             >
-              <span>📘 课件 {selectedSummary.filesCount ?? 0}</span>
+              <IconFileText size={13} />
+              <span>课件 {selectedSummary.filesCount ?? 0}</span>
             </button>
 
             {/* 视频/音频芯片（悬停显示当前机位/音频提示，点击切换勾选） */}
@@ -304,12 +296,13 @@ export function FloatingCommandIsland({
               aria-pressed={activeCategoryState.videos}
               onClick={() => handleToggleCategory('videos')}
               title={videoChipTitle}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
                 activeCategoryState.videos
                   ? 'bg-accent/10 text-accent font-semibold border-accent/30 shadow-2xs'
                   : 'border-bd text-text-3 hover:text-text-1 bg-surface-2 hover:bg-surface-3'
               }`}
             >
+              {isAudioOnly ? <IconMusic size={13} /> : <IconFilm size={13} />}
               <span>{videoChipLabel}</span>
             </button>
 
@@ -319,13 +312,14 @@ export function FloatingCommandIsland({
               role="button"
               aria-pressed={activeCategoryState.assignments}
               onClick={() => handleToggleCategory('assignments')}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
                 activeCategoryState.assignments
                   ? 'bg-accent/10 text-accent font-semibold border-accent/30 shadow-2xs'
                   : 'border-bd text-text-3 hover:text-text-1 bg-surface-2 hover:bg-surface-3'
               }`}
             >
-              <span>📝 作业 {selectedSummary.assignCount ?? 0}</span>
+              <IconClipboard size={13} />
+              <span>作业 {selectedSummary.assignCount ?? 0}</span>
             </button>
 
             {/* PPT 讲义芯片 */}
@@ -334,13 +328,14 @@ export function FloatingCommandIsland({
               role="button"
               aria-pressed={activeCategoryState.pptPdf}
               onClick={() => handleToggleCategory('pptPdf')}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
                 activeCategoryState.pptPdf
                   ? 'bg-accent/10 text-accent font-semibold border-accent/30 shadow-2xs'
                   : 'border-bd text-text-3 hover:text-text-1 bg-surface-2 hover:bg-surface-3'
               }`}
             >
-              <span>📑 PPT讲义 {selectedSummary.pptCount ?? 0}</span>
+              <IconSlides size={13} />
+              <span>PPT讲义 {selectedSummary.pptCount ?? 0}</span>
             </button>
           </div>
 
@@ -349,7 +344,7 @@ export function FloatingCommandIsland({
         </>
       )}
 
-      {/* ④ 主执行大按钮：下载中变为进度环 + done/total（继承已死的 OverallProgressBar 职责） */}
+      {/* ④ 主执行大按钮：下载中变为进度环 + done/total */}
       {batchActive && batchProgress ? (
         <div
           role="status"
@@ -413,12 +408,18 @@ export function FloatingCommandIsland({
             storeDownloading ? 'opacity-60 cursor-not-allowed hover:from-accent hover:to-sky-600' : ''
           }`}
         >
+          {isWorkerActive && (
+            currentDownloadMode === 'cloud' && privateWorkerConfig?.storageMode === 'server_local'
+              ? <IconServer size={14} />
+              : <IconBolt size={14} />
+          )}
           <span>{storeDownloading ? effectiveActionLabels.inProgressText : (selectedSummary.formattedSize && selectedSummary.formattedSize !== '0 B' ? `${effectiveActionLabels.ctaPrefix} ${selectedSummary.formattedSize}` : `${effectiveActionLabels.ctaPrefix} · 共 ${selectedSummary.totalItems} 项`)}</span>
           {!storeDownloading && (
             <span className="inline-flex items-center font-mono text-[11px] opacity-80 ml-0.5">⏎</span>
           )}
         </button>
       )}
+      </div>
     </div>
   )
 }

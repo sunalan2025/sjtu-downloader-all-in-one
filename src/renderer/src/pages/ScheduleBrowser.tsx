@@ -1,5 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useAppStore } from '../store/app'
+import { isAuthSessionError } from '@shared/utils'
+import { useRelogin } from '../hooks/useSharedBrowserHooks'
 import { Spinner } from '../components/Spinner'
 import type {
   ScheduleEvent,
@@ -20,7 +22,6 @@ import { ScheduleExportModal } from './schedule/components/ScheduleExportModal'
 import { CourseDetailModal } from './schedule/components/CourseDetailModal'
 import { CourseHoverPopover } from './schedule/components/CourseHoverPopover'
 import { ScheduleHeaderBar } from './schedule/components/ScheduleHeaderBar'
-import { PageHeader } from '../components/ui'
 import { WeekScheduleView } from './schedule/components/WeekScheduleView'
 import { SemesterScheduleView } from './schedule/components/SemesterScheduleView'
 import { useScheduleWeekGrid, useScheduleSemesterGrid } from './schedule/useScheduleGridData'
@@ -34,6 +35,7 @@ export function ScheduleBrowser() {
   const [selectedWeekKey, setSelectedWeekKey] = useState<string>('')
   const [semesterTitle, setSemesterTitle] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
+  const handleRelogin = useRelogin()
 
   // 学期选择器状态：'current' 为实时交我办+Canvas，其余如 '2026_3' 为教务系统历年课表（已持久化）
   const selectedSemesterKey = useAppStore(s => s.scheduleSelectedSemesterKey)
@@ -109,7 +111,7 @@ export function ScheduleBrowser() {
       const res = await window.api.schedule.fetchEvents()
       if (!res.ok) {
         if (res.error === 'NEED_LOGIN') {
-          setError('交我办/校历静默授权未完成，请点击下方按钮重新同步')
+          setError('jAccount 登录已过期，请重新登录后再同步课表')
         } else {
           setError(res.error || '拉取课表数据失败')
         }
@@ -162,7 +164,7 @@ export function ScheduleBrowser() {
         const res = await window.api.schedule.fetchJiaowu(xnm, xqm)
         if (!res.ok) {
           if (res.error === 'NEED_LOGIN') {
-            setError('教务系统 (i.sjtu.edu.cn) 会话失效，请先完成 jAccount 登录')
+            setError('jAccount 登录已过期，请重新登录后查询教务课表')
           } else {
             setError(res.error || '查询历年课表失败')
           }
@@ -638,7 +640,6 @@ export function ScheduleBrowser() {
 
   return (
     <div className="ui-page">
-      <PageHeader title="课程日程" description="查看课程安排、截止日期与个人日程" />
       <ScheduleHeaderBar
         selectedSemesterKey={selectedSemesterKey}
         onSemesterChange={handleSemesterChange}
@@ -682,16 +683,27 @@ export function ScheduleBrowser() {
           <div className="rounded-2xl border border-warning/30 bg-warning/10 p-6 text-sm text-text-1 shadow-2xs">
             <div className="font-semibold text-warning">课表与日程提示：</div>
             <div className="mt-1 font-mono text-xs text-text-2">{error}</div>
-            <button
-              type="button"
-              onClick={() => {
-                if (isCurrentMode) void loadSchedule(true)
-                else void loadJiaowuSemester(selectedSemesterKey, true)
-              }}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent/90 transition-all cursor-pointer shadow-2xs"
-            >
-              ↻ 重新同步
-            </button>
+            <div className="mt-4 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  if (isCurrentMode) void loadSchedule(true)
+                  else void loadJiaowuSemester(selectedSemesterKey, true)
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent/90 transition-all cursor-pointer shadow-2xs"
+              >
+                ↻ 重新同步
+              </button>
+              {isAuthSessionError(error) && (
+                <button
+                  type="button"
+                  onClick={handleRelogin}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-4 py-1.5 text-xs font-medium text-text-1 hover:bg-surface-1 hover:border-bd-strong transition-all cursor-pointer shadow-2xs"
+                >
+                  重新登录
+                </button>
+              )}
+            </div>
           </div>
         ) : viewMode === 'week' ? (
           <WeekScheduleView

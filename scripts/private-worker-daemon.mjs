@@ -50,7 +50,7 @@ const taskQueue = []
 let runningCount = 0
 
 function isTerminalStatus(status) {
-  return status === 'completed' || status === 'done' || status === 'error' || status === 'cancelled' || status === 'skipped'
+  return status === 'completed' || status === 'done' || status === 'error' || status === 'failed' || status === 'cancelled' || status === 'skipped'
 }
 
 function pruneExpiredTasks(now = Date.now()) {
@@ -533,16 +533,44 @@ async function uploadToCloudPanAsync(task, payload) {
     throw new Error('未提供可转存的媒体 URL 或切片列表')
   }
 
-  // 确认上传完成
-  const confirmUrl = `https://pan.sjtu.edu.cn/api/v1/file/${cred.libraryId}/${cred.spaceId}/${initData.confirmKey}?confirm&access_token=${cred.accessToken}`
-  const confirmRes = await fetch(confirmUrl, {
-    method: 'POST',
-    headers: { 'Accept': 'application/json' },
-    signal: task.abortController?.signal
-  })
-  if (!confirmRes.ok) {
-    const confErr = await confirmRes.text()
-    throw new Error(`确认云盘上传失败: HTTP ${confirmRes.status} ${confErr.slice(0, 120)}`)
+  // 确认上传完成（支持 401 刷新凭据与指数退避重试，提升 COS 分片整合稳定性）
+  let confirmed = false
+  let lastConfirmErr = null
+  let activeCred = cred
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const confirmUrl = `https://pan.sjtu.edu.cn/api/v1/file/${activeCred.libraryId}/${activeCred.spaceId}/${initData.confirmKey}?confirm&access_token=${activeCred.accessToken}`
+    try {
+      const confirmRes = await fetch(confirmUrl, {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' },
+        signal: task.abortController?.signal
+      })
+      if (confirmRes.ok) {
+        confirmed = true
+        break
+      }
+      const confErr = await confirmRes.text().catch(() => '')
+      if (confirmRes.status === 401) {
+        activeCred = await getCloudSpaceCred(payload.cloudUserToken)
+        continue
+      }
+      const retryable =
+        confErr.includes('MultipartUploadIncomplete') ||
+        confirmRes.status === 400 ||
+        confirmRes.status >= 500
+      lastConfirmErr = new Error(`确认云盘上传失败: HTTP ${confirmRes.status} ${confErr.slice(0, 120)}`)
+      if (!retryable || attempt === 3) throw lastConfirmErr
+    } catch (err) {
+      if (task.abortController?.signal?.aborted) throw err
+      lastConfirmErr = err
+      const msg = err instanceof Error ? err.message : String(err)
+      const retryable = /timeout|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|MultipartUploadIncomplete|HTTP (400|5\d\d)/i.test(msg)
+      if (!retryable || attempt === 3) throw err
+    }
+    await new Promise(r => setTimeout(r, Math.pow(2, attempt) * 1500))
+  }
+  if (!confirmed) {
+    throw lastConfirmErr || new Error('确认云盘上传失败')
   }
 
   task.status = 'completed'
@@ -597,7 +625,8 @@ async function executeTaskAsync(task, payload) {
 
         for (let i = 0; i < payload.slices.length; i++) {
           const slice = payload.slices[i]
-          const res = await fetch(slice.url, {
+          const sliceUrl = typeof slice === 'string' ? slice : slice?.url
+          const res = await safeWorkerFetch(sliceUrl, {
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) SJTU-Downloader-Worker/1.0'
             },
@@ -642,8 +671,8 @@ async function executeTaskAsync(task, payload) {
         const safePath = sanitizeLog(task.resolvedPath, 128)
         console.log(`[worker] PPT 任务 ${safeTaskId} (${payload.slices.length} 讲切片) 已成功${isPdf ? '编译为 PDF 并' : ''}保存至: ${safePath} (${receivedBytes} bytes)`)
       } else if (payload.url) {
-        // 单文件直下落地
-        const response = await fetch(payload.url, {
+        // 单文件直下落地（经由安全白名单守卫，防止重定向至私网 SSRF）
+        const response = await safeWorkerFetch(payload.url, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) SJTU-Downloader-Worker/1.0'
           },
@@ -948,14 +977,20 @@ const server = http.createServer(async (req, res) => {
               error: '存储路径无效：禁止访问受保护的根目录以外路径'
             })
           }
+          const isPathInsideRoot = (rootDir, targetPath) => {
+            const normRoot = path.resolve(rootDir)
+            const normTarget = path.resolve(targetPath)
+            const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot
+            const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget
+            const rel = path.relative(cmpRoot, cmpTarget)
+            return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+          }
+
           let baseDownloadDir = SERVER_DOWNLOAD_ROOT
           if (payload.serverDownloadDir) {
             const rawSub = path.resolve(SERVER_DOWNLOAD_ROOT, payload.serverDownloadDir)
             const normRawSub = path.normalize(rawSub)
-            const isSubInside = process.platform === 'win32'
-              ? normRawSub.toLowerCase().startsWith(SERVER_DOWNLOAD_ROOT.toLowerCase())
-              : normRawSub.startsWith(SERVER_DOWNLOAD_ROOT)
-            if (!isSubInside) {
+            if (!isPathInsideRoot(SERVER_DOWNLOAD_ROOT, normRawSub)) {
               return sendJson(res, 400, {
                 ok: false,
                 error: '存储路径无效：禁止访问受保护的根目录以外路径'
@@ -966,11 +1001,7 @@ const server = http.createServer(async (req, res) => {
 
           const targetDir = path.resolve(baseDownloadDir, safeCourse, safeCategory)
           const normalizedTarget = path.normalize(targetDir)
-          const isTargetInside = process.platform === 'win32'
-            ? normalizedTarget.toLowerCase().startsWith(SERVER_DOWNLOAD_ROOT.toLowerCase())
-            : normalizedTarget.startsWith(SERVER_DOWNLOAD_ROOT)
-
-          if (!isTargetInside) {
+          if (!isPathInsideRoot(SERVER_DOWNLOAD_ROOT, normalizedTarget)) {
             return sendJson(res, 400, {
               ok: false,
               error: '存储路径无效：禁止访问受保护的根目录以外路径'
@@ -1029,6 +1060,45 @@ const server = http.createServer(async (req, res) => {
           ok: false,
           error: `解析任务数据失败: ${err instanceof Error ? err.message : String(err)}`
         })
+      }
+    })
+    return
+  }
+
+  // 2.5 批量任务状态查询接口（聚合轮询，降低连接数）
+  if (pathname === '/api/tasks/batch-status' && req.method === 'POST') {
+    if (!verifyAuth(req)) {
+      return sendJson(res, 401, { ok: false, error: 'Unauthorized' }, req)
+    }
+    let rawBody = ''
+    req.on('data', chunk => {
+      rawBody += chunk
+      if (rawBody.length > 256 * 1024) req.destroy()
+    })
+    req.on('end', () => {
+      try {
+        const body = JSON.parse(rawBody || '{}')
+        const taskIds = Array.isArray(body.taskIds) ? body.taskIds.slice(0, 200) : []
+        const result = {}
+        for (const id of taskIds) {
+          if (typeof id !== 'string') continue
+          const task = tasks.get(id)
+          if (!task) continue
+          result[id] = {
+            taskId: task.taskId,
+            fileName: task.fileName,
+            storageMode: task.storageMode,
+            status: task.status,
+            receivedBytes: task.receivedBytes || 0,
+            totalBytes: task.totalBytes || 0,
+            speed: task.speed || 0,
+            targetPath: task.targetPath,
+            error: task.error
+          }
+        }
+        return sendJson(res, 200, { ok: true, tasks: result }, req)
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Invalid JSON' }, req)
       }
     })
     return

@@ -75,7 +75,7 @@ export function FileList({
             : undefined
         }
         column={column}
-        className={`min-h-0 flex-1 overflow-auto ${grid ? 'ui-content' : 'pb-8'}`}
+        className={`min-h-0 flex-1 overflow-auto ${grid ? 'ui-content pb-24' : 'pb-24'}`}
       >
         {!items.length ? (
           <EmptyState title="没有项目">文件夹为空，或没有匹配的搜索结果。</EmptyState>

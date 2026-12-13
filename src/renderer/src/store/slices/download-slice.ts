@@ -6,6 +6,7 @@ import type {
   DownloadHistoryItem
 } from '@shared/types'
 import { APP_DEFAULTS } from '@shared/config/defaults'
+import { sanitizeLocalDestRootPreference } from '@shared/utils'
 import type { AppState } from '../app'
 
 // applyProgress 的批处理缓冲（模块级，便于 resetProgress 同步清零）
@@ -68,7 +69,7 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
 
   setDownloadMode: downloadMode => set({ downloadMode }),
   setFileConflictStrategy: fileConflictStrategy => set({ fileConflictStrategy }),
-  setLocalDestRoot: localDestRoot => set({ localDestRoot }),
+  setLocalDestRoot: localDestRoot => set({ localDestRoot: sanitizeLocalDestRootPreference(localDestRoot) }),
   setCloudDestRoot: cloudDestRoot => set({ cloudDestRoot }),
   setCloudLinkedIds: m =>
     set(state => ({ cloudLinkedIds: typeof m === 'function' ? m(state.cloudLinkedIds) : m })),

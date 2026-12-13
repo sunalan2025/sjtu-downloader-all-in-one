@@ -394,10 +394,24 @@ export function getDynamicChunkSize(totalBytes: number): number {
   return 4 * 1024 * 1024 // <=200MB: 4MB
 }
 
+export interface LocalFileUploadOptions {
+  /** 可选断点续传 COS 会话快照；若服务端返回过期/400/404 则自动安全回退为从头上传 */
+  resumeState?: UploadSessionState
+  /** 中止信号（暂停或取消时立即终止在途 COS PUT 与后续分片读取） */
+  signal?: AbortSignal
+  /** Uploader 实例就绪回调（供调度器挂接 pause/cancel 的 getState/abort） */
+  onUploaderReady?: (uploader: ChunkedUploader) => void
+  /** 每片上传成功后的回调（用于持久化分片会话状态） */
+  onChunkUploaded?: (state: UploadSessionState) => void
+  /** 当 resumeState 失效回退为从头上传时通知调用方 */
+  onSessionFallback?: (reason: string) => void
+}
+
 /** 把本地文件按动态分片（4MB ~ 16MB）上传到云盘。
  *  - skip 策略：远端已存在 → 抛 FileExistsError（调用方据此标 skipped）
  *  - overwrite 策略：先 deleteCloudFile 再 startChunkedUpload
  *  - 自动 ensureFolderPath（逐级创建父目录）
+ *  - 支持通过 options.resumeState + options.signal 实现真正的分片暂停与跨重启断点续传
  *  onProgress(bytesUploaded, totalBytes) 用于进度推送。
  *  返回 confirm 结果（含云盘 path）。 */
 export async function uploadLocalFileToCloud(
@@ -406,21 +420,54 @@ export async function uploadLocalFileToCloud(
   remotePath: string,
   conflictStrategy: 'skip' | 'overwrite',
   onProgress?: (bytesUploaded: number, totalBytes: number) => void,
-  customUploader?: ChunkedUploader
+  customUploader?: ChunkedUploader,
+  options?: LocalFileUploadOptions
 ): Promise<CloudPanConfirmResult> {
-  // 确保父目录存在（逐级创建）
-  const segments = remotePath.split('/')
-  const folderSegments = segments.slice(0, -1) // 去掉文件名，保留目录层级
-  if (folderSegments.length > 0 && !customUploader) {
-    await ensureFolderPath(userToken, ...folderSegments)
+  if (options?.signal?.aborted) {
+    throw new Error('aborted')
   }
 
-  // overwrite：先删远端同名文件（404 幂等）
-  if (conflictStrategy === 'overwrite' && !customUploader) {
-    await deleteCloudFile(userToken, remotePath).catch(() => undefined)
+  let uploader: ChunkedUploader
+  if (customUploader) {
+    uploader = customUploader
+  } else if (options?.resumeState) {
+    try {
+      uploader = await resumeChunkedUpload(userToken, options.resumeState)
+    } catch (resumeErr) {
+      const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
+      if (/HTTP 400|HTTP 404|已过期|NoSuchUpload|InvalidArgument/i.test(msg)) {
+        options.onSessionFallback?.('云盘分片会话已过期，已自动切换为从头安全重传')
+        const segments = remotePath.split('/')
+        const folderSegments = segments.slice(0, -1)
+        if (folderSegments.length > 0) await ensureFolderPath(userToken, ...folderSegments)
+        if (conflictStrategy === 'overwrite') await deleteCloudFile(userToken, remotePath).catch(() => undefined)
+        uploader = await startChunkedUpload(userToken, remotePath)
+      } else {
+        throw resumeErr
+      }
+    }
+  } else {
+    // 确保父目录存在（逐级创建）
+    const segments = remotePath.split('/')
+    const folderSegments = segments.slice(0, -1) // 去掉文件名，保留目录层级
+    if (folderSegments.length > 0) {
+      await ensureFolderPath(userToken, ...folderSegments)
+    }
+
+    // overwrite：先删远端同名文件（404 幂等）
+    if (conflictStrategy === 'overwrite') {
+      await deleteCloudFile(userToken, remotePath).catch(() => undefined)
+    }
+
+    uploader = await startChunkedUpload(userToken, remotePath)
   }
 
-  const uploader = customUploader ?? (await startChunkedUpload(userToken, remotePath))
+  options?.onUploaderReady?.(uploader)
+  const onAbort = (): void => {
+    uploader.abort()
+  }
+  options?.signal?.addEventListener('abort', onAbort, { once: true })
+
   try {
     const fileHandle = await open(localPath, 'r')
     try {
@@ -429,8 +476,14 @@ export async function uploadLocalFileToCloud(
       const total = stat.size
       const chunkSize = getDynamicChunkSize(total)
       const buf = Buffer.allocUnsafe(chunkSize)
-      let uploaded = 0
+      let uploaded = uploader.bytesReceived > 0 && uploader.bytesReceived <= total ? uploader.bytesReceived : 0
+      if (uploaded > 0) {
+        onProgress?.(uploaded, total)
+      }
       while (uploaded < total) {
+        if (options?.signal?.aborted) {
+          throw new Error('aborted')
+        }
         const { bytesRead } = await fileHandle.read(buf, 0, chunkSize, uploaded)
         if (bytesRead <= 0) break
         // 最后一片不足 chunkSize：只传实际读到的字节
@@ -438,14 +491,20 @@ export async function uploadLocalFileToCloud(
         await uploader.uploadChunk(chunk)
         uploaded += bytesRead
         onProgress?.(uploaded, total)
+        options?.onChunkUploaded?.(uploader.getState())
       }
     } finally {
       await fileHandle.close()
+    }
+    if (options?.signal?.aborted) {
+      throw new Error('aborted')
     }
     return await uploader.confirm()
   } catch (err) {
     uploader.abort()
     throw err
+  } finally {
+    options?.signal?.removeEventListener('abort', onAbort)
   }
 }
 

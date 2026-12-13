@@ -1,5 +1,6 @@
 import { useAppStore } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
+import { IconCloud, IconFolder } from '../../../components/Icons'
 import type { DownloadMode } from '@shared/types'
 import {
   formatPathFromTemplate,
@@ -10,6 +11,8 @@ import {
 
 export interface StorageSectionProps {
   handleSelectFolder: () => Promise<void>
+  handleResetLocalFolder?: () => void
+  handleOpenLocalFolder?: () => Promise<void>
   resolvedLocalPath: string
   isDefaultLocalPath: boolean
   isCustomTemplate: boolean
@@ -18,19 +21,27 @@ export interface StorageSectionProps {
 
 export function StorageSection({
   handleSelectFolder,
+  handleResetLocalFolder,
+  handleOpenLocalFolder,
   resolvedLocalPath,
   isDefaultLocalPath,
   isCustomTemplate,
   setIsCustomTemplate
 }: StorageSectionProps) {
-  const downloadMode = useAppStore(s => s.downloadMode)
+  const storeDownloadMode = useAppStore(s => s.downloadMode)
   const setDownloadMode = useAppStore(s => s.setDownloadMode)
-  const fileConflictStrategy = useAppStore(s => s.fileConflictStrategy)
+  const storeFileConflictStrategy = useAppStore(s => s.fileConflictStrategy)
   const setFileConflictStrategy = useAppStore(s => s.setFileConflictStrategy)
-  const namingTemplate = useAppStore(s => s.namingTemplate)
+  const storeNamingTemplate = useAppStore(s => s.namingTemplate)
   const setNamingTemplate = useAppStore(s => s.setNamingTemplate)
-  const cloudDestRoot = useAppStore(s => s.cloudDestRoot)
+  const storeCloudDestRoot = useAppStore(s => s.cloudDestRoot)
   const setCloudDestRoot = useAppStore(s => s.setCloudDestRoot)
+
+  const snapshot = typeof useAppStore.getState === 'function' ? useAppStore.getState() : null
+  const downloadMode = snapshot?.downloadMode ?? storeDownloadMode
+  const fileConflictStrategy = snapshot?.fileConflictStrategy ?? storeFileConflictStrategy
+  const namingTemplate = snapshot?.namingTemplate ?? storeNamingTemplate
+  const cloudDestRoot = snapshot?.cloudDestRoot ?? storeCloudDestRoot
 
   return (
               <section className="space-y-6">
@@ -46,8 +57,8 @@ export function StorageSection({
                       <div className="text-sm font-medium text-text-1">存储目标模式</div>
                       <div className="text-xs text-text-3 leading-relaxed">
                         {downloadMode === 'local' && '仅存放在本地磁盘指定目录中'}
-                        {downloadMode === 'cloud' && '直接分片直传至交大云盘，不占本地硬盘空间'}
-                        {downloadMode === 'both' && '本地保存一份，同时自动上传备份至交大云盘'}
+                        {downloadMode === 'cloud' && '经本机网络流式上传至交大云盘，不占用本地硬盘（配置校内节点后可免本机流量）'}
+                        {downloadMode === 'both' && '先下载至本地，完成后自动上传备份至交大云盘（不重复耗费下载流量）'}
                       </div>
                     </div>
                     <div className="shrink-0">
@@ -87,10 +98,21 @@ export function StorageSection({
                       >
                         更改路径…
                       </button>
+                      {!isDefaultLocalPath && handleResetLocalFolder && (
+                        <button
+                          type="button"
+                          onClick={handleResetLocalFolder}
+                          className="rounded-lg border border-bd bg-surface-2 px-3 py-1.5 text-xs font-medium text-text-3 transition-all hover:bg-surface-3 hover:text-accent cursor-pointer shadow-2xs"
+                        >
+                          恢复默认目录
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={async () => {
-                          if (window.api?.openPath) {
+                          if (handleOpenLocalFolder) {
+                            await handleOpenLocalFolder()
+                          } else if (window.api?.openPath) {
                             await window.api.openPath(resolvedLocalPath)
                           }
                         }}
@@ -163,7 +185,10 @@ export function StorageSection({
                         )}
                       </div>
                       <div className="text-2xs text-text-3 flex items-center gap-1.5 font-mono">
-                        <span className="text-accent select-none font-sans font-medium">☁️ 路径层级实时预览：</span>
+                        <span className="inline-flex items-center gap-1 text-accent select-none font-sans font-medium">
+                          <IconCloud size={12} />
+                          <span>路径层级实时预览：</span>
+                        </span>
                         <span className="truncate text-text-2 font-mono" title={formatCloudBreadcrumb(cloudDestRoot)}>
                           {formatCloudBreadcrumb(cloudDestRoot)}
                         </span>
@@ -262,7 +287,10 @@ export function StorageSection({
                         </div>
                       )}
                       <div className="text-2xs text-text-3 flex items-center gap-1.5 font-mono">
-                        <span className="text-accent select-none font-sans font-medium">📂 路径效果预览：</span>
+                        <span className="inline-flex items-center gap-1 text-accent select-none font-sans font-medium">
+                          <IconFolder size={12} />
+                          <span>路径效果预览：</span>
+                        </span>
                         <span className="truncate text-text-2">
                           {formatPathFromTemplate(namingTemplate || '{term}/{course}/{category}/{fileName}', {
                             term: '2025-2026-1',

@@ -294,7 +294,12 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
         onToggle: () => toggleSelect(tid),
         onDownloadSingle: () => {
           if (isDone && prog?.filePath) {
-            void window.api.openPath(prog.filePath)
+            void window.api.openPath(prog.filePath).then(res => {
+              if (res && !res.ok) {
+                console.warn('[canvas] 打开已下载作业失败:', res.error)
+                void handleDownloadSingleAssignment(c.courseId, a)
+              }
+            })
           } else {
             void handleDownloadSingleAssignment(c.courseId, a)
           }

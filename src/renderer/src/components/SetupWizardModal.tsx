@@ -4,8 +4,9 @@ import {
   type WindowCloseAction
 } from '../store/app'
 import type { DownloadMode, VideoQualityOption, VideoPerspective } from '@shared/types'
-import { formatCloudBreadcrumb, CLOUD_DEST_PRESETS } from '@shared/utils'
+import { formatCloudBreadcrumb, CLOUD_DEST_PRESETS, sanitizeLocalDestRootPreference } from '@shared/utils'
 import pkg from '../../../../package.json'
+import { usePresenceTransition } from './FloatingDock'
 
 export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: { initialStep?: number; showModal?: boolean } = {}) {
   const storeShowModal = useAppStore(s => s.showSetupWizardModal)
@@ -54,6 +55,7 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
   const setWindowCloseAction = useAppStore(s => s.setWindowCloseAction)
 
   const [defaultDownloadsDir, setDefaultDownloadsDir] = useState<string>('')
+  const [openPathError, setOpenPathError] = useState<string | null>(null)
   const [wizardStep, setWizardStep] = useState(initialStep)
   const [wizardDirection, setWizardDirection] = useState<'forward' | 'backward'>('forward')
 
@@ -72,10 +74,21 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
     }
   }, [])
 
-  if (!showSetupWizardModal) return null
+  const { rendered, visible } = usePresenceTransition(Boolean(showSetupWizardModal), 240)
+  if (!rendered) return null
 
-  const resolvedLocalPath = localDestRoot || defaultDownloadsDir
-  const isDefaultLocalPath = !localDestRoot
+  const safeLocalDestRoot = sanitizeLocalDestRootPreference(localDestRoot)
+  const resolvedLocalPath = safeLocalDestRoot || defaultDownloadsDir
+  const isDefaultLocalPath = !safeLocalDestRoot
+
+  const handleOpenLocalFolder = async (): Promise<void> => {
+    setOpenPathError(null)
+    if (!window.api?.openPath) return
+    const res = await window.api.openPath(resolvedLocalPath || undefined)
+    if (res && !res.ok) {
+      setOpenPathError(res.error || '无法打开目标目录，请重新选择路径')
+    }
+  }
 
   const TOTAL_STEPS = 4
   const STEPS = [
@@ -115,6 +128,7 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
   }
 
   const handleSelectFolder = async (): Promise<void> => {
+    setOpenPathError(null)
     const p = await window.api.selectFolder()
     if (p) setLocalDestRoot(p)
   }
@@ -189,8 +203,8 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
   }
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-md p-4 sm:p-6 animate-in fade-in duration-200">
-      <div className="relative w-full max-w-2xl max-h-[90vh] flex flex-col rounded-3xl border border-bd bg-surface-1 shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
+    <div className={`ui-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center bg-black/55 backdrop-blur-md p-4 sm:p-6 ${visible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'}`}>
+      <div data-state={visible ? 'open' : 'closed'} className={`ui-modal-card relative w-full max-w-2xl max-h-[90vh] flex flex-col rounded-3xl border border-bd bg-surface-1 shadow-2xl overflow-hidden ${visible ? 'opacity-100' : 'opacity-0'}`}>
         {/* 顶部 Header */}
         <div className="border-b border-bd bg-surface-2/40 px-6 sm:px-8 pt-6 pb-5 space-y-2.5">
           <div className="flex items-center justify-between">
@@ -363,16 +377,17 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            if (window.api?.openPath) {
-                              await window.api.openPath(resolvedLocalPath)
-                            }
-                          }}
+                          onClick={() => void handleOpenLocalFolder()}
                           className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3.5 py-2 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs"
                         >
                           <span>打开所在目录 ↗</span>
                         </button>
                       </div>
+                      {openPathError && (
+                        <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                          {openPathError}
+                        </p>
+                      )}
                     </div>
                   </>
                 ) : (
@@ -419,16 +434,17 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            if (window.api?.openPath) {
-                              await window.api.openPath(resolvedLocalPath)
-                            }
-                          }}
+                          onClick={() => void handleOpenLocalFolder()}
                           className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3.5 py-2 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs"
                         >
                           <span>打开所在目录 ↗</span>
                         </button>
                       </div>
+                      {openPathError && (
+                        <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                          {openPathError}
+                        </p>
+                      )}
                     </div>
 
                     {/* 交大云盘保存目录（本地/双备份模式均清晰呈现） */}

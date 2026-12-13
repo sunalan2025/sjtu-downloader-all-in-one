@@ -48,7 +48,7 @@ export function ScheduleHeaderBar({
   ddlEventsCount,
   examEventsCount,
   studentName,
-  studentId,
+  studentId: _studentId,
   onOpenExportModal,
   onRefresh: _onRefresh,
   loading: _loading,
@@ -175,9 +175,6 @@ export function ScheduleHeaderBar({
         {!isCurrentMode && studentName && (
           <div className="hidden sm:inline-flex items-center gap-2 rounded-xl border border-bd bg-surface-1 px-3 py-1 text-2xs text-text-2 shadow-2xs">
             <span>👤 {studentName}</span>
-            {studentId && (
-              <span className="font-mono text-text-3">· {studentId}</span>
-            )}
           </div>
         )}
 

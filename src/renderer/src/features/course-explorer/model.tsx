@@ -44,8 +44,6 @@ export interface NetdiskFileItem {
   assignmentMeta?: AssignmentItemMeta
 }
 
-export type FileItem = NetdiskFileItem
-
 export interface NetdiskCategoryItem {
   id: string
   name: string

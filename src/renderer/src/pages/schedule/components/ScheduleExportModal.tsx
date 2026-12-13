@@ -1,4 +1,5 @@
 import { DropdownSelect } from '../../../components/widgets'
+import { usePresenceTransition } from '../../../components/FloatingDock'
 interface ScheduleExportModalProps {
   isOpen: boolean
   onClose: () => void
@@ -48,11 +49,23 @@ export function ScheduleExportModal({
   exporting,
   onExport
 }: ScheduleExportModalProps) {
-  if (!isOpen) return null
+  const { rendered, visible } = usePresenceTransition(isOpen, 240)
+  if (!rendered) return null
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-      <div className="w-full max-w-md rounded-3xl border border-bd bg-surface-1 p-6 shadow-xl space-y-5 animate-in fade-in zoom-in-95 duration-150">
+    <div
+      className={`ui-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 ${
+        visible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+      }`}
+      onClick={onClose}
+    >
+      <div
+        data-state={visible ? 'open' : 'closed'}
+        className={`ui-modal-card w-full max-w-md rounded-3xl border border-bd bg-surface-1 p-6 shadow-xl space-y-5 ${
+          visible ? 'opacity-100' : 'opacity-0'
+        }`}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="flex items-center justify-between border-b border-bd pb-3">
           <h3 className="text-base font-bold text-text-1">🗓️ 导出为标准日历 (.ics)</h3>
           <button

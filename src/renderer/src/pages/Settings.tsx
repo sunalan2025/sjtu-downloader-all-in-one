@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from 'react'
-import { PageHeader } from '../components/ui'
 import { useAppStore } from '../store/app'
+import { NAMING_TEMPLATE_PRESETS, sanitizeLocalDestRootPreference } from '@shared/utils'
+import { useToast } from '../hooks/useToast'
+import { Toast } from '../components/Toast'
 import { prefetchCloudConnection } from '../services/prefetch'
 import type { MaskedCredential } from '@shared/types'
 import { GeneralSection } from './settings/sections/GeneralSection'
@@ -34,8 +36,9 @@ export function Settings({
   const namingTemplate = useAppStore(s => s.namingTemplate)
   const [defaultDownloadsDir, setDefaultDownloadsDir] = useState<string>('')
   const [isCustomTemplate, setIsCustomTemplate] = useState(
-    Boolean(namingTemplate && !['{course}/{title}', '{term}/{course}/{title}'].includes(namingTemplate))
+    Boolean(namingTemplate && !(NAMING_TEMPLATE_PRESETS as readonly string[]).includes(namingTemplate))
   )
+  const { toast, showToast, hideToast } = useToast(3500)
 
   useEffect(() => {
     let mounted = true
@@ -49,12 +52,26 @@ export function Settings({
     }
   }, [])
 
-  const resolvedLocalPath = localDestRoot || defaultDownloadsDir
-  const isDefaultLocalPath = !localDestRoot
+  const safeLocalDestRoot = sanitizeLocalDestRootPreference(localDestRoot)
+  const resolvedLocalPath = safeLocalDestRoot || defaultDownloadsDir
+  const isDefaultLocalPath = !safeLocalDestRoot
 
   const handleSelectFolder = async (): Promise<void> => {
     const p = await window.api.selectFolder()
     if (p) setLocalDestRoot(p)
+  }
+
+  const handleResetLocalFolder = (): void => {
+    setLocalDestRoot('')
+    showToast('已恢复为默认本地保存目录', 'success')
+  }
+
+  const handleOpenLocalFolder = async (): Promise<void> => {
+    if (!window.api?.openPath) return
+    const res = await window.api.openPath(resolvedLocalPath)
+    if (res && !res.ok) {
+      showToast(res.error || '无法打开目标目录，请检查路径是否存在', 'error', 4500)
+    }
   }
 
   // --- 云盘相关 ---
@@ -174,7 +191,6 @@ export function Settings({
 
   return (
     <div className="ui-page">
-      <PageHeader title="全局设置" description="管理外观、存储、网络与账号偏好" />
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {/* 左栏分类导航 */}
         <aside className="w-44 shrink-0 overflow-y-auto border-r border-bd bg-surface-1 p-3 flex flex-col gap-1 select-none">
@@ -209,6 +225,8 @@ export function Settings({
             {activeNav === 'storage' && (
               <StorageSection
                 handleSelectFolder={handleSelectFolder}
+                handleResetLocalFolder={handleResetLocalFolder}
+                handleOpenLocalFolder={handleOpenLocalFolder}
                 resolvedLocalPath={resolvedLocalPath}
                 isDefaultLocalPath={isDefaultLocalPath}
                 isCustomTemplate={isCustomTemplate}
@@ -263,6 +281,7 @@ export function Settings({
           </div>
         </main>
       </div>
+      <Toast toast={toast} onClose={hideToast} />
     </div>
   )
 }

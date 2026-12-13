@@ -82,6 +82,13 @@ export default function App() {
   }, [theme])
 
   useEffect(() => {
+    if (!window.api?.auth?.onUpdated) return
+    return window.api.auth.onUpdated(updated => {
+      setAuth(updated)
+    })
+  }, [setAuth])
+
+  useEffect(() => {
     let cancelled = false
     void (async () => {
       try {
@@ -103,7 +110,17 @@ export default function App() {
         } else {
           useAppStore.getState().setCloudUserToken(null)
           useAppStore.getState().setCloudSpaceInfo(null)
-          setStage('welcome')
+          // 若本地保险库已有保存账号，直接跳过介绍页进入登录页触发自动登录直达主页
+          let hasSavedCreds = false
+          try {
+            const creds = await window.api.credentials?.list()
+            hasSavedCreds = Array.isArray(creds) && creds.length > 0
+          } catch {
+            hasSavedCreds = false
+          }
+          if (!cancelled) {
+            setStage(hasSavedCreds || a.expired ? 'login' : 'welcome')
+          }
         }
       } catch {
         if (!cancelled) setStage('welcome')
@@ -148,6 +165,11 @@ export default function App() {
         onOpenTransfer={handleTransferClick}
       />
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {stage === 'booting' && (
+          <div className="flex flex-1 items-center justify-center bg-surface-1 text-xs text-text-3 select-none">
+            <span className="animate-pulse">正在恢复登录状态…</span>
+          </div>
+        )}
         {stage === 'welcome' && (
           <StagePane stage="welcome">
             <Welcome />
@@ -185,7 +207,7 @@ export default function App() {
                 )}
                 {visitedTabs.has('transfer') && (
                   <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'transfer' ? 'flex' : 'hidden'}`}>
-                    <TransferCenter />
+                    <TransferCenter isActive={activeTab === 'transfer'} />
                   </div>
                 )}
                 {visitedTabs.has('settings') && (

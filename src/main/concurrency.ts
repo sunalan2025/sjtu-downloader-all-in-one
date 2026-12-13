@@ -14,7 +14,7 @@ let concurrency = 3
 // 由 orchestrator 在获取槽位后增、下载结束后减，纳入全局计数。
 let hlsActive = 0
 
-// ─── 速度计量（1s 推送） ─────────────────
+// ─── 速度计量（1s 推送；空闲自动静默，零无效 IPC 唤醒） ─────────────────
 let speedTimer: ReturnType<typeof setInterval> | undefined
 let speedLastMs = 0
 let speedDownSnap = 0
@@ -23,6 +23,8 @@ let speedDownEma = 0
 let speedUpEma = 0
 let acDownloadBytes = 0           // 累计下载字节（速度显示用）
 let acUploadBytes = 0             // 累计上传字节（速度显示用）
+let speedTickerEnabled = false
+let idleZeroEmitted = false
 
 // ─── 注入回调 ───
 let rendererEmit: ((channel: string, data: unknown) => void) | null = null
@@ -52,26 +54,41 @@ export { formatBytes }
 
 // ─── 速度指标埋点 ───
 export function noteDownloadBytes(bytes: number): void {
+  if (bytes <= 0) return
   acDownloadBytes += bytes
+  wakeSpeedTicker()
 }
 export function noteUploadBytes(bytes: number): void {
+  if (bytes <= 0) return
   acUploadBytes += bytes
+  wakeSpeedTicker()
 }
 
-/** 启动 1s 速度推送定时器（应用就绪后常驻，idle 时也推送 0 供 UI 显示）。 */
+function wakeSpeedTicker(): void {
+  idleZeroEmitted = false
+  if (speedTickerEnabled && !speedTimer && !isQuittingGetter?.()) {
+    speedLastMs = Date.now()
+    speedTimer = setInterval(emitTransferSpeed, 1000)
+  }
+}
+
+/** 启动按需 1s 速度推送定时器（空闲归零后自动休眠，有流量时即时唤醒）。 */
 export function startSpeedTicker(): void {
+  speedTickerEnabled = true
   if (speedTimer) return
   speedLastMs = Date.now()
-  speedDownSnap = 0
-  speedUpSnap = 0
+  speedDownSnap = acDownloadBytes
+  speedUpSnap = acUploadBytes
+  idleZeroEmitted = false
   speedTimer = setInterval(emitTransferSpeed, 1000)
 }
 
 export function stopSpeedTicker(): void {
+  speedTickerEnabled = false
   if (speedTimer) { clearInterval(speedTimer); speedTimer = undefined }
 }
 
-/** 计算 EMA 平滑后的下行/上行速度并推送给渲染端。 */
+/** 计算 EMA 平滑后的下行/上行速度并推送给渲染端；连续归零时休眠定时器。 */
 function emitTransferSpeed(): void {
   if (isQuittingGetter?.()) return
   const now = Date.now()
@@ -83,10 +100,23 @@ function emitTransferSpeed(): void {
   speedLastMs = now
   speedDownEma = speedDownEma === 0 ? downInst : speedDownEma * 0.6 + downInst * 0.4
   speedUpEma = speedUpEma === 0 ? upInst : speedUpEma * 0.6 + upInst * 0.4
-  rendererEmit?.('transfer:speed', {
-    down: Math.round(speedDownEma),
-    up: Math.round(speedUpEma)
-  })
+  const down = Math.round(speedDownEma)
+  const up = Math.round(speedUpEma)
+  if (down === 0 && up === 0) {
+    speedDownEma = 0
+    speedUpEma = 0
+    if (idleZeroEmitted) {
+      if (speedTimer) {
+        clearInterval(speedTimer)
+        speedTimer = undefined
+      }
+      return
+    }
+    idleZeroEmitted = true
+  } else {
+    idleZeroEmitted = false
+  }
+  rendererEmit?.('transfer:speed', { down, up })
 }
 
 // ─── 网络健康监测 ─────────────────────────────────────────────

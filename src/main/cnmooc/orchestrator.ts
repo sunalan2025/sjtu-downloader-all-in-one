@@ -25,6 +25,7 @@ import {
 } from './api'
 import { sanitizeFsName } from '../canvas/api'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
+import { snapshotSjtuSessionCookies } from '../auth'
 
 let ses: Electron.Session | null = null
 
@@ -97,6 +98,7 @@ export async function ensureCnmoocLogin(): Promise<boolean> {
     if (await completeCnmoocSso(session, false)) {
       _cnmoocLoginDone = true
       _lastSessionValidateTime = Date.now()
+      void snapshotSjtuSessionCookies(session).catch(() => {})
       return true
     }
     console.log('[cnmooc] 静默 SSO 失败，会话可能已失效')

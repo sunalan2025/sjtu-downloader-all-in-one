@@ -72,7 +72,11 @@ export function emitProgress(p: DownloadProgress): void {
     ...existing,
     ...p,
     fileName: p.fileName || existing?.fileName,
-    courseName: p.courseName || existing?.courseName
+    courseName: p.courseName || existing?.courseName,
+    storageMode: p.storageMode ?? existing?.storageMode,
+    transferKind: p.transferKind ?? existing?.transferKind,
+    canPause: p.canPause ?? existing?.canPause,
+    resumeMode: p.resumeMode ?? existing?.resumeMode
   }
   taskSnapshotRegistry.set(p.taskId, merged)
   recordBackupProgress(merged)

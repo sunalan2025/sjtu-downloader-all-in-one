@@ -104,7 +104,6 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   const globalVideoQuality = useAppStore(s => s.videoQualityOption)
   const isAudioOnly = globalVideoQuality === 'audio_only' || globalPerspective === 'audio'
 
-  const [sharedPerspective, setSharedPerspective] = useState<VideoPerspective>('teacher')
   const lastEnteredCourseIdRef = useRef<number | string | null>(null)
 
   // Column 模式下仅在选中的课程 ID 变化时触发进入加载（阻断每帧重新触发的死循环）
@@ -423,8 +422,8 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   return (
     <CourseMenuContext.Provider value={menuActions}>
     <div ref={viewportRef} className="ui-page" onKeyDown={history.onKeyDown}>
-      {/* 顶部综合导航与过滤操作栏：深入课程/分类后展示，统一容器设计 */}
-      {navState.level !== 'root' && (
+      {/* 顶部综合导航与过滤操作栏：分栏模式下常驻固定顶栏，避免点击课程/分类引起整体垂直位移 */}
+      {(viewMode === 'column' || navState.level !== 'root') && (
         <div className="border-b border-bd bg-surface-1 px-[var(--page-gutter)] py-2.5 transition-all">
           {/* 第一行：面包屑导航 + 资源统计 + 三栏视图模式切换 */}
           <div className="flex items-center justify-between gap-3">
@@ -438,8 +437,8 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
             </div>
           </div>
 
-          {/* 第二行：当前分类内的文件搜索、类型筛选与排序（与顶行自然融合，无割裂黑线） */}
-          {currentCategory && currentCategory.items.length > 0 && (
+          {/* 第二行：列表/网格视图下的文件搜索、类型筛选与排序（分栏模式移入第 3 栏内，杜绝顶动左侧分栏） */}
+          {viewMode !== 'column' && currentCategory && currentCategory.items.length > 0 && (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
               <DirectoryFilter
                 query={query}
@@ -506,6 +505,35 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
               onTogglePptPdf={onTogglePptPdf}
               hasSelection={selectedStats.totalItems > 0}
               downloadMode={currentDownloadMode}
+              fileFilterBar={
+                columnActiveCategory && columnActiveCategory.items.length > 0 ? (
+                  <div className="flex flex-col gap-1.5">
+                    <DirectoryFilter
+                      query={query}
+                      kind={kind}
+                      onQuery={value => { filterChanged(); setQuery(value) }}
+                      onKind={value => { filterChanged(); setKind(value) }}
+                    />
+                    <div className="flex items-center justify-between gap-1.5">
+                      <DropdownSelect<string>
+                        value={sort}
+                        options={sortOptions}
+                        onChange={setSort}
+                        title="文件排序方式"
+                        size="sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setDescending(value => !value)}
+                        title={descending ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'}
+                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-bd bg-surface-2 px-2 text-2xs font-medium text-text-2 shadow-2xs transition-all hover:border-bd-strong hover:bg-surface-1 hover:text-text-1 cursor-pointer select-none"
+                      >
+                        <span>{descending ? '降序 ↓' : '升序 ↑'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : undefined
+              }
             />
           ) : viewMode === 'list' ? (
             <ListView
@@ -545,9 +573,9 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
         </div>
       </div>
 
-      {/* 底部浮动命令动作岛 (非分栏视图下挂载：选中项 > 0 或本轮批量下载进行中)。
-          batchProgress 复用已死的 OverallProgressBar 的 batchTaskIds 统计口径
-          （both 模式区分下载中/上传中），让批量进度在岛上以进度环实时可见。 */}
+      {/* 底部浮动命令动作岛 (选中项 > 0 或本轮批量下载进行中)。
+          batchProgress 基于 batchTaskIds 实时聚合进度（both 模式区分下载中/上传中），
+          让批量进度在岛上以进度环实时可见。 */}
       {(selectedStats.totalItems > 0 || storeDownloading) && (
         <FloatingCommandIsland
           selectedSummary={{
@@ -564,18 +592,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
           hideCategoryChips={hideCategoryChips}
           categorySelection={categorySelectionState}
           onToggleCategory={handleToggleIslandCategory}
-          perspective={selectedStats.effectivePerspective ?? perspective ?? currentCourse?.perspective ?? sharedPerspective}
-          onPerspectiveChange={p => {
-            setSharedPerspective(p)
-            onPerspectiveChange?.(p)
-            if (currentCourse) {
-              currentCourse.onPerspectiveChange?.(p)
-            } else {
-              const targetCourses = courses.filter(c => c.state !== 'none')
-              const broadcastList = targetCourses.length > 0 ? targetCourses : courses
-              broadcastList.forEach(c => c.onPerspectiveChange?.(p))
-            }
-          }}
+          perspective={selectedStats.effectivePerspective ?? perspective ?? currentCourse?.perspective}
           onStartDownload={handleStartDownload}
           onClearSelection={handleClearSelection}
           batchProgress={batchProgress}

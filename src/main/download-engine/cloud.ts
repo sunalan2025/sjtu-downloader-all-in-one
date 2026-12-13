@@ -6,6 +6,7 @@
 
 import type { ClientRequest, IncomingMessage } from 'node:http'
 import { type DownloadState, type DownloadTaskSpec } from '../../shared/types'
+import { globalSpeedLimiter } from '../../shared/utils'
 import {
   type CloudTaskRuntime,
   cloudTasks,
@@ -43,15 +44,88 @@ import {
   ensureNetworkResumeTimer
 } from '../concurrency'
 import { getIsQuitting } from '../window'
-import { updateBackupRuntimeSpec } from '../backup/runtime'
-import { emitProgress } from './progress'
+import {
+  updateBackupRuntimeSpec,
+  updateBackupUploadSession,
+  getBackupTaskUploadSession
+} from '../backup/runtime'
+import { emitProgress, registerTaskMeta } from './progress'
 import { notifyConcurrencySlotAvailable } from '../canvas/orchestrator'
 import { sanitizeForLog } from '../canvas/safe-fetch'
 import { sanitizeFsName, buildCloudRemoteSegments } from '../../shared/utils'
-import { ChunkedUploader, FileExistsError, deleteCloudFile, ensureFolderPath, startChunkedUpload, resumeChunkedUpload } from '../cloudpan'
+import {
+  ChunkedUploader,
+  FileExistsError,
+  deleteCloudFile,
+  ensureFolderPath,
+  startChunkedUpload,
+  resumeChunkedUpload,
+  uploadLocalFileToCloud,
+  getCachedUserToken
+} from '../cloudpan'
 
 const CHUNK_SIZE = 4 * 1024 * 1024 // 4 MB per COS part
 const MAX_BUFFER_CHUNKS = 2 // 内存中最多缓冲 2 个 4MB 块 → 8MB
+
+/** 任务完成通知回调（供手动上传等调用方等待队列任务终态，兼容测试与退出清理） */
+const cloudTaskSettledResolvers = new Map<string, Array<() => void>>()
+
+function notifyCloudTaskSettled(taskId: string): void {
+  const list = cloudTaskSettledResolvers.get(taskId)
+  if (!list) return
+  cloudTaskSettledResolvers.delete(taskId)
+  for (const resolve of list) resolve()
+}
+
+/** 返回等待指定云盘任务结束（done/skipped/error/cancelled/paused）的 Promise */
+export function waitForCloudTask(taskId: string): Promise<void> {
+  return new Promise<void>(resolve => {
+    const list = cloudTaskSettledResolvers.get(taskId)
+    if (list) list.push(resolve)
+    else cloudTaskSettledResolvers.set(taskId, [resolve])
+  })
+}
+
+/** 获取云盘任务的标准化能力元数据 */
+function cloudTaskProgressMeta(spec: DownloadTaskSpec): {
+  storageMode: 'cloudpan'
+  transferKind: 'manual-upload' | 'cloud-stream'
+  canPause: boolean
+  resumeMode: 'cos-multipart'
+} {
+  return {
+    storageMode: 'cloudpan',
+    transferKind: spec.source === 'cloudpan-upload' ? 'manual-upload' : 'cloud-stream',
+    canPause: true,
+    resumeMode: 'cos-multipart'
+  }
+}
+
+/** 将单个云盘上传任务加入统一调度队列并立刻调度 */
+export function enqueueUnifiedCloudUpload(
+  spec: DownloadTaskSpec,
+  conflictStrategy?: 'skip' | 'overwrite'
+): void {
+  const existing = cloudTasks.get(spec.taskId)
+  if (existing && (existing.state === 'pending' || existing.state === 'downloading' || existing.state === 'paused')) {
+    return
+  }
+  if (pendingCloudIds.has(spec.taskId) || pausedCloudIds.has(spec.taskId)) return
+  if (conflictStrategy) conflictStrategyByTask.set(spec.taskId, conflictStrategy)
+  pendingCloud.push(spec)
+  pendingCloudIds.add(spec.taskId)
+  registerTaskMeta(spec.taskId, { fileName: spec.fileName, courseName: effectiveCourseName(spec) })
+  emitProgress({
+    taskId: spec.taskId,
+    state: 'pending',
+    received: 0,
+    total: 0,
+    fileName: spec.fileName,
+    courseName: effectiveCourseName(spec),
+    ...cloudTaskProgressMeta(spec)
+  })
+  cloudScheduleNext()
+}
 
 /** 把一个 paused 的云端 spec 重新入待处理队列（resume 用） */
 export function reEnqueueCloud(spec: DownloadTaskSpec): void {
@@ -102,6 +176,7 @@ export function cloudScheduleNext(): void {
       t.req = undefined
       t.resp = undefined
       t.uploader = undefined
+      notifyCloudTaskSettled(spec.taskId)
       notifyConcurrencySlotAvailable()
       cloudScheduleNext()
     })
@@ -118,30 +193,115 @@ export function cloudFolderSegments(spec: DownloadTaskSpec): string[] {
 
 /** 根据任务 spec 计算云盘远端路径 */
 export function cloudRemotePath(spec: DownloadTaskSpec): string {
+  if (spec.cloudTargetPath) return spec.cloudTargetPath
   return [...cloudFolderSegments(spec), sanitizeFsName(spec.fileName)].join('/')
+}
+
+/** 本地文件 → 交大云盘统一上传路径（覆盖手动上传与双备份「先落盘、后复传」阶段二） */
+async function cloudUploadLocalSource(t: CloudTaskRuntime): Promise<void> {
+  const localPath = t.spec.localSourcePath!
+  const remotePath = cloudRemotePath(t.spec)
+  const expectedToken = t.spec.cloudUserToken
+  const currentToken = getCachedUserToken()
+  const userToken = expectedToken || currentToken
+  if (!userToken) throw new Error('未登录云盘')
+  if (expectedToken && currentToken && currentToken !== expectedToken) {
+    throw new Error('云盘账号已切换，上传已停止')
+  }
+
+  const strategy = conflictStrategyByTask.get(t.spec.taskId) ?? 'skip'
+  const meta = cloudTaskProgressMeta(t.spec)
+  const abortController = new AbortController()
+  t.cancel = () => {
+    abortController.abort()
+    try {
+      t.uploader?.abort()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  let lastReported = t.uploaderState?.bytesReceived ?? 0
+  let lastEmit = 0
+
+  await uploadLocalFileToCloud(
+    userToken,
+    localPath,
+    remotePath,
+    strategy,
+    (received, total) => {
+      if ((t.state as DownloadState) === 'paused' || (t.state as DownloadState) === 'cancelled') return
+      const delta = Math.max(0, received - lastReported)
+      lastReported = received
+      if (delta > 0) noteUploadBytes(delta)
+      t.received = received
+      t.total = total
+      const now = Date.now()
+      if (now - lastEmit > 250 || received >= total) {
+        lastEmit = now
+        emitProgress({
+          taskId: t.spec.taskId,
+          state: 'downloading',
+          received,
+          total,
+          ...meta,
+          message: t.spec.source === 'cloudpan-upload' ? '正在上传至交大云盘…' : '本地已完成 · 正在上传至交大云盘…'
+        })
+      }
+    },
+    undefined,
+    {
+      resumeState: t.uploaderState,
+      signal: abortController.signal,
+      onUploaderReady: u => {
+        t.uploader = u
+      },
+      onChunkUploaded: state => {
+        t.uploaderState = state
+        updateBackupUploadSession(t.spec.taskId, state)
+      },
+      onSessionFallback: reason => {
+        t.uploaderState = undefined
+        lastReported = 0
+        updateBackupUploadSession(t.spec.taskId, undefined)
+        emitProgress({
+          taskId: t.spec.taskId,
+          state: 'downloading',
+          received: 0,
+          total: t.total,
+          ...meta,
+          message: reason
+        })
+      }
+    }
+  )
 }
 
 async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
   t.state = 'downloading'
+  const meta = cloudTaskProgressMeta(t.spec)
 
-  // 恢复 pause 时保存的 COS 会话状态（惰性模型下 uploaderState 不随 spec 传输，存于 cloudPausedStates）
+  // 恢复 pause 时保存的 COS 会话状态（优先内存，其次持久化目录，支持跨重启续传）
   if (!t.uploaderState) {
-    const saved = cloudPausedStates.get(t.spec.taskId)
+    const saved = cloudPausedStates.get(t.spec.taskId) ?? getBackupTaskUploadSession(t.spec.taskId)
     if (saved) {
       t.uploaderState = saved
       cloudPausedStates.delete(t.spec.taskId)
     }
   }
 
-  // 按需解析直链（lazy resolution，与 runTask 共用；含 cancel 竞态守卫）
-  if (!await resolveDirectUrl(t, true)) return
-  updateBackupRuntimeSpec(t.spec)
+  const isLocalSource = Boolean(t.spec.localSourcePath)
+  if (!isLocalSource) {
+    // 按需解析直链（lazy resolution，与 runTask 共用；含 cancel 竞态守卫）
+    if (!await resolveDirectUrl(t, true)) return
+    updateBackupRuntimeSpec(t.spec)
+  }
 
   // 替换模式：上传前先删除云盘上已存在的同名文件，避免 startChunkedUpload
   // 的 HEAD 检查抛 FileExistsError。断点续传（uploaderState 非空）时跳过——
   // 那是上次未完成的上传，应继续而非删了重来。
   const strategy = conflictStrategyByTask.get(t.spec.taskId) ?? 'skip'
-  if (strategy === 'overwrite' && !t.uploaderState && t.spec.cloudUserToken) {
+  if (!isLocalSource && strategy === 'overwrite' && !t.uploaderState && t.spec.cloudUserToken) {
     try {
       await deleteCloudFile(t.spec.cloudUserToken, cloudRemotePath(t.spec))
     } catch (err) {
@@ -162,27 +322,34 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
   // 此时 t.cancel 尚未挂载（在 cloudDownloadAndUpload 内才设置），destroyCloudHandles
   // 无法中止。这里显式检查状态，避免暂停后又把 CDN 拉流和 COS 上传会话建起来。
   if ((t.state as DownloadState) === 'paused' || (t.state as DownloadState) === 'cancelled') return
+  t.received = resumeFromByte
   emitProgress({
     taskId: t.spec.taskId,
     state: 'downloading',
     received: resumeFromByte,
-    total: t.total
+    total: t.total,
+    ...meta
   })
 
   try {
-    await cloudDownloadAndUpload(t)
-    if ((t.state as DownloadState) === 'cancelled') return
+    if (isLocalSource) {
+      await cloudUploadLocalSource(t)
+    } else {
+      await cloudDownloadAndUpload(t)
+    }
+    if ((t.state as DownloadState) === 'cancelled' || (t.state as DownloadState) === 'paused') return
     t.state = 'done'
     t.uploaderState = undefined
     cloudPausedStates.delete(t.spec.taskId)
     cloudFullRetries.delete(t.spec.taskId)  // 成功 → 清掉全量重试计数
-    // CDN 下载字节已在 cloudDownloadAndUpload 的 data 事件里逐块计入 noteDownloadBytes，此处不重复累计
+    updateBackupUploadSession(t.spec.taskId, undefined)
     emitProgress({
       taskId: t.spec.taskId,
       state: 'done',
-      received: t.received,
+      received: t.total || t.received,
       total: t.total || t.received,
-      cloudPath: cloudRemotePath(t.spec)
+      cloudPath: cloudRemotePath(t.spec),
+      ...meta
     })
     scheduleCleanupTask(t.spec.taskId, true)
   } catch (err) {
@@ -191,30 +358,29 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
     if (err instanceof FileExistsError) {
       t.state = 'skipped'
       cloudFullRetries.delete(t.spec.taskId)
+      updateBackupUploadSession(t.spec.taskId, undefined)
       emitProgress({
         taskId: t.spec.taskId,
         state: 'skipped',
         received: 0,
         total: 0,
+        cloudPath: cloudRemotePath(t.spec),
+        ...meta,
         message: '云盘已存在，跳过'
       })
       scheduleCleanupTask(t.spec.taskId, true)
       return
     }
 
-    // [网络鲁棒性] 瞬时网络错误（超时/断流/5xx/分片未整合/会话过期）且未超全量重试上限 →
-    // 丢弃旧 COS 会话、从头重新入队，给网络恢复时间，而非直接报错终止。
     const retries = cloudFullRetries.get(t.spec.taskId) ?? 0
-    if (!getIsQuitting() && isTransientCloudError(err) && retries < CLOUD_MAX_FULL_RETRIES) {
+    if (!isLocalSource && !getIsQuitting() && isTransientCloudError(err) && retries < CLOUD_MAX_FULL_RETRIES) {
       cloudFullRetries.set(t.spec.taskId, retries + 1)
-      noteNetworkError()  // 喂入网络健康门，触发 30s 冷却再拉新任务
-      // 丢弃旧上传会话（可能已损坏），销毁连接与句柄，下次从头建新会话
+      noteNetworkError()
       destroyCloudHandles(t, 'transient error')
       t.uploaderState = undefined
       cloudPausedStates.delete(t.spec.taskId)
-      // 从 cloudTasks 移除旧 runtime，让 cloudScheduleNext 重新物化出干净的 runtime
+      updateBackupUploadSession(t.spec.taskId, undefined)
       cloudTasks.delete(t.spec.taskId)
-      // 重新入待处理队列
       pendingCloud.push(t.spec)
       pendingCloudIds.add(t.spec.taskId)
       const msg = err instanceof Error ? err.message : String(err)
@@ -223,17 +389,17 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
         state: 'pending',
         received: 0,
         total: 0,
+        ...meta,
         message: `网络中断（${msg.slice(0, 60)}），重新排队重试 (${retries + 1}/${CLOUD_MAX_FULL_RETRIES})`
       })
-      // 不调 scheduleCleanupTask —— 任务仍在（换了 runtime）。
-      // finally 会 cloudScheduleNext() 把它重新拉起；网络不健康时由 30s 冷却门兜底等待。
       return
     }
 
     t.state = 'error'
-    cloudFullRetries.delete(t.spec.taskId)  // 到此为永久失败，清计数
+    cloudFullRetries.delete(t.spec.taskId)
     if (t.uploader) {
       t.uploaderState = t.uploader.getState()
+      updateBackupUploadSession(t.spec.taskId, t.uploaderState)
     }
     const msg = err instanceof Error ? err.message : String(err || '上传失败')
     emitProgress({
@@ -241,6 +407,7 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
       state: 'error',
       received: t.received,
       total: t.total,
+      ...meta,
       message: retries >= CLOUD_MAX_FULL_RETRIES
         ? `重试 ${CLOUD_MAX_FULL_RETRIES} 次仍失败：${msg.slice(0, 180)}`
         : msg.slice(0, 240)
@@ -291,6 +458,21 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
       let uploading = false
       let ended = false
       let timedOut = false  // 防止 timeout + error 双重重试
+      let speedThrottleTimer: ReturnType<typeof setTimeout> | null = null
+
+      const clearSpeedThrottle = (): void => {
+        if (speedThrottleTimer) {
+          clearTimeout(speedThrottleTimer)
+          t.retryTimers.delete(speedThrottleTimer)
+          speedThrottleTimer = null
+        }
+      }
+
+      const maybeResumeResp = (): void => {
+        if (!settled && !ended && !speedThrottleTimer && chunksLen < CHUNK_SIZE * MAX_BUFFER_CHUNKS && activeResp && !activeResp.destroyed && t.state === 'downloading') {
+          try { activeResp.resume() } catch { /* ignore */ }
+        }
+      }
 
       // 串行上传：同一时刻只有一个分片在传（含末尾 confirm）。
       // [Bug Fix] 原 flushToUpload 未检查 uploading，数据到达快时多个分片并发上传，
@@ -320,18 +502,17 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
           }
           uploading = true
           void uploader.uploadChunk(uploadBuf).then(() => {
-            // 上传字节计入速度指标
+            // 上传字节计入速度指标并增量持久化分片会话（供跨重启断点续传）
             noteUploadBytes(uploadBuf.length)
+            updateBackupUploadSession(t.spec.taskId, uploader.getState())
             uploading = false
             // [Bug Fix] 一片上传成功即重置 CDN 拉流重试计数。
             // 原 retryCount 作用于整个 cloudDownloadAndUpload，长任务累计 3 次独立
             // 网络抖动（即便每次都恢复）就会整体 fail，把传到 99% 的大文件放弃掉。
             // 按"成功推进即清零"的滑动口径，只有连续失败才计入上限。
             retryCount = 0
-            // 背压解除：缓冲降下来后恢复 CDN 拉流
-            if (!ended && chunksLen < CHUNK_SIZE * MAX_BUFFER_CHUNKS && activeResp) {
-              try { activeResp.resume() } catch { /* ignore */ }
-            }
+            // 背压解除：缓冲降下来且未处于全局限速暂停时恢复 CDN 拉流
+            maybeResumeResp()
             tryUploadNext()  // 排空下一片，或进入 confirm
           }).catch((e: Error) => {
             fail(e)
@@ -361,6 +542,7 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
             resp.removeAllListeners()
             resp.resume()
             try { activeReq?.destroy() } catch { /* ignore */ }
+            clearSpeedThrottle()
             t.uploaderState = undefined
             chunks = []; chunksLen = 0
             uploading = false; ended = false
@@ -399,6 +581,18 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
 
             if (chunksLen >= CHUNK_SIZE * MAX_BUFFER_CHUNKS) {
               try { resp.pause() } catch { /* ignore */ }
+            } else {
+              const throttleDelay = globalSpeedLimiter.acquireDelay(chunk.length)
+              if (throttleDelay > 0 && !speedThrottleTimer) {
+                try { resp.pause() } catch { /* ignore */ }
+                const timer = setTimeout(() => {
+                  t.retryTimers.delete(timer)
+                  if (speedThrottleTimer === timer) speedThrottleTimer = null
+                  maybeResumeResp()
+                }, throttleDelay)
+                speedThrottleTimer = timer
+                t.retryTimers.add(timer)
+              }
             }
 
             tryUploadNext()
@@ -412,6 +606,7 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
 
           resp.on('end', () => {
             if (resp.destroyed) return
+            clearSpeedThrottle()
             ended = true
             // 上传剩余不足一片的尾段；无残留则直接 confirm
             tryUploadNext()
@@ -489,10 +684,28 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
 
     }
 
-    // 初始化 uploader，然后开始下载
+    // 初始化 uploader，然后开始下载；若持久化的 COS 会话已过期则自动安全回退重传
+    const startFresh = () =>
+      ensureFolderPath(userToken, ...cloudFolderSegments(t.spec)).then(() => startChunkedUpload(userToken, remotePath))
+
     const uploaderPromise = t.uploaderState
-      ? resumeChunkedUpload(userToken, t.uploaderState)
-      : ensureFolderPath(userToken, ...cloudFolderSegments(t.spec)).then(() => startChunkedUpload(userToken, remotePath))
+      ? resumeChunkedUpload(userToken, t.uploaderState).catch(err => {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (/HTTP 400|HTTP 404|已过期|NoSuchUpload|InvalidArgument/i.test(msg)) {
+            t.uploaderState = undefined
+            updateBackupUploadSession(t.spec.taskId, undefined)
+            emitProgress({
+              taskId: t.spec.taskId,
+              state: 'downloading',
+              received: 0,
+              total: t.total,
+              message: '云盘分片会话已过期，已自动从头重新上传'
+            })
+            return startFresh()
+          }
+          throw err
+        })
+      : startFresh()
 
     uploaderPromise.then(u0 => {
       if (settled) return
@@ -515,7 +728,10 @@ function cloudPauseTaskCore(id: string): void {
     emitProgress({ taskId: id, state: 'paused', received: t.received, total: t.total, message: '已暂停' })
     // 保存 COS 会话状态，用于恢复时断点续传（先存再 destroy，getState 同步安全）
     if (t.uploader) t.uploaderState = t.uploader.getState()
-    if (t.uploaderState) cloudPausedStates.set(id, t.uploaderState)
+    if (t.uploaderState) {
+      cloudPausedStates.set(id, t.uploaderState)
+      updateBackupUploadSession(id, t.uploaderState)
+    }
     destroyCloudHandles(t, 'paused')
     t.uploader = undefined
     // spec 移入 pausedCloud 待 resume
@@ -552,6 +768,8 @@ function cloudCancelTaskCore(id: string): void {
     t.uploaderState = undefined
     cloudTasks.delete(id)
     cloudPausedStates.delete(id)
+    updateBackupUploadSession(id, undefined)
+    notifyCloudTaskSettled(id)
     // [B1 Fix] 清掉全量重试计数，否则同 taskId 重新下载时 cloudRunTask 取到陈旧值，过早触发「重试耗尽」永久失败
     cloudFullRetries.delete(id)
     scheduleCleanupTask(id, true)
@@ -560,6 +778,8 @@ function cloudCancelTaskCore(id: string): void {
   if (removeFromSpecArray(pendingCloud, id) || removeFromSpecArray(pausedCloud, id)) {
     emitProgress({ taskId: id, state: 'cancelled', received: 0, total: 0, message: '已取消' })
     cloudPausedStates.delete(id)
+    updateBackupUploadSession(id, undefined)
+    notifyCloudTaskSettled(id)
     // [B1 Fix] 同上：清掉全量重试计数（任务可能正在全量重试排队中被取消）
     cloudFullRetries.delete(id)
     pendingCloudIds.delete(id)

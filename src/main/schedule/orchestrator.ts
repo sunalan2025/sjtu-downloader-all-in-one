@@ -12,9 +12,6 @@ import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-gua
 let appSession: Electron.Session | null = null
 let mainWindowGetter: (() => BrowserWindow | null) | null = null
 
-export function setScheduleSession(ses: Electron.Session): void {
-  appSession = ses
-}
 
 export function registerScheduleHandlers(
   ses: Electron.Session,

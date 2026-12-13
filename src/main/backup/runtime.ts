@@ -1,5 +1,5 @@
 import type { DownloadProgress, DownloadTaskSpec } from '../../shared/types'
-import type { BackupBackend, BackupResult, DownloadOptions } from '../../shared/backup'
+import type { BackupBackend, BackupResult, DownloadOptions, SourceFileFingerprint, UploadSessionSnapshot } from '../../shared/backup'
 import { BackupCatalog, resourceIdentity } from './catalog'
 
 let catalog: BackupCatalog | undefined
@@ -96,6 +96,19 @@ export function recordBackupProgress(progress: DownloadProgress): void {
 export function updateBackupRuntimeSpec(spec: DownloadTaskSpec, filePath?: string, partPath?: string): void {
   const owner = owners.get(spec.taskId)
   if (owner) catalog?.updateRuntime(owner, spec, filePath, partPath)
+}
+export function updateBackupUploadSession(
+  taskId: string,
+  session?: UploadSessionSnapshot,
+  fingerprint?: SourceFileFingerprint
+): void {
+  const owner = owners.get(taskId)
+  if (owner) catalog?.updateUploadSession(owner, taskId, session, fingerprint)
+}
+export function getBackupTaskUploadSession(taskId: string): UploadSessionSnapshot | undefined {
+  const owner = owners.get(taskId)
+  if (!owner || !catalog) return undefined
+  return catalog.data.tasks[`${owner}:${taskId}`]?.uploadSession
 }
 export function checkpointBackupBeforeQuit(): void {
   if (shuttingDown) return

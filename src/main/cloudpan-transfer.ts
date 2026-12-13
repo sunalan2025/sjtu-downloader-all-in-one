@@ -1,13 +1,12 @@
 import { basename, join } from 'node:path'
 import { mkdirSync, lstatSync, existsSync } from 'node:fs'
-import { lstat, readdir } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { app, dialog, shell } from 'electron'
+import { lstat, readdir, stat as statAsync } from 'node:fs/promises'
+import { dialog, shell } from 'electron'
 import type { DownloadTaskSpec } from '../shared/types'
+import { resolveCloudPanDownloadDir, resolveLocalRootPath } from './utils/paths'
 import {
   getCachedUserToken,
   getFileDownloadUrl,
-  uploadLocalFileToCloud,
   listDirectoryContents,
   ensureFolderPath,
   getCloudPanWebUrl
@@ -16,6 +15,8 @@ import { getMainWindow } from './window'
 import { emitProgress, registerTaskMeta } from './download-engine/progress'
 import { pendingLocal, pendingLocalIds, tasks } from './download-engine/shared'
 import { scheduleNext } from './download-engine/local'
+import { enqueueUnifiedCloudUpload, waitForCloudTask } from './download-engine/cloud'
+import { persistDownloadBatch, updateBackupUploadSession } from './backup/runtime'
 import { validateCloudPath, type CloudEntry } from '../shared/cloud-drive'
 
 /** 活跃的后台上传 Promise 集合（供测试与退出等待） */
@@ -40,7 +41,7 @@ export async function openCloudInBrowser(remotePath: string[] = []): Promise<{ o
 export async function downloadCloudFile(
   remotePath: string[],
   targetDir?: string
-): Promise<{ ok: boolean; taskId?: string; error?: string }> {
+): Promise<{ ok: boolean; taskId?: string; filePath?: string; error?: string }> {
   const userToken = getCachedUserToken()
   if (!userToken) return { ok: false, error: '未登录云盘' }
   if (!remotePath || !Array.isArray(remotePath) || remotePath.length === 0) {
@@ -55,13 +56,7 @@ export async function downloadCloudFile(
     assertLocalName(fileName)
     const url = await getFileDownloadUrl(userToken, remotePath)
     if (getCachedUserToken() !== userToken) throw new Error('云盘账号已切换，下载未提交')
-    let defaultDownloads: string
-    try {
-      defaultDownloads = app.getPath('downloads')
-    } catch {
-      defaultDownloads = join(tmpdir(), 'downloads')
-    }
-    const localBase = targetDir || defaultDownloads
+    const localBase = resolveLocalRootPath(targetDir)
     mkdirSync(localBase, { recursive: true })
 
     const taskId = 'cloudpan_dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)
@@ -89,9 +84,9 @@ export async function downloadCloudFile(
     pendingLocal.push({ spec, filePath, partPath })
     registerTaskMeta(taskId, { fileName, courseName: '交大云盘' })
     pendingLocalIds.add(spec.taskId)
-    emitProgress({ taskId: spec.taskId, state: 'pending', received: 0, total: 0 })
+    emitProgress({ taskId: spec.taskId, state: 'pending', received: 0, total: 0, fileName, courseName: '交大云盘', filePath })
     scheduleNext()
-    return { ok: true, taskId }
+    return { ok: true, taskId, filePath }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
@@ -135,49 +130,56 @@ export async function uploadCloudFiles(
         await ensureFolderPath(userToken, ...path)
       }
     } else for (const localPath of result.filePaths) selected.push({ localPath, path: [...cleanTarget, basename(localPath)] })
-    const items = selected.map(({ localPath, path }) => {
-      const remotePath = path.join('/')
-      const taskId = 'cloudpan_up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)
-      registerTaskMeta(taskId, { fileName: basename(localPath), courseName: '交大云盘上传' })
-      emitProgress({ taskId, state: 'pending', received: 0, total: 0, storageMode: 'cloudpan' })
-      return { localPath, remotePath, taskId }
-    })
-
-    const MAX_CONCURRENT_UPLOADS = 3
-    let cursor = 0
-
-    const runWorker = async (): Promise<void> => {
-      while (cursor < items.length) {
-        const item = items[cursor++]
-        let lastReceived = 0
-        let lastTotal = 0
-        emitProgress({ taskId: item.taskId, state: 'downloading', received: 0, total: 0 })
+    const items = await Promise.all(
+      selected.map(async ({ localPath, path }) => {
+        const remotePath = path.join('/')
+        const taskId = 'cloudpan_up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)
+        let fingerprint: { size: number; mtimeMs: number } | undefined
         try {
-          if (getCachedUserToken() !== userToken) throw new Error('云盘账号已切换，上传已停止')
-          await uploadLocalFileToCloud(userToken, item.localPath, item.remotePath, 'skip', (received, total) => {
-            lastReceived = received
-            lastTotal = total
-            emitProgress({ taskId: item.taskId, state: 'downloading', received, total })
-          })
-          emitProgress({ taskId: item.taskId, state: 'done', received: lastTotal, total: lastTotal, cloudPath: item.remotePath })
-        } catch (err) {
-          emitProgress({
-            taskId: item.taskId,
-            state: 'error',
-            received: lastReceived,
-            total: lastTotal,
-            message: err instanceof Error ? err.message : String(err)
-          })
+          const info = await statAsync(localPath)
+          if (info.isFile()) fingerprint = { size: info.size, mtimeMs: info.mtimeMs }
+        } catch {
+          /* 单元测试中可能使用虚拟路径 */
+        }
+        const spec: DownloadTaskSpec = {
+          taskId,
+          url: '',
+          fileName: basename(localPath),
+          courseName: '交大云盘上传',
+          category: 'files',
+          source: 'cloudpan-upload',
+          localSourcePath: localPath,
+          cloudTargetPath: remotePath,
+          cloudUserToken: userToken,
+          resourceSize: fingerprint?.size
+        }
+        return { spec, fingerprint }
+      })
+    )
+
+    try {
+      persistDownloadBatch(
+        items.map(({ spec }) => ({
+          spec,
+          backend: 'cloud',
+          options: { mode: 'cloud', conflictStrategy: 'skip' }
+        }))
+      )
+      for (const { spec, fingerprint } of items) {
+        if (fingerprint) {
+          updateBackupUploadSession(spec.taskId, undefined, fingerprint)
         }
       }
+    } catch {
+      /* 资源库只读或未初始化时不阻塞手动上传 */
     }
 
-    const workerCount = Math.min(MAX_CONCURRENT_UPLOADS, items.length)
-    for (let i = 0; i < workerCount; i++) {
-      const workerP = runWorker().finally(() => {
-        activeUploadPromises.delete(workerP)
+    for (const { spec } of items) {
+      const doneP = waitForCloudTask(spec.taskId).finally(() => {
+        activeUploadPromises.delete(doneP)
       })
-      activeUploadPromises.add(workerP)
+      activeUploadPromises.add(doneP)
+      enqueueUnifiedCloudUpload(spec, 'skip')
     }
     return { ok: true, count: selected.length }
   } catch (err) {
@@ -194,13 +196,14 @@ function assertLocalName(name: string): void {
 /** Enumerate first so a failed scan cannot silently download an incomplete directory. */
 export async function downloadCloudEntries(
   entries: CloudEntry[],
-  targetDir?: string
-): Promise<{ ok: boolean; count?: number; errors?: string[]; error?: string }> {
+  targetDir?: string,
+  useSubfolder = true
+): Promise<{ ok: boolean; count?: number; targetDir?: string; errors?: string[]; error?: string }> {
   try {
     const token = getCachedUserToken()
     if (!token) throw new Error('未登录云盘')
     if (!Array.isArray(entries) || !entries.length || entries.length > 200) throw new Error('每次请选择 1 至 200 个项目')
-    const base = targetDir || app.getPath('downloads')
+    const base = resolveCloudPanDownloadDir(targetDir, useSubfolder)
     const files: Array<{ path: string[]; relative: string[] }> = []
     const dirs: string[][] = []
     let scanned = 0
@@ -250,7 +253,7 @@ export async function downloadCloudEntries(
       if (result.ok) count++
       else errors.push(`${file.path.join('/')}：${result.error}`)
     }
-    return { ok: errors.length === 0, count, errors }
+    return { ok: errors.length === 0, count, targetDir: base, errors }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : '下载失败' }
   }

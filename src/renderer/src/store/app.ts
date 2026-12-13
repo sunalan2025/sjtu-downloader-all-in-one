@@ -4,9 +4,10 @@ import { useShallow } from 'zustand/shallow'
 import { createDeduplicatedStorage } from './dedup-storage'
 import type {
   CanvasAssignmentExportOptions,
-  DownloadProgress,
-  DownloadState
+  DownloadProgress
 } from '@shared/types'
+import { sanitizeLocalDestRootPreference } from '@shared/utils'
+import { aggregateTaskState } from '../download/progress'
 
 // 导入领域切片
 import { createAuthSlice, type AuthSlice, type Stage } from './slices/auth-slice'
@@ -49,7 +50,8 @@ export type AppState = AuthSlice &
 
 /**
  * both 模式下，把云端进度合并到本地 taskId 对应的条目上；
- * 单任务组件（AngleCell）直接订阅此 selector 即可拿到聚合后的状态。
+ * 单任务组件（AngleCell / 课程行）直接订阅此 selector 即可拿到聚合后的状态。
+ * 统一复用领域层 aggregateTaskState，避免重复状态机分叉（如云盘 paused 误标为 downloading）。
  */
 export function useEffectiveProgress(taskId: string): DownloadProgress | undefined {
   const [local, cloud] = useAppStore(
@@ -61,32 +63,15 @@ export function useEffectiveProgress(taskId: string): DownloadProgress | undefin
 
   if (!cloud) return local
 
-  const localDone = local?.state === 'done' || local?.state === 'skipped'
-  const cloudDone = cloud?.state === 'done' || cloud?.state === 'skipped'
-  const eitherError = local?.state === 'error' || cloud?.state === 'error'
-  let mergedState: DownloadState = local?.state ?? 'pending'
-  let mergedMsg = local?.message
-  let mergedReceived = local?.received ?? 0
-  let mergedTotal = local?.total ?? 0
-  if (eitherError) {
-    mergedState = 'error'
-    mergedMsg = local?.state === 'error' ? local?.message : cloud?.message
-  } else if (localDone && cloudDone) {
-    mergedState = 'done'
-  } else if (localDone && !cloudDone) {
-    if (cloud?.state === 'cancelled') {
-      mergedState = 'done'
-    } else if (cloud?.state === 'paused') {
-      mergedState = 'downloading'
-      mergedMsg = '本地完成 · 云端已暂停'
-    } else {
-      mergedState = 'downloading'
-      mergedReceived = cloud?.received ?? 0
-      mergedTotal = cloud?.total ?? 0
-      mergedMsg = '本地完成 · 云端上传中'
-    }
+  const agg = aggregateTaskState(local, cloud)
+  return {
+    ...(local ?? {}),
+    taskId,
+    state: agg.state,
+    received: agg.received,
+    total: agg.total,
+    message: agg.message
   }
-  return { taskId, state: mergedState, received: mergedReceived, total: mergedTotal, message: mergedMsg }
 }
 
 /**
@@ -139,11 +124,17 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'sjtu-course-downloader',
-      version: 3,
+      version: 4,
       migrate: (persistedState: unknown, version: number) => {
         const state = (persistedState ?? {}) as Record<string, unknown>
         if (version < 3 && state) {
           state.theme = 'system'
+        }
+        if (version < 4 && state) {
+          state.localDestRoot = sanitizeLocalDestRootPreference(state.localDestRoot)
+          if (state.namingTemplate === '{course}/{category}/{title}.{ext}') {
+            state.namingTemplate = '{course}/{category}/{fileName}'
+          }
         }
         if (state && (state.activeTab === 'settings' || state.activeTab === 'transfer' || state.activeTab === 'cloudpan' || state.activeTab === 'library')) {
           state.activeTab = (state.lastCourseTab as string) || 'canvas'
@@ -169,9 +160,11 @@ export const useAppStore = create<AppState>()(
           ...currentState.canvasAssignmentOptions,
           ...(persisted.canvasAssignmentOptions ?? {})
         }
+        const localDestRoot = sanitizeLocalDestRootPreference(persisted.localDestRoot ?? currentState.localDestRoot)
         return {
           ...currentState,
           ...persisted,
+          localDestRoot,
           cloudDestRoot: persisted.cloudDestRoot ?? currentState.cloudDestRoot,
           canvasExportSrt,
           canvasExportMarkdown,

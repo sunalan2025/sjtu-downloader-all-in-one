@@ -1,14 +1,8 @@
 /**
- * 下载领域层 — 进度聚合纯函数与 hooks（唯一真相来源）
+ * 下载领域层 — 进度聚合与快照恢复纯函数（唯一真相来源）
  *
- * [Bug Fix / 重构] 原先「both 模式本地+云端合并」的状态机被手抄了 6 份且规则
- * 有出入：useEffectiveProgress / useDownloadStats（store/app.ts）、死掉的
- * OverallProgressBar（DownloadUI.tsx）、三页课程级 summary（CanvasBrowser /
- * AuditedCourses / CnmoocBrowser 各一份，逐行近似却各自微调——cloud cancelled
- * 算不算 done、error 优先级、localDone+cloudUploading 的 inflight 计法均不同）。
- *
- * 本模块以 `aggregateTaskState()` 纯函数为唯一实现，全部消费方（单任务进度条、
- * 批量统计、课程级 summary、岛进度环）改为调用它。
+ * 本模块以 `aggregateTaskState()` 与 `computeBatchStats()` 纯函数为唯一实现，
+ * 供单任务进度条、批量统计、课程级汇总与底部动作岛进度环共同复用。
  *
  * 聚合规则（both 模式，单模式退化为 local 分支）：
  *   - 任一 error              → error（文案取先出错的一侧）
@@ -19,7 +13,6 @@
  */
 import type { DownloadProgress, DownloadState } from '@shared/types'
 import { useAppStore } from '../store/app'
-import { useShallow } from 'zustand/shallow'
 
 // ─── 纯函数（可单测） ─────────────────────────────────────────
 
@@ -86,7 +79,15 @@ export function aggregateTaskState(local?: DownloadProgress, cloud?: DownloadPro
   // 本地 done、云端仍在传 → 上传中，进度取云端（上传字节）
   if (localDone && !cloudDone) {
     if (cs === 'paused') {
-      return { state: 'downloading', received: local?.received ?? 0, total: local?.total ?? 0, phase: 'uploading', message: '本地完成 · 云端已暂停', localState: ls, cloudState: cs }
+      return {
+        state: 'paused',
+        received: cloud?.received ?? 0,
+        total: cloud?.total ?? local?.total ?? 0,
+        phase: 'uploading',
+        message: '本地完成 · 云端已暂停',
+        localState: ls,
+        cloudState: cs
+      }
     }
     return {
       state: 'downloading',
@@ -211,33 +212,6 @@ export function pruneSettledLinks(
   return next
 }
 
-// ─── React hooks（包装纯函数，供组件订阅） ─────────────────────
-
-/**
- * 单任务进度订阅（useEffectiveProgress 的领域层形态，行为完全一致）。
- * 保留 store/app.ts 中的原导出作为兼容别名，新代码一律从这里导入。
- */
-export function useTaskAggregate(taskId: string): TaskAggregate | undefined {
-  const [local, cloud] = useAppStore(
-    useShallow(s => {
-      // 仅 both 模式下查云端镜像（修复单模式残留陈旧合并态的 [Bug Fix] 语义保留）
-      const cloudId = s.downloadMode === 'both' ? s.cloudLinkedIds[taskId] : undefined
-      return [s.progress[taskId], cloudId ? s.progress[cloudId] : undefined]
-    })
-  )
-  if (!local && !cloud) return undefined
-  return aggregateTaskState(local, cloud)
-}
-
-/** 批量统计订阅：对一组 taskIds 聚合 done/failed/active（useDownloadStats 的领域层形态） */
-export function useBatchStats(
-  taskIds: readonly string[],
-  isBoth: boolean
-): BatchStats {
-  return useAppStore(
-    useShallow(s => computeBatchStats(taskIds, s.progress, s.cloudLinkedIds, isBoth))
-  )
-}
 
 /**
  * 将主进程全量任务快照还原到渲染端 store。

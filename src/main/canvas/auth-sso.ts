@@ -1,6 +1,7 @@
 import { BrowserWindow } from 'electron'
 import type Electron from 'electron'
 import { CANVAS_BASE_URL } from '../../shared/types'
+import { snapshotSjtuSessionCookies } from '../auth'
 
 let ses: Electron.Session | null = null
 
@@ -25,6 +26,28 @@ export function invalidateCanvasLogin(): void {
   _canvasLoginPromise = null
 }
 
+/** 轻量探测当前 persist:sjtu 是否已持有可直接访问 Canvas API 的有效会话 Cookie */
+export async function isCanvasSessionValid(session: Electron.Session): Promise<boolean> {
+  if (!session || typeof session.fetch !== 'function') return false
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 3000)
+    try {
+      const resp = await session.fetch(`${CANVAS_BASE_URL}/api/v1/users/self`, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { Accept: 'application/json' }
+      })
+      return resp.ok
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch {
+    return false
+  }
+}
+
 export async function ensureCanvasLogin(): Promise<boolean> {
   if (_canvasSsoDone) return true
   if (_canvasLoginPromise) return _canvasLoginPromise
@@ -32,7 +55,14 @@ export async function ensureCanvasLogin(): Promise<boolean> {
     if (_canvasSsoDone) return true
     const session = getSession()
 
-    // 预检：若无有效 jAccount 会话，跳过静默 SSO，绝不弹出可见窗口打扰用户
+    // 0. 先探测已恢复/现有的 Canvas 会话 Cookie 是否直接有效（与好大学在线/课表保持一致）
+    if (await isCanvasSessionValid(session)) {
+      _canvasSsoDone = true
+      void snapshotSjtuSessionCookies(session).catch(() => {})
+      return true
+    }
+
+    // 1. 预检：若无有效 jAccount 会话，跳过静默 SSO，绝不弹出可见窗口打扰用户
     const jaCookies = await session.cookies.get({ domain: 'jaccount.sjtu.edu.cn' }).catch(() => [])
     const hasJaSession = jaCookies.some(c => c.name !== 'JATrustCookie')
     if (!hasJaSession) {
@@ -45,6 +75,7 @@ export async function ensureCanvasLogin(): Promise<boolean> {
     const ok = await completeOidcSso(session, false)
     if (ok) {
       _canvasSsoDone = true
+      void snapshotSjtuSessionCookies(session).catch(() => {})
       return true
     }
     console.log('[canvas] 静默 SSO 失败，会话可能已失效')

@@ -860,16 +860,14 @@ export function Login() {
         </div>
       </div>
 
-      {pendingSaveCred && (
-        <SaveCredentialModal
-          pendingSaveCred={pendingSaveCred}
-          customLabel={customLabel}
-          setCustomLabel={setCustomLabel}
-          isSavingCred={isSavingCred}
-          onConfirm={() => void handleConfirmSaveCred()}
-          onSkip={handleSkipSaveCred}
-        />
-      )}
+      <SaveCredentialModal
+        pendingSaveCred={pendingSaveCred}
+        customLabel={customLabel}
+        setCustomLabel={setCustomLabel}
+        isSavingCred={isSavingCred}
+        onConfirm={() => void handleConfirmSaveCred()}
+        onSkip={handleSkipSaveCred}
+      />
     </div>
   )
 }

@@ -26,6 +26,7 @@ export interface ColumnViewProps {
   onSelectFileItem?: (item: NetdiskFileItem | null) => void
   hasSelection?: boolean
   downloadMode?: DownloadMode
+  fileFilterBar?: React.ReactNode
 }
 
 export function ColumnView({
@@ -44,7 +45,8 @@ export function ColumnView({
   selectedFileItem: controlledSelectedFile,
   onSelectFileItem,
   hasSelection = false,
-  downloadMode
+  downloadMode,
+  fileFilterBar
 }: ColumnViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [internalSelectedFile, setInternalSelectedFile] = useState<NetdiskFileItem | null>(null)
@@ -239,9 +241,14 @@ export function ColumnView({
         </div>
       )}
 
-      {/* 第 3 栏：选定分类内的文件流（顶格起始，消除与上层面包屑重复） */}
+      {/* 第 3 栏：选定分类内的文件流（筛选栏收口于第 3 栏内部，避免点击分类时顶动第 1、2 栏） */}
       {activeCourse && activeCategory && (
         <div className="flex w-72 md:w-80 shrink-0 flex-col bg-surface-1/40 h-full transition-all ui-column-enter">
+          {fileFilterBar && (
+            <div className="shrink-0 border-b border-bd bg-surface-1/90 px-2.5 py-2">
+              {fileFilterBar}
+            </div>
+          )}
           <CourseSelectionSurface key={`${activeCourse.id}/${activeCategory.id}`} label="分栏课件" column
             items={selectableFiles(activeCategory.items)}
             onOpen={id => { const item = activeCategory.items.find(item => item.id === id); if (item) { setSelectedFileItem(item); scrollToRight() } }}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAppStore } from '../store/app'
+import { usePresenceTransition } from './FloatingDock'
 
 /** 窗口动作：minimize=最小化按钮，close=关闭按钮（或 Alt+F4） */
 type WindowAction = 'minimize' | 'close'
@@ -173,13 +174,21 @@ export function WindowConfirmModal() {
     }
   }, [state, close])
 
-  if (!state) return null
+  const isOpen = Boolean(state)
+  const { rendered, visible } = usePresenceTransition(isOpen, 240)
+  const lastStateRef = useRef(state)
+  if (state) lastStateRef.current = state
 
-  const isClose = state.action === 'close'
+  const activeState = state ?? lastStateRef.current
+  if (!rendered || !activeState) return null
+
+  const isClose = activeState.action === 'close'
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-center justify-center"
+      className={`fixed inset-0 z-[100] flex items-center justify-center ${
+        visible ? 'pointer-events-auto' : 'pointer-events-none'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
@@ -187,13 +196,18 @@ export function WindowConfirmModal() {
     >
       {/* 毛玻璃遮罩 */}
       <div
-        className="absolute inset-0 bg-black/30 backdrop-blur-sm animate-fadeIn"
+        className={`ui-modal-backdrop absolute inset-0 bg-black/35 backdrop-blur-sm ${
+          visible ? 'opacity-100' : 'opacity-0'
+        }`}
         onClick={() => close('cancel')}
       />
       {/* Mac 风格弹窗卡片 */}
       <div
         ref={modalCardRef}
-        className="relative w-[360px] animate-fadeIn rounded-2xl border border-bd-strong bg-surface-1 p-5 shadow-2xl"
+        data-state={visible ? 'open' : 'closed'}
+        className={`ui-modal-card relative w-[360px] rounded-2xl border border-bd-strong bg-surface-1 p-5 shadow-2xl ${
+          visible ? 'opacity-100' : 'opacity-0'
+        }`}
       >
         <div className="flex flex-col items-center gap-3 text-center">
           {/* 标题图标 */}

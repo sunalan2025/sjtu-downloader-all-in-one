@@ -1,7 +1,7 @@
 import type { FileKind } from './files'
 import { SearchInput, DropdownSelect, type DropdownOption } from '../../components/widgets'
 
-const fileKindOptions: DropdownOption<FileKind>[] = [
+export const fileKindOptions: DropdownOption<FileKind>[] = [
   { value: 'all', label: '全部类型' },
   { value: 'folder', label: '文件夹' },
   { value: 'document', label: '文档' },
