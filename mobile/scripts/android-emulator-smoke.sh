@@ -17,9 +17,32 @@ if [[ "$APK" == */release/* ]]; then
     exit 1
   fi
 fi
+adb shell settings put global hide_error_dialogs 1 || true
+adb shell settings put secure anr_show_background 0 || true
 adb shell am start -W -n "$PKG/$ACT"
 # Wait for accessible content rather than assuming a cold WebView always
 # initializes within a fixed sleep, especially on shared emulator runners.
+dismiss_anr_dialog() {
+  local xml="$1"
+  local pt
+  pt="$(python3 - "$xml" <<'PYANR'
+import re, sys, xml.etree.ElementTree as ET
+try:
+    for node in ET.parse(sys.argv[1]).iter('node'):
+        if node.get('resource-id') == 'android:id/aerr_close':
+            b = list(map(int, re.findall(r'\d+', node.get('bounds', ''))))
+            if len(b) == 4 and b[2] > b[0] and b[3] > b[1]:
+                print((b[0] + b[2]) // 2, (b[1] + b[3]) // 2)
+                break
+except Exception:
+    pass
+PYANR
+  )"
+  if [ -n "$pt" ]; then
+    read -r ax ay <<< "$pt"
+    adb shell input tap "$ax" "$ay" || true
+  fi
+}
 capture_hierarchy() {
   adb shell uiautomator dump /sdcard/sjtu.xml >/dev/null
   adb pull /sdcard/sjtu.xml "$OUT/$1" >/dev/null 2>&1
@@ -29,6 +52,11 @@ wait_for_copy() {
   for attempt in $(seq 1 10); do
     capture_hierarchy "$target" || true
     if grep -Fq "$copy" "$OUT/$target"; then return 0; fi
+    if grep -Fq 'aerr_close' "$OUT/$target"; then
+      dismiss_anr_dialog "$OUT/$target"
+      sleep 1
+      adb shell am start -W -n "$PKG/$ACT" >/dev/null || true
+    fi
     sleep 1
   done
   echo "Expected app content did not appear: $copy"

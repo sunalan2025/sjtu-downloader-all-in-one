@@ -78,9 +78,11 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @CapacitorPlugin(name = "SjtuCanvas", permissions = {
@@ -107,11 +109,18 @@ public class SjtuCanvasPlugin extends Plugin {
         new ConcurrentHashMap<>();
     private static final long OFFICIAL_WEEK_TTL_MS=12*60_000L;
     private final ExecutorService examIo = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateIo = Executors.newSingleThreadExecutor();
+    private final AppUpdater appUpdater = new AppUpdater();
     private final MobileExamService examService = new MobileExamService();
     private final AtomicBoolean silentExamConnecting = new AtomicBoolean(false);
     private volatile long lastSilentExamAttempt = 0L;
     private volatile Runnable cancelSilentCalendarSso;
     private volatile long lastSilentCalendarAttempt = 0L;
+    private final Object canvasSsoLock = new Object();
+    private FutureTask<Boolean> canvasSsoTask = null;
+    private volatile Runnable cancelSilentCanvasSso;
+    private volatile long lastSilentCanvasFailureAt = 0L;
+    private volatile boolean verifiedSessionActive = false;
 
     private volatile long calendarVerifiedUntil = 0L;
     private SessionCookieVault sessionVault;
@@ -128,8 +137,20 @@ public class SjtuCanvasPlugin extends Plugin {
                 && !AgendaSyncService.scheduled(getContext())) AgendaSyncService.configure(getContext());
     }
 
+    @Override protected void handleOnPause() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) { }
+        if (verifiedSessionActive) {
+            io.execute(() -> vault().saveAfterVerification());
+        }
+    }
+
     @PluginMethod
     public void login(PluginCall call) {
+        Runnable cancelCanvas = cancelSilentCanvasSso;
+        if (cancelCanvas != null) cancelCanvas.run();
+        lastSilentCanvasFailureAt = 0L;
         getActivity().runOnUiThread(() -> {
             Dialog dialog = new Dialog(getActivity(), AppAppearance.dialogStyle(getContext()));
             LinearLayout panel = new LinearLayout(getActivity());
@@ -205,6 +226,8 @@ public class SjtuCanvasPlugin extends Plugin {
                         ok = connection.getResponseCode() == 200;
                         connection.disconnect();
                         if (ok) {
+                            verifiedSessionActive = true;
+                            lastSilentCanvasFailureAt = 0L;
                             vault().saveAfterVerification();
                             // Trigger exam SSO later from the normal exams()
                             // UI fetch. Do not create competing invisible WebViews
@@ -1927,11 +1950,161 @@ public class SjtuCanvasPlugin extends Plugin {
         }
     }
 
+    /**
+     * Silently renew an expired Canvas session cookie via /login/openid_connect
+     * when a valid jAccount SSO cookie still exists in CookieManager.
+     * Never launches external apps (Jiaowoban) or submits credentials; aborts
+     * immediately if jAccount redirects to interactive login.
+     */
+    private boolean trySilentCanvasSso() {
+        vault().restoreOnce();
+        if (!SessionCookieVault.hasJaccountSessionCookie()) return false;
+        Activity activity = getActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return false;
+
+        FutureTask<Boolean> task;
+        boolean owner = false;
+        synchronized (canvasSsoLock) {
+            if (canvasSsoTask != null && !canvasSsoTask.isDone()) {
+                task = canvasSsoTask;
+            } else {
+                if (System.currentTimeMillis() - lastSilentCanvasFailureAt < 30_000L) {
+                    return false;
+                }
+                task = new FutureTask<>(() -> runSilentCanvasSsoWebView(activity));
+                canvasSsoTask = task;
+                owner = true;
+            }
+        }
+
+        if (owner) {
+            try {
+                task.run();
+            } finally {
+                synchronized (canvasSsoLock) {
+                    if (canvasSsoTask == task) canvasSsoTask = null;
+                }
+            }
+        }
+        try {
+            Boolean ok = task.get(7500L, TimeUnit.MILLISECONDS);
+            boolean succeeded = Boolean.TRUE.equals(ok);
+            if (!succeeded) {
+                lastSilentCanvasFailureAt = System.currentTimeMillis();
+            } else {
+                lastSilentCanvasFailureAt = 0L;
+            }
+            return succeeded;
+        } catch (Exception ignored) {
+            lastSilentCanvasFailureAt = System.currentTimeMillis();
+            return false;
+        }
+    }
+
+    private boolean runSilentCanvasSsoWebView(Activity activity) {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean outcome = new AtomicBoolean(false);
+        AtomicBoolean finished = new AtomicBoolean(false);
+        Handler handler = new Handler(Looper.getMainLooper());
+
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                latch.countDown();
+                return;
+            }
+            FrameLayout container = activity.findViewById(android.R.id.content);
+            if (container == null) {
+                latch.countDown();
+                return;
+            }
+            WebView silent = new WebView(activity);
+            SchoolWebSession.configure(silent);
+            silent.getSettings().setSupportMultipleWindows(false);
+            silent.setAlpha(0.01f);
+            silent.setFocusable(false);
+            silent.setClickable(false);
+            container.addView(silent, new FrameLayout.LayoutParams(dp(1), dp(1)));
+
+            Runnable[] timeoutRef = new Runnable[1];
+            Runnable finishFail = () -> {
+                if (!finished.compareAndSet(false, true)) return;
+                cancelSilentCanvasSso = null;
+                if (timeoutRef[0] != null) handler.removeCallbacks(timeoutRef[0]);
+                outcome.set(false);
+                try {
+                    silent.stopLoading();
+                    container.removeView(silent);
+                    silent.destroy();
+                } catch (Exception ignored) { }
+                latch.countDown();
+            };
+            Runnable finishOk = () -> {
+                if (!finished.compareAndSet(false, true)) return;
+                cancelSilentCanvasSso = null;
+                if (timeoutRef[0] != null) handler.removeCallbacks(timeoutRef[0]);
+                try { CookieManager.getInstance().flush(); } catch (Exception ignored) { }
+                outcome.set(true);
+                try {
+                    silent.stopLoading();
+                    container.removeView(silent);
+                    silent.destroy();
+                } catch (Exception ignored) { }
+                latch.countDown();
+            };
+
+            cancelSilentCanvasSso = () -> handler.post(finishFail);
+            timeoutRef[0] = finishFail;
+            handler.postDelayed(timeoutRef[0], 6500L);
+
+            silent.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                    // Never open Jiaowoban or any external app scheme during background renewal.
+                    return !"https".equalsIgnoreCase(req.getUrl().getScheme());
+                }
+                @Override public void onPageFinished(WebView view, String url) {
+                    if (finished.get() || url == null) return;
+                    String lower = url.toLowerCase(Locale.ROOT);
+                    if (lower.contains("jaccount.sjtu.edu.cn/jaccount/jalogin")
+                            || lower.contains("jaccount.sjtu.edu.cn/jaccount/expresslogin")
+                            || lower.contains("/qrcode")) {
+                        finishFail.run();
+                        return;
+                    }
+                    if (url.startsWith(BASE) && !lower.contains("/login") && !lower.contains("/saml")) {
+                        finishOk.run();
+                    }
+                }
+                @Override public void onReceivedError(WebView view, WebResourceRequest request,
+                    android.webkit.WebResourceError error) {
+                    if (request.isForMainFrame()) handler.post(finishFail);
+                }
+            });
+            silent.loadUrl(BASE + "/login/openid_connect");
+        });
+
+        try {
+            latch.await(7000L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return outcome.get();
+    }
+
     @PluginMethod
     public void status(PluginCall call) {
         io.execute(() -> {
             try {
-                JSONObject profile = getObject(BASE + "/api/v1/users/self/profile");
+                JSONObject profile;
+                try {
+                    profile = getObject(BASE + "/api/v1/users/self/profile");
+                } catch (CanvasAuthException firstExpired) {
+                    // Canvas session cookie may expire after hours or process kill while
+                    // the central jAccount SSO cookie is still valid. Silently renew once
+                    // before declaring the user logged out.
+                    if (!trySilentCanvasSso()) throw firstExpired;
+                    profile = getObject(BASE + "/api/v1/users/self/profile");
+                }
+                verifiedSessionActive = true;
                 vault().saveAfterVerification();
                 // Existing Canvas login: refresh the other service independently.
                 // Avoid competing WebViews when a valid calendar cookie may
@@ -1944,6 +2117,7 @@ public class SjtuCanvasPlugin extends Plugin {
                 result.put("savedSessionEncrypted", vault().hasSavedSession());
                 call.resolve(result);
             } catch (CanvasAuthException expired) {
+                verifiedSessionActive = false;
                 JSObject result = new JSObject();
                 result.put("loggedIn", false);
                 call.resolve(result);
@@ -2277,6 +2451,130 @@ public class SjtuCanvasPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void appUpdateInfo(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("currentVersion", AppUpdater.currentVersion(getContext()));
+        result.put("canInstall", AppUpdater.canInstallPackages(getContext()));
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void checkAppUpdate(PluginCall call) {
+        updateIo.execute(() -> {
+            try {
+                call.resolve(appUpdater.checkForUpdate(getContext()));
+            } catch (Exception e) {
+                call.reject("检查更新失败：" + safeError(e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void downloadAppUpdate(PluginCall call) {
+        String assetName = call.getString("assetName", "");
+        String downloadUrl = call.getString("downloadUrl", "");
+        String checksumsUrl = call.getString("checksumsUrl", "");
+        updateIo.execute(() -> {
+            try {
+                JSObject result = appUpdater.downloadAndVerify(
+                    getContext(), assetName, downloadUrl, checksumsUrl,
+                    (phase, bytes, total) -> {
+                        JSObject evt = new JSObject();
+                        evt.put("phase", phase);
+                        evt.put("bytes", bytes);
+                        evt.put("total", total);
+                        notifyListeners("updateProgress", evt);
+                    });
+                call.resolve(result);
+            } catch (Exception e) {
+                call.reject(safeError(e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void cancelAppUpdate(PluginCall call) {
+        appUpdater.cancelDownload();
+        JSObject result = new JSObject();
+        result.put("ok", true);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void installAppUpdate(PluginCall call) {
+        String assetName = call.getString("assetName", "");
+        updateIo.execute(() -> {
+            try {
+                Intent installIntent = appUpdater.prepareInstallIntent(getContext(), assetName);
+                if (installIntent == null) {
+                    JSObject result = new JSObject();
+                    result.put("ok", false);
+                    result.put("needsPermission", true);
+                    call.resolve(result);
+                    return;
+                }
+                Activity activity = getActivity();
+                if (activity == null) {
+                    call.reject("当前无法打开系统安装界面");
+                    return;
+                }
+                activity.runOnUiThread(() -> {
+                    try {
+                        activity.startActivity(installIntent);
+                        JSObject result = new JSObject();
+                        result.put("ok", true);
+                        result.put("needsPermission", false);
+                        call.resolve(result);
+                    } catch (Exception e) {
+                        call.reject("无法启动系统安装界面：" + safeError(e));
+                    }
+                });
+            } catch (Exception e) {
+                call.reject(safeError(e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void openInstallPermissionSettings(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("无法打开安装权限设置");
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                appUpdater.openInstallPermissionSettings(activity);
+                JSObject result = new JSObject();
+                result.put("ok", true);
+                call.resolve(result);
+            } catch (Exception e) {
+                call.reject("无法打开安装权限设置：" + safeError(e));
+            }
+        });
+    }
+
+    @PluginMethod
+    public void openReleasePage(PluginCall call) {
+        String url = call.getString("url", AppUpdater.RELEASE_PAGE_PREFIX);
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("无法打开浏览器");
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                appUpdater.openReleasePage(activity, url);
+                JSObject result = new JSObject();
+                result.put("ok", true);
+                call.resolve(result);
+            } catch (Exception e) {
+                call.reject("无法打开浏览器：" + safeError(e));
+            }
+        });
+    }
+
+    @PluginMethod
     public void cancelDownload(PluginCall call) {
         String taskId = call.getString("taskId", "");
         AtomicBoolean cancel = cancels.get(taskId);
@@ -2295,6 +2593,10 @@ public class SjtuCanvasPlugin extends Plugin {
             officialWeekRequests.clear();
             officialWeekExpires.clear();
         }
+        Runnable cancelCanvas = cancelSilentCanvasSso;
+        if (cancelCanvas != null) cancelCanvas.run();
+        lastSilentCanvasFailureAt = 0L;
+        verifiedSessionActive = false;
         lastSilentCalendarAttempt = 0L;
         calendarVerifiedUntil = 0L;
         courseContextExpiresAt=0L;
@@ -2418,6 +2720,7 @@ public class SjtuCanvasPlugin extends Plugin {
      * No signed download URLs or credentials are exposed to the UI/log.
      */
     private JsonReply getJsonPage(String url, String referer) throws Exception {
+        boolean attemptedCanvasSso = false;
         for (int attempt = 0; attempt < API_MAX_ATTEMPTS; attempt++) {
             HttpURLConnection c = null;
             try {
@@ -2426,11 +2729,28 @@ public class SjtuCanvasPlugin extends Plugin {
                 if (code == 200) {
                     String type = c.getContentType();
                     if (type != null && type.toLowerCase(Locale.ROOT).contains("text/html")) {
+                        if (!attemptedCanvasSso && url.startsWith(BASE + "/api/v1/")
+                                && !url.endsWith("/users/self/profile") && trySilentCanvasSso()) {
+                            attemptedCanvasSso = true;
+                            c.disconnect();
+                            c = null;
+                            attempt--;
+                            continue;
+                        }
                         throw new CanvasAuthException("登录已失效，请重新登录。");
                     }
                     String text;
                     try (InputStream in = c.getInputStream()) { text = readString(in); }
                     return new JsonReply(text, c.getHeaderField("Link"));
+                }
+                if (code == 401 && !attemptedCanvasSso && url.startsWith(BASE + "/api/v1/")
+                        && !url.endsWith("/users/self/profile") && trySilentCanvasSso()) {
+                    attemptedCanvasSso = true;
+                    vault().saveAfterVerification();
+                    c.disconnect();
+                    c = null;
+                    attempt--;
+                    continue;
                 }
                 if (transientHttpStatus(code) && attempt < API_MAX_ATTEMPTS - 1) {
                     // A new connection is opened on every attempt.

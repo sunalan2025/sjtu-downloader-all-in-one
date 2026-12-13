@@ -133,15 +133,73 @@ public class WebViewOptionsMotionTest {
         assertEquals("App frame copy failed",PixelCopy.SUCCESS,status[0]);
         return image;
     }
+    private void waitForWindowFocus() throws Exception {
+        for(int i=0;i<20;i++){
+            boolean[] focused={false};
+            instrumentation.runOnMainSync(()->focused[0]=activity!=null&&activity.hasWindowFocus());
+            if(focused[0])return;
+            Thread.sleep(100);
+        }
+    }
+    private void dispatchTouchToWebView(float screenX,float screenY,long hold) throws Exception {
+        int[] origin=new int[2];
+        instrumentation.runOnMainSync(()->activity.getBridge().getWebView().getLocationOnScreen(origin));
+        float localX=screenX-origin[0],localY=screenY-origin[1];
+        long down=SystemClock.uptimeMillis();
+        instrumentation.runOnMainSync(()->{
+            MotionEvent press=MotionEvent.obtain(down,down,MotionEvent.ACTION_DOWN,localX,localY,0);
+            press.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            activity.getBridge().getWebView().dispatchTouchEvent(press);
+            press.recycle();
+        });
+        Thread.sleep(hold);
+        instrumentation.runOnMainSync(()->{
+            MotionEvent release=MotionEvent.obtain(down,SystemClock.uptimeMillis(),MotionEvent.ACTION_UP,localX,localY,0);
+            release.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            activity.getBridge().getWebView().dispatchTouchEvent(release);
+            release.recycle();
+        });
+    }
     private void tapControl(String selector,long hold) throws Exception {
+        waitForWindowFocus();
         JSONObject point=object("(()=>{const r=document.querySelector("+JSONObject.quote(selector)+").getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2,vw:innerWidth}})()");
         float[] screen=screenPoint(point.getDouble("x"),point.getDouble("y"),point.getDouble("vw"));
-        long down=SystemClock.uptimeMillis();
-        MotionEvent press=MotionEvent.obtain(down,down,MotionEvent.ACTION_DOWN,screen[0],screen[1],0);
-        press.setSource(InputDevice.SOURCE_TOUCHSCREEN);instrumentation.sendPointerSync(press);press.recycle();
-        Thread.sleep(hold);
-        MotionEvent release=MotionEvent.obtain(down,SystemClock.uptimeMillis(),MotionEvent.ACTION_UP,screen[0],screen[1],0);
-        release.setSource(InputDevice.SOURCE_TOUCHSCREEN);instrumentation.sendPointerSync(release);release.recycle();
+        for(int attempt=0;attempt<3;attempt++){
+            long down=SystemClock.uptimeMillis();
+            MotionEvent press=MotionEvent.obtain(down,down,MotionEvent.ACTION_DOWN,screen[0],screen[1],0);
+            press.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try{
+                instrumentation.sendPointerSync(press);
+            }catch(IllegalArgumentException|SecurityException transientOverlay){
+                press.recycle();
+                if(attempt<2){Thread.sleep(250);waitForWindowFocus();continue;}
+                // Android 15 cold-boot emulators occasionally render a transient SystemUI
+                // overlay over the test window; fall back to real WebView touch dispatch.
+                dispatchTouchToWebView(screen[0],screen[1],hold);
+                return;
+            }
+            press.recycle();
+            Thread.sleep(hold);
+            MotionEvent release=MotionEvent.obtain(down,SystemClock.uptimeMillis(),MotionEvent.ACTION_UP,screen[0],screen[1],0);
+            release.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try{
+                instrumentation.sendPointerSync(release);
+            }catch(IllegalArgumentException|SecurityException ignored){
+                // Ensure the press is paired if a system overlay appeared mid-hold.
+                int[] origin=new int[2];
+                instrumentation.runOnMainSync(()->activity.getBridge().getWebView().getLocationOnScreen(origin));
+                float lx=screen[0]-origin[0],ly=screen[1]-origin[1];
+                instrumentation.runOnMainSync(()->{
+                    MotionEvent up=MotionEvent.obtain(down,SystemClock.uptimeMillis(),MotionEvent.ACTION_UP,lx,ly,0);
+                    up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                    activity.getBridge().getWebView().dispatchTouchEvent(up);
+                    up.recycle();
+                });
+            }finally{
+                release.recycle();
+            }
+            return;
+        }
     }
     @Test public void navigationStaysPaintedAndSecondRealTapShrinksTheMenu() throws Exception {
         Intent intent=new Intent(instrumentation.getTargetContext(),MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

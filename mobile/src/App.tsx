@@ -5,7 +5,7 @@ import { autoRetry } from './AutoRetry'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Haptics } from '@capacitor/haptics'
-import native, { isAndroid, type CanvasCourse, type DownloadProgress, type CalendarEvent, type CourseDownloadItem } from './native'
+import native, { isAndroid, type AppUpdateCheckResult, type CanvasCourse, type DownloadProgress, type CalendarEvent, type CourseDownloadItem } from './native'
 import { BatchCourseBrowser, type CourseBrowserHandle, type CourseSelection } from './BatchCourseBrowser'
 import { CalendarPage, currentMonth, currentWeekStart, shanghaiDate } from './CalendarPage'
 import { readExamSnapshot, saveExamSnapshot, clearExamSnapshot } from './ExamSnapshot'
@@ -17,6 +17,7 @@ import { WidgetSettings } from './WidgetSettings'
 import { PermissionsSettings } from './PermissionsSettings'
 import { NotificationSettings } from './NotificationSettings'
 import { AppearanceSettings } from './AppearanceSettings'
+import { UpdateSettings } from './UpdateSettings'
 import { applyMaterialTheme, readAppearance, storeAppearance, type DeviceAppearance } from './MaterialTheme'
 import { PageHeader, SettingsEntry } from './MaterialUI'
 import { acceptCourseAssignments, courseAssignments, useScheduleColors } from './ScheduleColors'
@@ -108,8 +109,9 @@ export default function App() {
   const currentTime=useCurrentTime()
   const today=shanghaiDate(new Date(currentTime).toISOString())
   const [homeRefresh,setHomeRefresh]=useState(0)
-  type SettingsSection = 'widget' | 'reminders' | 'appearance' | 'permissions' | null
+  type SettingsSection = 'widget' | 'reminders' | 'appearance' | 'permissions' | 'update' | null
   const [settingsSheet, setSettingsSheetState] = useState<SettingsSection>(null)
+  const [appUpdate, setAppUpdate] = useState<AppUpdateCheckResult | null>(null)
   const settingsOrigin = useRef<HTMLElement | null>(null)
   const settingsSheetRef = useRef<SettingsSection>(null)
   const setSettingsSheet = useCallback((value: SettingsSection, trigger?: HTMLElement) => {
@@ -119,6 +121,21 @@ export default function App() {
     setSettingsSheetState(value)
   }, [])
   const settingsPresence=usePresence(settingsSheet, SHEET_EXIT_MS + 20)
+  useEffect(() => {
+    if (!isAndroid) return
+    const key = 'sjtu-android-update-check-at-v1'
+    const cooldownMs = 6 * 60 * 60 * 1000
+    try {
+      const last = Number(localStorage.getItem(key) || '0')
+      if (Number.isFinite(last) && Date.now() - last < cooldownMs) return
+      localStorage.setItem(key, String(Date.now()))
+    } catch { /* ignore storage errors */ }
+    let active = true
+    void native.checkAppUpdate().then(res => {
+      if (active) setAppUpdate(res)
+    }).catch(() => { /* silent background check */ })
+    return () => { active = false }
+  }, [])
   const [appearance, setAppearance] = useState(readAppearance)
   const [deviceAppearance, setDeviceAppearance] = useState<DeviceAppearance>(() => ({
     dark: window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -1069,6 +1086,21 @@ export default function App() {
                   </button>}
               </div>
             </PageHeader>
+            {isAndroid && appUpdate?.hasUpdate && (
+              <div className="update-banner" role="status">
+                <div>
+                  <strong>发现新版本 v{appUpdate.latestVersion}</strong>
+                  <span>可在应用内下载、校验并覆盖升级</span>
+                </div>
+                <button
+                  type="button"
+                  className="button button--filled button--compact"
+                  onClick={event => setSettingsSheet('update', event.currentTarget)}
+                >
+                  查看更新
+                </button>
+              </div>
+            )}
             <div className="downloads-folder">
               <div className="downloads-folder-icon"><Icon name="download" size={20}/></div>
               <div><strong>文件保存位置</strong>
@@ -1105,6 +1137,10 @@ export default function App() {
                   onClick={trigger=>setSettingsSheet('appearance',trigger)}/>
                 {isAndroid && <SettingsEntry title="系统权限" description="通知、准时更新与后台运行" icon="shield"
                   onClick={trigger=>setSettingsSheet('permissions',trigger)}/>}
+                {isAndroid && <SettingsEntry title="应用更新"
+                  description={appUpdate?.hasUpdate ? '发现新版本 v' + appUpdate.latestVersion + ' · 点击查看更新' : '当前版本 v' + (appUpdate?.currentVersion || '1.0.1') + ' · 检查新版本'}
+                  icon="refresh"
+                  onClick={trigger=>setSettingsSheet('update',trigger)}/>}
                 {isAndroid && <SettingsEntry title="桌面日程小组件" description="添加到桌面，随时查看日程" icon="calendar"
                   onClick={trigger=>setSettingsSheet('widget',trigger)} expanded={settingsSheet==='widget'}/>}
               </div>
@@ -1115,9 +1151,9 @@ export default function App() {
       </section>
     </div>
     {settingsPresence.value && <SettingsSheet origin={settingsOrigin.current} motionPhase={settingsPresence.phase} title={settingsPresence.value === 'widget' ? '桌面日程小组件'
-      : settingsPresence.value === 'reminders' ? '通知与后台同步' : settingsPresence.value === 'permissions' ? '系统权限' : '界面与颜色'} onClose={() => setSettingsSheet(null)}>
+      : settingsPresence.value === 'reminders' ? '通知与后台同步' : settingsPresence.value === 'permissions' ? '系统权限' : settingsPresence.value === 'update' ? '应用更新' : '界面与颜色'} onClose={() => setSettingsSheet(null)}>
       {settingsPresence.value === 'widget' ? <WidgetSettings/> : settingsPresence.value === 'reminders'
-        ? <NotificationSettings loggedIn={loggedIn}/> : settingsPresence.value === 'permissions' ? <PermissionsSettings/> : <AppearanceSettings value={appearance} device={deviceAppearance} onChange={setAppearance}/>}
+        ? <NotificationSettings loggedIn={loggedIn}/> : settingsPresence.value === 'permissions' ? <PermissionsSettings/> : settingsPresence.value === 'update' ? <UpdateSettings info={appUpdate} onInfoChange={setAppUpdate}/> : <AppearanceSettings value={appearance} device={deviceAppearance} onChange={setAppearance}/>}
     </SettingsSheet>}
     {editorPresence.value&&<PersonalScheduleEditor motionPhase={editorPresence.phase}
       key={editorPresence.value.current?.id||editorPresence.value.date}

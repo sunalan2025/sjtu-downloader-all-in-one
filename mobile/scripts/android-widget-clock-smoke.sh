@@ -14,6 +14,27 @@ test -s "$TEST_APK"
 adb install -r "$TEST_APK"
 adb shell pm list instrumentation | tee "$OUT/clock-instrumentation.txt"
 grep -Fq "$RUNNER" "$OUT/clock-instrumentation.txt"
+dismiss_anr_dialog() {
+  local xml="$1"
+  local pt
+  pt="$(python3 - "$xml" <<'PYANR'
+import re, sys, xml.etree.ElementTree as ET
+try:
+    for node in ET.parse(sys.argv[1]).iter('node'):
+        if node.get('resource-id') == 'android:id/aerr_close':
+            b = list(map(int, re.findall(r'\d+', node.get('bounds', ''))))
+            if len(b) == 4 and b[2] > b[0] and b[3] > b[1]:
+                print((b[0] + b[2]) // 2, (b[1] + b[3]) // 2)
+                break
+except Exception:
+    pass
+PYANR
+  )"
+  if [ -n "$pt" ]; then
+    read -r ax ay <<< "$pt"
+    adb shell input tap "$ax" "$ay" || true
+  fi
+}
 start_target() {
   adb shell am start -W -n "$PKG/me.hisunalan.sjtudownloader.MainActivity" > /dev/null
 }
@@ -30,6 +51,8 @@ cleanup() {
   fi
 }
 trap 'cleanup || exit 1' EXIT
+adb shell settings put global hide_error_dialogs 1 || true
+adb shell settings put secure anr_show_background 0 || true
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard || true
 # End any activity left by the regular WebView suite before creating the
@@ -40,6 +63,11 @@ for attempt in $(seq 1 15); do
   if ! adb shell uiautomator dump /sdcard/sjtu-clock-home.xml > "$OUT/clock-ui-dump.txt" 2>&1; then sleep 1; continue; fi
   if ! adb pull /sdcard/sjtu-clock-home.xml "$OUT/clock-home.xml" >/dev/null 2>&1; then sleep 1; continue; fi
   if grep -Fq '你的校园工作台' "$OUT/clock-home.xml"; then break; fi
+  if grep -Fq 'aerr_close' "$OUT/clock-home.xml"; then
+    dismiss_anr_dialog "$OUT/clock-home.xml"
+    sleep 1
+    start_target || true
+  fi
   sleep 1
 done
 if ! grep -Fq '你的校园工作台' "$OUT/clock-home.xml"; then

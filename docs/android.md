@@ -2,11 +2,11 @@
 
 SJTU Downloader for Android 将课程资源与校园日程放在手机和平板上，提供 Material You 明暗主题、系统取色和随屏幕调整的导航。
 
-[下载 Android 1.0.0 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.0/SJTU-Downloader-Android-v1.0.0.apk) · [正式版说明](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.0)
+[下载 Android 1.0.1 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.1/SJTU-Downloader-Android-v1.0.1.apk) · [正式版说明](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.1)
 
 ## 主要功能
 
-- **课程与下载**：登录交大账号，按学期浏览和搜索课程，查看文件、批量下载、管理任务与历史。
+- **课程与下载**：登录交大账号，按学期浏览和搜索课程，查看文件、批量下载、管理任务与历史；应用切入后台或进程重启后，jAccount 会话仍有效时会自动静默续签 Canvas 会话。
 - **近期安排**：课程、考试、作业和个人日程依次加载，首页最多显示至下周日。
 - **日历**：周课表和每日列表，课程以不同浅色区分，考试名称附“考试”，支持真实起止时间和实时时间虚线。
 - **作业状态**：学校提供相关信息时显示是否提交、是否批改和评分。
@@ -37,7 +37,7 @@ SJTU Downloader for Android 将课程资源与校园日程放在手机和平板�
 
 ## 更新与源码
 
-Android 与桌面端使用独立安装包与版本号。Android 1.0.0 可覆盖同签名旧版，保留登录、个人日程及偏好设置；不要先卸载旧版，以免清除本地数据。
+Android 与桌面端使用独立安装包与版本号。从 Android 1.0.1 起支持在“下载 → 偏好设置 → 应用更新”内检查官方发布、下载安装包并自动核对 SHA-256 校验和后覆盖升级；首次应用内安装需按系统提示允许安装未知应用。Android 1.0.1 可直接覆盖安装 1.0.0 及同签名旧版，保留登录、个人日程及偏好设置，不要先卸载旧版。
 
 现有直装版本沿用历史公开的固定签名，以保持升级兼容；它不属于私密生产签名。请从本仓库正式 Release 获取 APK，并核对同一发布的 `SHA256SUMS.txt`。
 

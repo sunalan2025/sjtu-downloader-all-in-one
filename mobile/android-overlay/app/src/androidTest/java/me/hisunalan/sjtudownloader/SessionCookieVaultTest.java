@@ -118,6 +118,8 @@ public class SessionCookieVaultTest {
             assertFalse(String.valueOf(manager.getCookie(url)).contains("JAAuthCookie="+token));
             new SessionCookieVault(context).restoreOnce();
             assertTrue(manager.getCookie(url).contains("JAAuthCookie="+token));
+            assertTrue("hasJaccountSessionCookie must detect restored JAAuthCookie",
+                SessionCookieVault.hasJaccountSessionCookie());
         }finally{
             vault.clearSavedSession();
             manager.setCookie(url,"JAAuthCookie=; Max-Age=0; Path=/jaccount/; Secure; HttpOnly");

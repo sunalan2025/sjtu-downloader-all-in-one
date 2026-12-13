@@ -32,9 +32,10 @@ final class SessionCookieVault {
     // Some exam services scope their actual authentication cookie to /app or
     // /kwgl. Querying the domain root misses those cookies entirely.
     private static final String[][] EXAM_PATHS = {
-        // The central login ticket may be scoped to /jaccount/, invisible
+        // The central login ticket may be scoped to /jaccount/ or /oauth2/, invisible
         // when the native code only queries the host root.
         {"jaccount.sjtu.edu.cn", "/jaccount/", "/jaccount/jalogin"},
+        {"jaccount.sjtu.edu.cn", "/oauth2/", "/oauth2/authorize"},
         {"j.sjtu.edu.cn", "/app/", "/app/ui/index"},
         {"i.sjtu.edu.cn", "/kwgl/", "/kwgl/kscx_cxXsksxxIndex.html"}
     };
@@ -226,6 +227,21 @@ final class SessionCookieVault {
             int sep = pair.indexOf('=');
             if (sep > 0 && pair.substring(0, sep).trim().equals(name)) return true;
         }
+        return false;
+    }
+
+    static boolean hasJaccountSessionCookie() {
+        try {
+            CookieManager cookies = CookieManager.getInstance();
+            String[] urls = {
+                "https://jaccount.sjtu.edu.cn/",
+                "https://jaccount.sjtu.edu.cn/jaccount/jalogin",
+                "https://jaccount.sjtu.edu.cn/oauth2/authorize"
+            };
+            for (String url : urls) {
+                if (!sessionPairs(cookies.getCookie(url)).isEmpty()) return true;
+            }
+        } catch (Exception ignored) { }
         return false;
     }
 

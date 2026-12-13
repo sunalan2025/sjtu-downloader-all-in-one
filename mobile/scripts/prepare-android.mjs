@@ -42,7 +42,7 @@ if (!manifest.includes('android.permission.SCHEDULE_EXACT_ALARM')) {
   manifest = manifest.replace('<application',
     '<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />\n  <application')
 }
-for (const permission of ['POST_NOTIFICATIONS', 'ACCESS_NETWORK_STATE']) {
+for (const permission of ['POST_NOTIFICATIONS', 'ACCESS_NETWORK_STATE', 'REQUEST_INSTALL_PACKAGES']) {
   if (!manifest.includes('android.permission.' + permission)) {
     manifest = manifest.replace('<application',
       '<uses-permission android:name="android.permission.' + permission + '" />\n  <application')
@@ -183,4 +183,12 @@ let wrapper=readFileSync(wrapperPath,'utf8')
 wrapper=/^networkTimeout=/m.test(wrapper)?wrapper.replace(/^networkTimeout=.*$/m,'networkTimeout=30000'):
   wrapper.trimEnd()+'\nnetworkTimeout=30000\n'
 writeFileSync(wrapperPath,wrapper)
+const filePathsXml = 'android/app/src/main/res/xml/file_paths.xml'
+if (existsSync(filePathsXml)) {
+  let pathsXml = readFileSync(filePathsXml, 'utf8')
+  if (!pathsXml.includes('cache-path')) {
+    pathsXml = pathsXml.replace('</paths>', '    <cache-path name="updates" path="updates/" />\n</paths>')
+    writeFileSync(filePathsXml, pathsXml)
+  }
+}
 console.log('Android native sources synchronized, launcher registered, version ' + pkg.version)

@@ -68,6 +68,27 @@ export type DownloadProgress = {
   fileName: string
 }
 
+export type AppUpdateCheckResult = {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  tagName: string
+  releaseNotes: string
+  releaseUrl: string
+  assetName: string
+  assetSize: number
+  downloadUrl: string
+  checksumsUrl: string
+  downloadedReady: boolean
+  canInstall: boolean
+}
+
+export type UpdateProgressEvent = {
+  phase?: 'downloading' | 'verifying'
+  bytes?: number
+  total?: number
+}
+
 export type AgendaSettings = {
   enabled: boolean
   courseEnabled: boolean; courseMinutes: number
@@ -125,11 +146,18 @@ type NativeCanvasApi = {
   refreshTodayWidget(): Promise<WidgetStatus>
   pinTodayWidget(options?: {kind?: 'daily' | 'weekly'}): Promise<{supported: boolean; requested: boolean}>
   openWidgetSettings(options: { section: 'app' | 'battery' | 'exactAlarm' }): Promise<{ ok: boolean }>
+  appUpdateInfo(): Promise<{ currentVersion: string; canInstall: boolean }>
+  checkAppUpdate(): Promise<AppUpdateCheckResult>
+  downloadAppUpdate(options: { assetName: string; downloadUrl: string; checksumsUrl: string }): Promise<{ ok: boolean; fileName: string; sha256: string; bytes: number; canInstall: boolean }>
+  cancelAppUpdate(): Promise<{ ok: boolean }>
+  installAppUpdate(options: { assetName: string }): Promise<{ ok: boolean; needsPermission?: boolean }>
+  openInstallPermissionSettings(): Promise<{ ok: boolean }>
+  openReleasePage(options?: { url?: string }): Promise<{ ok: boolean }>
   cancelDownload(options: { taskId: string }): Promise<{ ok: boolean }>
   logout(): Promise<{ ok: boolean }>
   addListener(
-    eventName: 'downloadProgress' | 'calendarSessionReady',
-    listener: (event: DownloadProgress & { connected?: boolean }) => void
+    eventName: 'downloadProgress' | 'calendarSessionReady' | 'updateProgress',
+    listener: (event: DownloadProgress & UpdateProgressEvent & { connected?: boolean }) => void
   ): Promise<PluginListenerHandle>
 }
 

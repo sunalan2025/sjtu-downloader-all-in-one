@@ -14,10 +14,10 @@
 
 | 平台 | 当前正式版 | 安装包 |
 | --- | --- | --- |
-| Windows x64 | [2.5.3](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.3) | `.exe` 或 `.msi` |
-| macOS Apple Silicon | [2.5.3](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.3) | arm64 `.dmg` 或 `.zip` |
-| Linux x86_64 | [2.5.3](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.3) | `.AppImage` |
-| Android | [1.0.0](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.0) | [下载 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.0/SJTU-Downloader-Android-v1.0.0.apk) |
+| Windows x64 | [2.5.4](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.4) | `.exe` 或 `.msi` |
+| macOS Apple Silicon | [2.5.4](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.4) | arm64 `.dmg` 或 `.zip` |
+| Linux x86_64 | [2.5.4](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.4) | `.AppImage` |
+| Android | [1.0.1](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.1) | [下载 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.1/SJTU-Downloader-Android-v1.0.1.apk) |
 
 macOS 当前提供的 DMG 和 ZIP 都是 Apple Silicon（arm64），ZIP 不是 Intel 安装包。Linux AppImage 需要赋予执行权限。桌面端未购买商业代码签名，安装前请确认来源并按需核对 `SHA256SUMS.txt`。安卓沿用历史公开签名以兼容同签名旧版，详见[安卓说明](docs/android.md)。
 

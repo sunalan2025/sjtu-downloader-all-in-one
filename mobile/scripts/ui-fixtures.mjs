@@ -151,6 +151,13 @@ export async function mockNative(page, { loggedIn = true, history = true, notifi
         'openWidgetSettings',
         'files',
         'download',
+        'appUpdateInfo',
+        'checkAppUpdate',
+        'downloadAppUpdate',
+        'cancelAppUpdate',
+        'installAppUpdate',
+        'openInstallPermissionSettings',
+        'openReleasePage',
         'cancelDownload',
         'openDownloadedFile',
         'logout',
@@ -225,6 +232,9 @@ export async function mockNative(page, { loggedIn = true, history = true, notifi
           if (method === 'resumeExamSession') return { connected: false }
           if (['widgetStatus', 'refreshTodayWidget'].includes(method)) return status
           if (method === 'pinTodayWidget') return { supported: true, requested: true }
+          if (method === 'appUpdateInfo') return { currentVersion: '1.0.1', canInstall: true }
+          if (method === 'checkAppUpdate') return { currentVersion: '1.0.1', latestVersion: '1.0.1', hasUpdate: false, tagName: 'android-v1.0.1', releaseNotes: '', releaseUrl: 'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.1', assetName: '', assetSize: 0, downloadUrl: '', checksumsUrl: '', downloadedReady: false, canInstall: true }
+          if (method === 'installAppUpdate') return { ok: true, needsPermission: false }
           return { ok: true }
         }
       }
