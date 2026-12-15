@@ -14,10 +14,10 @@
 
 | 平台 | 当前正式版 | 安装包 |
 | --- | --- | --- |
-| Windows x64 | [2.5.4](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.4) | `.exe` 或 `.msi` |
-| macOS Apple Silicon | [2.5.4](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.4) | arm64 `.dmg` 或 `.zip` |
-| Linux x86_64 | [2.5.4](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.4) | `.AppImage` |
-| Android | [1.0.1](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.1) | [下载 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.1/SJTU-Downloader-Android-v1.0.1.apk) |
+| Windows x64 | [2.5.5](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.5) | `.exe` 或 `.msi` |
+| macOS Apple Silicon | [2.5.5](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.5) | arm64 `.dmg` 或 `.zip` |
+| Linux x86_64 | [2.5.5](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.5) | `.AppImage` |
+| Android | [1.0.2](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.2) | [下载 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.2/SJTU-Downloader-Android-v1.0.2.apk) |
 
 macOS 当前提供的 DMG 和 ZIP 都是 Apple Silicon（arm64），ZIP 不是 Intel 安装包。Linux AppImage 需要赋予执行权限。桌面端未购买商业代码签名，安装前请确认来源并按需核对 `SHA256SUMS.txt`。安卓沿用历史公开签名以兼容同签名旧版，详见[安卓说明](docs/android.md)。
 
@@ -27,14 +27,16 @@ macOS 当前提供的 DMG 和 ZIP 都是 Apple Silicon（arm64），ZIP 不是 I
 
 | 入口 | 用途 |
 | --- | --- |
-| Canvas 课程 | 按学期浏览课程、目录和资源，搜索、分类、多选下载；支持课件、课堂录播、作业及部分导出功能 |
-| 旁听课程 | 浏览已获旁听授权的课程与讲次，按教师/PPT 视角选择内容 |
-| 好大学在线 | 按课程、章节和资源类型选择已授权内容 |
-| 课表与日程 | 查看课程、考试、活动与作业截止；学校提供时显示提交、批改和评分；导出 `.ics` |
-| 交大云盘 | 浏览、搜索、上传、下载与整理文件，提供列表、图标和分栏视图 |
+| Canvas | 按学期浏览课程、目录、课件与作业，支持按课程或教师搜索、分类筛选及多选下载；支持课堂录播预览、逐字稿讲义与概要导图导出 |
+| 旁听 | 浏览已获旁听授权的课程与讲次，按教师/PPT 视角选择内容，并可结合交大 Qoder AI 服务生成课堂笔记 |
+| CNMOOC | 按课程、章节和资源类型选择好大学在线已授权内容 |
+| 日程 | 查看课表、考试、活动、待办清单与作业截止，支持个人待办提醒、提交状态查看与导出 `.ics` |
+| 交大云盘 | 浏览、跨目录搜索、上传、下载与整理文件，提供列表、图标和分栏视图 |
 | 传输中心 | 查看进度、速度、失败信息和下载历史，按任务类型暂停、继续或取消 |
 | 资源库 | 查看课程归档、订阅更新与可恢复任务 |
-| 设置 | 管理保存位置、传输方式、媒体偏好、外观、账号与退出行为 |
+| 设置 | 管理保存位置、传输方式、课件与多媒体偏好、交大 Qoder AI 服务、外观、账号与退出行为 |
+
+顶部全局搜索栏支持在 Canvas 课程与教师、旁听、CNMOOC、日程安排与作业、交大云盘文件及设置项之间统一检索并直达对应条目。
 
 不同行为的支持范围有区别：课程通用传输队列与云盘文件上传并非同一套队列，不能统一保证所有任务都有暂停、续传或跨重启恢复。详见[云盘说明](docs/cloud-drive.md)和[资源库说明](docs/backup-library.md)。
 

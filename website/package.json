@@ -23,6 +23,7 @@
     "typescript": "^5.7.2"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
     "playwright": "^1.65.0",
     "vitest": "^4.1.12"
   },
