@@ -504,6 +504,10 @@ export async function resolveDirectUrl(
         async (id) => vsjtuFetch(`${V_SJTU_API.vodInfoByCourseId}?courseId=${encodeURIComponent(id)}`)
       )
       if (!res.success || !res.streamUrl) {
+        if (res.availableAngles.length > 1) {
+          const labels = res.availableAngles.map(a => (a === 1 ? 'PPT' : a === 0 ? '教师' : `视角${a}`)).join('、')
+          throw new Error(`该讲次未提供所选视角，仅包含：${labels}`)
+        }
         throw new Error('该课次暂无可用视频流')
       }
       t.spec.url = res.streamUrl
@@ -527,6 +531,22 @@ export function removeFromSpecArray<T extends { spec?: DownloadTaskSpec } | Down
   const i = arr.findIndex(item => ('spec' in item ? item.spec?.taskId : (item as DownloadTaskSpec).taskId) === taskId)
   if (i < 0) return undefined
   return arr.splice(i, 1)[0]
+}
+
+/** 判断任务恢复重试/断点续传前是否必须清空已缓存直链（含 TTL 会话资源） */
+export function shouldClearResolvedUrl(spec: DownloadTaskSpec): boolean {
+  const src = (spec as { source?: string }).source
+  const hasRefId = (spec as { refId?: number }).refId != null
+  return (
+    src === 'canvas-files' ||
+    src === 'canvas-video' ||
+    src === 'canvas-class-video' ||
+    src === 'canvas-exttool-video' ||
+    src === 'canvas-exturl-video' ||
+    src === 'cnmooc' ||
+    (src === 'cloudpan' && Boolean((spec as { cloudRemotePath?: unknown }).cloudRemotePath)) ||
+    hasRefId
+  )
 }
 
 /** 判断是否为 Canvas 任务 */

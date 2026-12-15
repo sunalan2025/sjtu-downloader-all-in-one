@@ -7,6 +7,15 @@ import { useCallback, useEffect, useRef } from 'react'
 import { useAppStore } from '../store/app'
 import { useShallow } from 'zustand/shallow'
 import { restoreDownloadSnapshot, computeBatchStats, isRestoredBatchActive, clearRestoredBatchActive } from '../download/progress'
+import type { ActiveTab } from '@shared/types'
+import {
+  buildMergedTodoItems,
+  formatTodoCountdown,
+  pickPendingDueNotifications,
+  todoNotifyKey
+} from '../pages/schedule/todo-utils'
+
+let lastScheduleRefreshAt = 0
 
 // ─── useDownloadProgressSubscription ───────────────────────────
 
@@ -155,4 +164,92 @@ export function useRelogin(): () => void {
     resetScanResults()
     setStage('login')
   }, [setAuth, resetScanResults, setStage])
+}
+
+// ─── usePendingCourseJump ─────────────────────────────────────
+
+/**
+ * 响应全局快捷搜索（Ctrl+K）发起的跨课程目录跳转定位。
+ */
+export function usePendingCourseJump(
+  tab: ActiveTab,
+  onNavigateCourse: (courseId: number | string) => void
+): void {
+  const pendingJumpTarget = useAppStore(s => s.pendingJumpTarget)
+  const setPendingJumpTarget = useAppStore(s => s.setPendingJumpTarget)
+
+  useEffect(() => {
+    if (!pendingJumpTarget || pendingJumpTarget.tab !== tab) return
+    if (pendingJumpTarget.courseId !== undefined) {
+      onNavigateCourse(pendingJumpTarget.courseId)
+    }
+    if (!pendingJumpTarget.query) {
+      setPendingJumpTarget(null)
+    }
+  }, [pendingJumpTarget, tab, onNavigateCourse, setPendingJumpTarget])
+}
+
+// ─── useTodoDeadlineNotifier ──────────────────────────────────
+
+/**
+ * 在浏览器主阶段按周期检测未完成且临期的 DDL / 考试 / 个人待办，并发送系统桌面提醒。
+ */
+export function useTodoDeadlineNotifier(enabled: boolean): void {
+  useEffect(() => {
+    if (!enabled) return
+    let mounted = true
+
+    const checkAndNotify = async (): Promise<void> => {
+      const state = useAppStore.getState()
+      const now = Date.now()
+      const shouldRefresh = state.scheduleEventsCache.length === 0 || (now - lastScheduleRefreshAt > 10 * 60 * 1000)
+      if (shouldRefresh && window.api?.schedule?.fetchEvents) {
+        try {
+          const res = await window.api.schedule.fetchEvents()
+          if (mounted && res.ok && res.events) {
+            lastScheduleRefreshAt = Date.now()
+            state.setScheduleEventsCache(res.events)
+          }
+        } catch { /* ignore */ }
+      }
+
+      if (!mounted) return
+      const fresh = useAppStore.getState()
+      if (!fresh.ddlReminderEnabled) return
+
+      const merged = buildMergedTodoItems(
+        fresh.scheduleEventsCache,
+        fresh.manualTodos,
+        fresh.todoCompletedIds
+      )
+      const pending = pickPendingDueNotifications(
+        merged,
+        fresh.notifiedTodoKeys,
+        fresh.ddlReminderHoursBefore
+      )
+      if (pending.length === 0) return
+
+      const toMark: string[] = []
+      for (const item of pending.slice(0, 3)) {
+        const countdown = formatTodoCountdown(item.dueAt)
+        const title = `待办即将截止（${countdown.label}）`
+        const body = item.courseName ? `${item.courseName} · ${item.title}` : item.title
+        await window.api?.notify?.(title, body).catch(() => undefined)
+        toMark.push(todoNotifyKey(item))
+      }
+      if (toMark.length > 0 && mounted) {
+        fresh.markTodosNotified(toMark)
+      }
+    }
+
+    void checkAndNotify()
+    const timer = setInterval(() => {
+      void checkAndNotify()
+    }, 10 * 60 * 1000)
+
+    return () => {
+      mounted = false
+      clearInterval(timer)
+    }
+  }, [enabled])
 }

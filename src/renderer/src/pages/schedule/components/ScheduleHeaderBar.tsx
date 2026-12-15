@@ -1,4 +1,5 @@
 import { useMemo } from 'react'
+import type { ScheduleViewMode } from '@shared/types'
 import { DropdownSelect, type DropdownGroup } from '../../../components/widgets'
 interface SemesterOption {
   key: string
@@ -16,8 +17,9 @@ interface ScheduleHeaderBarProps {
   selectedSemesterKey: string
   onSemesterChange: (key: string) => void
   semesters: SemesterOption[]
-  viewMode: 'week' | 'semester'
-  onViewModeChange: (mode: 'week' | 'semester') => void
+  viewMode: ScheduleViewMode
+  onViewModeChange: (mode: ScheduleViewMode) => void
+  pendingTodoCount?: number
   isCurrentMode: boolean
   layerFilter: LayerFilter
   onToggleLayer: (key: keyof LayerFilter) => void
@@ -40,6 +42,7 @@ export function ScheduleHeaderBar({
   semesters,
   viewMode,
   onViewModeChange,
+  pendingTodoCount = 0,
   isCurrentMode,
   layerFilter,
   onToggleLayer,
@@ -108,6 +111,22 @@ export function ScheduleHeaderBar({
             }`}
           >
             📋 学期总览
+          </button>
+          <button
+            type="button"
+            onClick={() => onViewModeChange('todo')}
+            className={`rounded-lg px-3.5 py-1 text-xs font-medium transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+              viewMode === 'todo'
+                ? 'bg-surface-1 text-text-1 shadow-2xs font-semibold'
+                : 'text-text-3 hover:text-text-2'
+            }`}
+          >
+            <span>✓ 待办清单</span>
+            {pendingTodoCount > 0 && (
+              <span className="rounded-full bg-accent/15 px-1.5 py-0.2 font-mono text-3xs font-semibold text-accent">
+                {pendingTodoCount}
+              </span>
+            )}
           </button>
         </div>
       </div>

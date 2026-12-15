@@ -25,7 +25,8 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = set =>
     const isCourse = activeTab === 'canvas' || activeTab === 'audited' || activeTab === 'cnmooc' || activeTab === 'schedule'
     return {
       activeTab,
-      lastCourseTab: isCourse ? activeTab : state.lastCourseTab
+      lastCourseTab: isCourse ? activeTab : state.lastCourseTab,
+      globalSearchQuery: activeTab !== state.activeTab ? '' : state.globalSearchQuery
     }
   }),
   setAuth: auth => set({ auth }),

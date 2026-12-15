@@ -1,11 +1,9 @@
 import { useMemo, useState, useCallback } from 'react'
-import { TriCheckbox, FolderIcon, type TriState } from '../../components/DownloadUI'
-import { Spinner } from '../../components/Spinner'
+import { FolderIcon, type TriState } from '../../components/DownloadUI'
 import { useAppStore } from '../../store/app'
 import type { DownloadMode } from '@shared/types'
 import { groupCoursesByTerm as sharedGroupCoursesByTerm, sortAcademicTerms, getDownloadActionLabels } from '@shared/utils'
 import { type VideoPerspective } from '../../components/FloatingCommandIsland'
-import { applyVideoPerspectivePreference } from '../../download/perspective'
 import { NetdiskCategoryItem, NetdiskCourseItem, NetdiskFileItem } from './model'
 
 // ─────────────────────────────────────────────────────────────
@@ -221,7 +219,6 @@ export function useCategoryViewLogic(params: CategoryViewLogicParams) {
     hasSelection,
     onDownloadSingle,
     perspective,
-    onPerspectiveChange,
     showToast
   } = params
 
@@ -242,57 +239,8 @@ export function useCategoryViewLogic(params: CategoryViewLogicParams) {
   const activeDownloadMode = params.downloadMode ?? effectiveStoreMode ?? storeDownloadMode ?? 'local'
   const actionLabels = getDownloadActionLabels(activeDownloadMode)
   const isVideoCat = isVideoCategory(currentCategory)
-  const [internalPerspective, setInternalPerspective] = useState<VideoPerspective>('all')
+  const [internalPerspective] = useState<VideoPerspective>('all')
   const activePerspective = isAudioOnly ? 'audio' : (perspective ?? currentCourse?.perspective ?? globalPerspective ?? internalPerspective)
-
-  const handleFilterPerspectiveChange = useCallback(
-    (nextPerspective: VideoPerspective) => {
-      setInternalPerspective(nextPerspective)
-      onPerspectiveChange?.(nextPerspective)
-      currentCourse?.onPerspectiveChange?.(nextPerspective)
-      // [Bug Fix] audio 档原先被忽略（no-op）。机位含 audio 语义时同步全局画质偏好；
-      // 纯音频模式下 PPT 路无独立音频流，按教师视角过滤（与 onDownload 的 angle===3 跳过一致）。
-      applyVideoPerspectivePreference(nextPerspective)
-
-      if (currentCategory) {
-        const filterPerspective: VideoPerspective = nextPerspective === 'audio' ? 'teacher' : nextPerspective
-        for (const item of currentCategory.items) {
-          if (item.disabled) continue
-          const isTeacher = isTeacherPerspectiveItem(item)
-          const isPpt = isPptPerspectiveItem(item)
-
-          if (filterPerspective === 'all') {
-            if (!item.selected) item.onToggle()
-          } else if (filterPerspective === 'teacher') {
-            if (isTeacher && !item.selected) item.onToggle()
-            if (!isTeacher && item.selected) item.onToggle()
-          } else if (filterPerspective === 'ppt') {
-            if (isPpt && !item.selected) item.onToggle()
-            if (!isPpt && item.selected) item.onToggle()
-          }
-        }
-      }
-    },
-    [onPerspectiveChange, currentCourse, currentCategory]
-  )
-
-  const { totalCount, teacherCount, pptCount } = useMemo(() => {
-    if (!currentCategory) return { totalCount: 0, teacherCount: 0, pptCount: 0 }
-    let teacher = 0
-    let ppt = 0
-    for (const item of currentCategory.items) {
-      if (isTeacherPerspectiveItem(item)) teacher++
-      if (isPptPerspectiveItem(item)) ppt++
-    }
-    if (teacher === 0 && ppt === 0) {
-      teacher = currentCategory.items.length
-    }
-    return {
-      totalCount: currentCategory.items.length,
-      teacherCount: teacher,
-      pptCount: ppt
-    }
-  }, [currentCategory])
 
   const displayedItems = useMemo(() => {
     if (!currentCategory) return []
@@ -334,136 +282,8 @@ export function useCategoryViewLogic(params: CategoryViewLogicParams) {
   return {
     isSelected,
     termGroups,
-    isVideoCat,
-    activePerspective,
-    handleFilterPerspectiveChange,
-    totalCount,
-    teacherCount,
-    pptCount,
     displayedItems,
     handleSingleDownload,
     actionLabels
   }
-}
-
-export interface VideoPerspectiveFilterPillsProps {
-  perspective: VideoPerspective
-  totalCount: number
-  teacherCount: number
-  pptCount: number
-  onChange: (perspective: VideoPerspective) => void
-}
-
-export function VideoPerspectiveFilterPills({
-  perspective,
-  totalCount,
-  teacherCount,
-  pptCount,
-  onChange
-}: VideoPerspectiveFilterPillsProps) {
-  return (
-    <div
-      role="radiogroup"
-      aria-label="视频视角筛选"
-      data-testid="video-filter-pills"
-      className="inline-flex items-center rounded-lg border border-bd bg-surface-2/60 p-0.5 text-xs select-none shadow-2xs"
-    >
-      <button
-        type="button"
-        role="radio"
-        aria-checked={perspective === 'all'}
-        onClick={() => onChange('all')}
-        className={`px-2.5 py-1 rounded-md transition-all cursor-pointer font-sans ${
-          perspective === 'all' ? 'bg-accent text-white font-medium shadow-xs' : 'text-text-2 hover:text-text-1 hover:bg-surface-1'
-        }`}
-      >
-        全部视频 {totalCount}
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={perspective === 'teacher'}
-        onClick={() => onChange('teacher')}
-        className={`px-2.5 py-1 rounded-md transition-all cursor-pointer font-sans ${
-          perspective === 'teacher' ? 'bg-accent text-white font-medium shadow-xs' : 'text-text-2 hover:text-text-1 hover:bg-surface-1'
-        }`}
-      >
-        仅教师视角 {teacherCount}
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={perspective === 'ppt'}
-        onClick={() => onChange('ppt')}
-        className={`px-2.5 py-1 rounded-md transition-all cursor-pointer font-sans ${
-          perspective === 'ppt' ? 'bg-accent text-white font-medium shadow-xs' : 'text-text-2 hover:text-text-1 hover:bg-surface-1'
-        }`}
-      >
-        仅PPT投屏 {pptCount}
-      </button>
-    </div>
-  )
-}
-
-export interface CategoryLevelHeaderProps {
-  category: NetdiskCategoryItem
-  displayedCount: number
-  isVideoCategory: boolean
-  perspective: VideoPerspective
-  totalCount: number
-  teacherCount: number
-  pptCount: number
-  onPerspectiveChange: (p: VideoPerspective) => void
-}
-
-export function CategoryLevelHeader({
-  category,
-  displayedCount,
-  isVideoCategory: isVideo,
-  perspective,
-  totalCount,
-  teacherCount,
-  pptCount,
-  onPerspectiveChange
-}: CategoryLevelHeaderProps) {
-  if (category.items.length === 0) return null
-
-  return (
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-bd bg-surface-1 p-3">
-      <div className="flex items-center gap-3">
-        <span
-          role="checkbox"
-          aria-checked={category.state === 'all'}
-          tabIndex={0}
-          onClick={() => category.onToggle()}
-          className="cursor-pointer"
-        >
-          <TriCheckbox state={category.state} size="sm" />
-        </span>
-        <div>
-          <h2 className="text-sm font-bold text-text-1">{category.name}</h2>
-          <div className="text-xs text-text-3">
-            共 {displayedCount} {category.itemUnit || (category.chipKey === 'videos' ? '讲视频' : category.chipKey === 'assignments' ? '项作业' : '个文件')}
-          </div>
-        </div>
-      </div>
-      <div className="flex items-center gap-3">
-        {isVideo && (
-          <VideoPerspectiveFilterPills
-            perspective={perspective}
-            totalCount={totalCount}
-            teacherCount={teacherCount}
-            pptCount={pptCount}
-            onChange={onPerspectiveChange}
-          />
-        )}
-        {category.isLoading && (
-          <div className="flex items-center gap-2 text-xs text-text-2">
-            <Spinner size={14} />
-            <span>{category.loadingMessage || '正在加载文件…'}</span>
-          </div>
-        )}
-      </div>
-    </div>
-  )
 }

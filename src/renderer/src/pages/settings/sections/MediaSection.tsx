@@ -1,10 +1,8 @@
 import { useAppStore } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
-import type { VideoQualityOption, VideoPerspective } from '@shared/types'
+import type { VideoPerspective } from '@shared/types'
 
 export interface MediaSectionProps {
-  videoQualityOption: VideoQualityOption
-  setVideoQualityOption: (v: VideoQualityOption) => void
   videoPerspectivePreference: VideoPerspective
   setVideoPerspectivePreference: (v: VideoPerspective) => void
   isAudioOnly: boolean
@@ -12,8 +10,6 @@ export interface MediaSectionProps {
 }
 
 export function MediaSection({
-  videoQualityOption,
-  setVideoQualityOption,
   videoPerspectivePreference,
   setVideoPerspectivePreference,
   isAudioOnly,
@@ -27,6 +23,8 @@ export function MediaSection({
   const setCanvasExportSrt = useAppStore(s => s.setCanvasExportSrt)
   const canvasExportMarkdown = useAppStore(s => s.canvasExportMarkdown)
   const setCanvasExportMarkdown = useAppStore(s => s.setCanvasExportMarkdown)
+  const aiAppendSummaryToNotes = useAppStore(s => s.aiAppendSummaryToNotes)
+  const setAiConfig = useAppStore(s => s.setAiConfig)
   const canvasAssignmentOptions = useAppStore(s => s.canvasAssignmentOptions)
   const setCanvasAssignmentOptions = useAppStore(s => s.setCanvasAssignmentOptions)
 
@@ -34,7 +32,7 @@ export function MediaSection({
               <section className="space-y-6">
                 <div>
                   <h2 className="text-base font-bold text-text-1">课件与多媒体</h2>
-                  <p className="mt-1 text-xs text-text-3">针对 Canvas 教学平台、旁听课程及好大学在线的音视频偏好</p>
+                  <p className="mt-1 text-xs text-text-3">针对 Canvas、旁听及 CNMOOC 的音视频偏好</p>
                 </div>
 
                 <div className="divide-y divide-bd border-t border-bd">
@@ -75,28 +73,6 @@ export function MediaSection({
                     </div>
                   ) : (
                     <>
-                      {/* 默认视频清晰度 */}
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
-                        <div className="space-y-1 max-w-sm">
-                          <div className="text-sm font-medium text-text-1">默认视频清晰度</div>
-                          <div className="text-xs text-text-3 leading-relaxed">
-                            课堂视频与在线慕课解析时优先获取的分辨率规格
-                          </div>
-                        </div>
-                        <div className="shrink-0">
-                          <Segmented
-                            size="md"
-                            value={videoQualityOption}
-                            onChange={(v) => setVideoQualityOption(v as VideoQualityOption)}
-                            options={[
-                              { key: 'origin', label: '原画高清' },
-                              { key: '1080p', label: '1080P' },
-                              { key: '720p', label: '720P' }
-                            ]}
-                          />
-                        </div>
-                      </div>
-
                       {/* 默认录播镜头视角 */}
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
                         <div className="space-y-1 max-w-sm">
@@ -172,6 +148,33 @@ export function MediaSection({
                       <span
                         className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-150 mt-0.5 ml-0.5 ${
                           canvasExportMarkdown ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* 导出课堂笔记时附带学校原生概要与导图 */}
+                  <div className="flex items-center justify-between gap-4 py-5">
+                    <div className="space-y-1 max-w-sm">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-text-1">导出课堂笔记时附带概要与导图</span>
+                      </div>
+                      <div className="text-xs text-text-3 leading-relaxed">
+                        Canvas 课程优先直连学校原生概要与思维导图，下载逐字稿时自动写入讲义（无需消耗外部额度）。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={aiAppendSummaryToNotes}
+                      onClick={() => setAiConfig({ aiAppendSummaryToNotes: !aiAppendSummaryToNotes })}
+                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors duration-150 ${
+                        aiAppendSummaryToNotes ? 'bg-accent' : 'bg-surface-4'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-150 mt-0.5 ml-0.5 ${
+                          aiAppendSummaryToNotes ? 'translate-x-4' : 'translate-x-0'
                         }`}
                       />
                     </button>

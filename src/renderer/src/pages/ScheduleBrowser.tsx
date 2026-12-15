@@ -15,7 +15,12 @@ export * from './schedule/schedule-types'
 export * from './schedule/schedule-helpers'
 
 import type { SemesterCourseDetail } from './schedule/schedule-types'
-import { getEventDateStr, formatEventTime } from './schedule/schedule-helpers'
+import {
+  getEventDateStr,
+  formatEventTime,
+  buildScheduleEventSearchText,
+  matchesMultiTermQuery
+} from './schedule/schedule-helpers'
 
 export { LockDeadlineBadge, AssignmentStatusBadge } from './schedule/components/ScheduleBadges'
 import { ScheduleExportModal } from './schedule/components/ScheduleExportModal'
@@ -24,6 +29,8 @@ import { CourseHoverPopover } from './schedule/components/CourseHoverPopover'
 import { ScheduleHeaderBar } from './schedule/components/ScheduleHeaderBar'
 import { WeekScheduleView } from './schedule/components/WeekScheduleView'
 import { SemesterScheduleView } from './schedule/components/SemesterScheduleView'
+import { TodoBoardView } from './schedule/components/TodoBoardView'
+import { buildMergedTodoItems } from './schedule/todo-utils'
 import { useScheduleWeekGrid, useScheduleSemesterGrid } from './schedule/useScheduleGridData'
 
 export function ScheduleBrowser() {
@@ -50,6 +57,34 @@ export function ScheduleBrowser() {
   const setViewMode = useAppStore(s => s.setScheduleViewMode)
   const expandNoonSlot = useAppStore(s => s.scheduleExpandNoonSlot)
   const setExpandNoonSlot = useAppStore(s => s.setScheduleExpandNoonSlot)
+  const setScheduleEventsCache = useAppStore(s => s.setScheduleEventsCache)
+  const manualTodos = useAppStore(s => s.manualTodos)
+  const todoCompletedIds = useAppStore(s => s.todoCompletedIds)
+  const pendingJumpTarget = useAppStore(s => s.pendingJumpTarget)
+  const setPendingJumpTarget = useAppStore(s => s.setPendingJumpTarget)
+  const activeTab = useAppStore(s => s.activeTab)
+  const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
+  const setGlobalSearchQuery = useAppStore(s => s.setGlobalSearchQuery)
+
+  const pendingTodoCount = useMemo(
+    () => buildMergedTodoItems(events, manualTodos, todoCompletedIds).filter(i => !i.completed).length,
+    [events, manualTodos, todoCompletedIds]
+  )
+
+  useEffect(() => {
+    if (pendingJumpTarget?.tab === 'schedule') {
+      if (pendingJumpTarget.scheduleViewMode) {
+        setViewMode(pendingJumpTarget.scheduleViewMode)
+      }
+      if (pendingJumpTarget.scheduleOverviewTab) {
+        setOverviewTab(pendingJumpTarget.scheduleOverviewTab)
+      }
+      if (pendingJumpTarget.query) {
+        setGlobalSearchQuery(pendingJumpTarget.query)
+      }
+      setPendingJumpTarget(null)
+    }
+  }, [pendingJumpTarget, setViewMode, setGlobalSearchQuery, setPendingJumpTarget])
 
   // Apple 日历图层开关：排课、讲座/活动、作业 DDL（已持久化）
   const layerFilter = useAppStore(s => s.scheduleLayerFilter)
@@ -61,7 +96,7 @@ export function ScheduleBrowser() {
   const [overviewCourseView, setOverviewCourseView] = useState<'grid' | 'cards'>('grid')
   const [selectedCourseForModal, setSelectedCourseForModal] = useState<SemesterCourseDetail | null>(null)
   const [expandSemesterNoonSlot, setExpandSemesterNoonSlot] = useState<boolean>(false)
-  const [searchQuery, setSearchQuery] = useState('')
+  const searchQuery = activeTab === 'schedule' ? globalSearchQuery : ''
   const [expandedCourseNames, setExpandedCourseNames] = useState<Set<string>>(new Set())
 
   // 未标注日期作业（无 due_at 也无 lock_at）指示胶囊与浮窗
@@ -116,7 +151,9 @@ export function ScheduleBrowser() {
           setError(res.error || '拉取课表数据失败')
         }
       } else {
-        setEvents(res.events || [])
+        const fetched = res.events || []
+        setEvents(fetched)
+        setScheduleEventsCache(fetched)
         const rawWeeks = res.weeks || []
         setWeeks(rawWeeks)
         if (res.semesterTitle) setSemesterTitle(res.semesterTitle)
@@ -147,7 +184,7 @@ export function ScheduleBrowser() {
       setLoading(false)
       setRefreshing(false)
     }
-  }, [])
+  }, [setScheduleEventsCache])
 
   // 加载教务系统历年课表
   const loadJiaowuSemester = useCallback(
@@ -186,8 +223,17 @@ export function ScheduleBrowser() {
     [jiaowuCache]
   )
 
+  const loadJiaowuSemesterRef = useRef(loadJiaowuSemester)
+  loadJiaowuSemesterRef.current = loadJiaowuSemester
+  const initialSemesterKeyRef = useRef(selectedSemesterKey)
+
   useEffect(() => {
     void loadSchedule()
+    const initialKey = initialSemesterKeyRef.current
+    if (initialKey && initialKey !== 'current') {
+      void loadJiaowuSemesterRef.current(initialKey)
+      return
+    }
     // 静默预提取学籍与教务当前学期课表（不打扰主视图错误状态）
     window.api.schedule
       .fetchJiaowu('2026', '3')
@@ -220,7 +266,7 @@ export function ScheduleBrowser() {
 
   // 监听 Esc 键关闭课程详情弹窗与悬浮卡片
   useEffect(() => {
-    if (!selectedCourseForModal && !hoveredCourseItem) return
+    if (activeTab !== 'schedule' || (!selectedCourseForModal && !hoveredCourseItem)) return
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSelectedCourseForModal(null)
@@ -229,7 +275,7 @@ export function ScheduleBrowser() {
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [selectedCourseForModal, hoveredCourseItem, handleCardMouseLeave])
+  }, [activeTab, selectedCourseForModal, hoveredCourseItem, handleCardMouseLeave])
 
 
   // 根据入学年份（如 2025 级）动态生成学期列表，只展示入学以来的学期，彻底隐藏入学前的空学期
@@ -431,14 +477,30 @@ export function ScheduleBrowser() {
       item.events.push(e)
     }
 
+    const normalizeCourseMatchName = (name: string): string =>
+      name.trim().toLowerCase().replace(/\s+/g, '')
+
     for (const a of ddlEvents) {
-      const matchName = a.courseName || ''
+      const rawMatchName = (a.courseName || '').trim()
+      if (!rawMatchName) continue
+      const normMatch = normalizeCourseMatchName(rawMatchName)
+      let matchedItem: (typeof map extends Map<string, infer V> ? V : never) | undefined
       for (const [cName, item] of map.entries()) {
-        if (matchName.includes(cName) || cName.includes(matchName)) {
-          item.assignments.push(a)
+        if (normalizeCourseMatchName(cName) === normMatch) {
+          matchedItem = item
           break
         }
       }
+      if (!matchedItem) {
+        for (const [cName, item] of map.entries()) {
+          const normCourse = normalizeCourseMatchName(cName)
+          if (normCourse && (normMatch.includes(normCourse) || normCourse.includes(normMatch))) {
+            matchedItem = item
+            break
+          }
+        }
+      }
+      if (matchedItem) matchedItem.assignments.push(a)
     }
 
     return Array.from(map.values()).map(g => ({
@@ -454,41 +516,50 @@ export function ScheduleBrowser() {
     }))
   }, [courseEvents, ddlEvents])
 
-  // 搜索过滤
+  // 多词全细节检索过滤（课程、教师、教室、日期、周次、作业、状态、描述、教学班）
   const filteredCourseCards = useMemo(() => {
     if (!searchQuery.trim()) return courseCards
-    const q = searchQuery.toLowerCase().trim()
-    return courseCards.filter(
-      g =>
-        g.courseName.toLowerCase().includes(q) ||
-        (g.teacher && g.teacher.toLowerCase().includes(q)) ||
-        g.locationsList.some(loc => loc.toLowerCase().includes(q))
-    )
+    return courseCards.filter(g => {
+      const hay = [
+        g.courseName,
+        g.titleEn,
+        g.teacher,
+        ...g.locationsList,
+        ...g.events.map(buildScheduleEventSearchText),
+        ...g.assignments.map(buildScheduleEventSearchText)
+      ]
+        .filter(Boolean)
+        .join(' ')
+      return matchesMultiTermQuery(hay, searchQuery)
+    })
   }, [courseCards, searchQuery])
 
   const filteredJiaowuCourses = useMemo(() => {
     if (!jiaowuOverview) return []
     if (!searchQuery.trim()) return jiaowuOverview.uniqueCourses
-    const q = searchQuery.toLowerCase().trim()
-    return jiaowuOverview.uniqueCourses.filter(
-      c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.kch && c.kch.toLowerCase().includes(q)) ||
-        c.teachers.toLowerCase().includes(q) ||
-        c.locations.toLowerCase().includes(q)
-    )
+    return jiaowuOverview.uniqueCourses.filter(c => {
+      const hay = [
+        c.name,
+        c.kch,
+        c.kcbj,
+        c.kclbmc,
+        c.jxbmc,
+        c.xf,
+        c.teachers,
+        c.locations,
+        c.periodAndWeeks,
+        ...c.items.map(it => `${it.xqjmc || ''} ${it.jc || ''} ${it.zcd || ''} ${it.cdmc || ''} ${it.xm || ''}`)
+      ]
+        .filter(Boolean)
+        .join(' ')
+      return matchesMultiTermQuery(hay, searchQuery)
+    })
   }, [jiaowuOverview, searchQuery])
 
   const filteredActivities = useMemo(() => {
     const list = [...activityEvents].sort((a, b) => a.startTime.localeCompare(b.startTime))
     if (!searchQuery.trim()) return list
-    const q = searchQuery.toLowerCase().trim()
-    return list.filter(
-      e =>
-        e.title.toLowerCase().includes(q) ||
-        (e.location && e.location.toLowerCase().includes(q)) ||
-        (e.description && e.description.toLowerCase().includes(q))
-    )
+    return list.filter(e => matchesMultiTermQuery(buildScheduleEventSearchText(e), searchQuery))
   }, [activityEvents, searchQuery])
 
   const filteredAssignments = useMemo(() => {
@@ -499,12 +570,7 @@ export function ScheduleBrowser() {
       return a.startTime.localeCompare(b.startTime)
     })
     if (!searchQuery.trim()) return list
-    const q = searchQuery.toLowerCase().trim()
-    return list.filter(
-      e =>
-        e.title.toLowerCase().includes(q) ||
-        (e.courseName && e.courseName.toLowerCase().includes(q))
-    )
+    return list.filter(e => matchesMultiTermQuery(buildScheduleEventSearchText(e), searchQuery))
   }, [ddlEvents, searchQuery])
 
   const toggleCourseExpand = (name: string) => {
@@ -608,7 +674,10 @@ export function ScheduleBrowser() {
 
   // 导出 ICS 日历
   const handleExport = async () => {
-    if (events.length === 0) return
+    if (events.length === 0) {
+      window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: '当前暂无可导出的日程', type: 'info' } }))
+      return
+    }
     setExporting(true)
     setExportedPath(null)
     try {
@@ -621,12 +690,26 @@ export function ScheduleBrowser() {
         alarmDdlHoursBefore
       }
       const res = await window.api.schedule.exportIcs(options, events)
-      if (res.ok && res.path) {
-        setExportedPath(res.path)
-        setExportCount(res.count || 0)
+      if (res.cancelled) return
+      if (!res.ok || !res.path) {
+        throw new Error(res.error || '导出日历失败，请检查保存路径或权限')
       }
+      setExportedPath(res.path)
+      setExportCount(res.count || 0)
+      const count = res.count || 0
+      const skipped = res.skippedCount || 0
+      window.dispatchEvent(
+        new CustomEvent('app:toast', {
+          detail: {
+            message: `日历已导出（${count} 条${skipped > 0 ? `，已跳过 ${skipped} 条无具体时间条目` : ''}）`,
+            type: 'success'
+          }
+        })
+      )
     } catch (err) {
-      setError(err instanceof Error ? err.message : '导出日历失败')
+      const msg = err instanceof Error ? err.message : '导出日历失败，请检查保存路径或权限'
+      setError(msg)
+      window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: msg, type: 'error' } }))
     } finally {
       setExporting(false)
     }
@@ -646,6 +729,7 @@ export function ScheduleBrowser() {
         semesters={dynamicJiaowuSemesters}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
+        pendingTodoCount={pendingTodoCount}
         isCurrentMode={isCurrentMode}
         layerFilter={layerFilter}
         onToggleLayer={key => setLayerFilter(f => ({ ...f, [key]: !f[key] }))}
@@ -735,7 +819,10 @@ export function ScheduleBrowser() {
             handleOpenCourseModal={handleOpenCourseModal}
             handleCardMouseEnter={handleCardMouseEnter}
             handleCardMouseLeave={handleCardMouseLeave}
+            searchQuery={searchQuery}
           />
+        ) : viewMode === 'todo' ? (
+          <TodoBoardView events={events} searchQuery={searchQuery} />
         ) : (
           <SemesterScheduleView
             isCurrentMode={isCurrentMode}
@@ -751,7 +838,6 @@ export function ScheduleBrowser() {
             overviewCourseView={overviewCourseView}
             setOverviewCourseView={setOverviewCourseView}
             searchQuery={searchQuery}
-            setSearchQuery={setSearchQuery}
             hasSemesterNoonEvents={hasSemesterNoonEvents}
             expandSemesterNoonSlot={expandSemesterNoonSlot}
             setExpandSemesterNoonSlot={setExpandSemesterNoonSlot}

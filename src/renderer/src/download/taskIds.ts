@@ -85,6 +85,16 @@ export function auditedTaskId(courseId: number, videoId: number, angle: AuditedA
   return `${courseId}_${videoId}_${angle}`
 }
 
+/** 旁听课程单讲 PPT 课件项 id */
+export function auditedPptItemTaskId(courseId: number, videoId: number): string {
+  return `audited_ppt_item_${courseId}_${videoId}`
+}
+
+/** 旁听课程 PPT 课件批量聚合任务 id */
+export function auditedPptPdfBatchTaskId(courseId: number): string {
+  return `audited_ppt_pdf_${courseId}`
+}
+
 // ─── 好大学在线 (cnmooc) ──────────────────────────────────────
 
 export function cnmoocTaskId(courseId: string, itemId: string): string {
@@ -97,7 +107,7 @@ export interface ParsedTaskId {
   /** 任务来源 */
   source: 'canvas-file' | 'canvas-lecture' | 'canvas-mvid' | 'canvas-exttool' | 'canvas-exturl'
     | 'canvas-assignment' | 'canvas-ppt-pdf' | 'canvas-ppt-item' | 'canvas-assign-batch' | 'canvas-transcript'
-    | 'audited' | 'cnmooc'
+    | 'audited' | 'audited-ppt-pdf' | 'audited-ppt-item' | 'cnmooc'
   /** 课程 id（audited: resourceId；canvas: courseId；cnmooc: courseId 字符串转 number，可能 NaN——cnmooc 的 courseId 本就是字符串） */
   courseId: number
   /** 其余标识段（文件 id / videoId / lectureNum 等，按 source 语义取用） */
@@ -114,7 +124,9 @@ const CANVAS_PREFIX_MAP: Record<string, ParsedTaskId['source']> = {
   canvas_ppt_pdf: 'canvas-ppt-pdf',
   canvas_ppt_item: 'canvas-ppt-item',
   canvas_assign_batch: 'canvas-assign-batch',
-  canvas_transcript: 'canvas-transcript'
+  canvas_transcript: 'canvas-transcript',
+  audited_ppt_pdf: 'audited-ppt-pdf',
+  audited_ppt_item: 'audited-ppt-item'
 }
 
 /** 解析 taskId。无法识别的格式返回 null。 */

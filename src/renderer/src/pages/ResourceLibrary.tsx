@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { BackupCourse, BackupResult, BackupSnapshot, BackupSource, CourseSubscription, DownloadOptions } from '@shared/backup'
 import { useAppStore } from '../store/app'
-import { DropdownSelect, type DropdownOption } from '../components/DownloadUI'
+import { DropdownSelect, TriCheckbox, type DropdownOption } from '../components/DownloadUI'
 import { pendingSubscriptionResources } from '@shared/backup'
 import { Button, Dialog } from '../components/ui'
 import { IconLibrary } from '../components/Icons'
 
 const sourceOptions: DropdownOption<BackupSource>[] = [
   { value: 'canvas', label: 'Canvas' },
-  { value: 'cnmooc', label: '好大学在线' },
-  { value: 'audited', label: '旁听课程' }
+  { value: 'cnmooc', label: 'CNMOOC' },
+  { value: 'audited', label: '旁听' }
 ]
 
 const perspectiveOptions: DropdownOption<'teacher' | 'ppt' | 'all'>[] = [
@@ -18,7 +18,7 @@ const perspectiveOptions: DropdownOption<'teacher' | 'ppt' | 'all'>[] = [
   { value: 'all', label: '两个视角' }
 ]
 
-const sources: Record<BackupSource, string> = { canvas: 'Canvas', cnmooc: '好大学在线', audited: '旁听课程' }
+const sources: Record<BackupSource, string> = { canvas: 'Canvas', cnmooc: 'CNMOOC', audited: '旁听' }
 const empty: BackupSnapshot = { resources: [], recoverableTasks: [], subscriptions: [], busySubscriptionIds: [] }
 const button = 'ui-button ui-button-secondary'
 
@@ -57,6 +57,10 @@ function time(value?: number): string {
 }
 
 export function ResourceLibrary() {
+  const activeTab = useAppStore(s => s.activeTab)
+  const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
+  const setLibrarySearchEntries = useAppStore(s => s.setLibrarySearchEntries)
+  const searchQuery = activeTab === 'library' ? globalSearchQuery : ''
   const [data, setData] = useState<BackupSnapshot>(empty)
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null)
   const [working, setWorking] = useState(false)
@@ -86,7 +90,7 @@ export function ResourceLibrary() {
       if (!Array.isArray(snapshot.resources)) throw Error((snapshot as unknown as BackupResult).error || '资源库读取失败')
       if (mounted.current && request === latestRequest.current) setData(snapshot)
     } catch (error) {
-      if (mounted.current) setNotice({ error: true, text: error instanceof Error ? error.message : '资源库读取失败' })
+      if (mounted.current && request === latestRequest.current) setNotice({ error: true, text: error instanceof Error ? error.message : '资源库读取失败' })
     }
   }, [])
   useEffect(() => {
@@ -161,6 +165,40 @@ export function ResourceLibrary() {
 
   const hasSubscriptions = data.subscriptions.length > 0
 
+  useEffect(() => {
+    setLibrarySearchEntries(
+      data.subscriptions.map(sub => {
+        const resources = data.resources.filter(
+          r => r.course.key === sub.course.key && (!sub.lastCheckedAt || r.lastSeenAt >= sub.lastCheckedAt)
+        )
+        const pending = pendingSubscriptionResources(sub, resources)
+        return {
+          key: sub.id,
+          courseName: sub.course.name,
+          platform: sources[sub.course.source],
+          itemCount: resources.length,
+          hasUpdates: pending.length > 0
+        }
+      })
+    )
+  }, [data.subscriptions, data.resources, setLibrarySearchEntries])
+
+  const filteredSubscriptions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return data.subscriptions
+    return data.subscriptions.filter(sub => {
+      if (sub.course.name.toLowerCase().includes(q)) return true
+      if (sources[sub.course.source].toLowerCase().includes(q)) return true
+      if (sub.course.term && sub.course.term.toLowerCase().includes(q)) return true
+      return data.resources.some(
+        r => r.course.key === sub.course.key && (
+          r.spec.fileName.toLowerCase().includes(q) ||
+          Boolean(r.spec.category && r.spec.category.toLowerCase().includes(q))
+        )
+      )
+    })
+  }, [data.subscriptions, data.resources, searchQuery])
+
   return (
     <div className="ui-page">
       {hasSubscriptions ? (
@@ -218,7 +256,12 @@ export function ResourceLibrary() {
           </div>
         ) : (
           <div className="space-y-4">
-            {data.subscriptions.map(sub => {
+            {filteredSubscriptions.length === 0 && (
+              <div className="rounded-xl border border-bd bg-surface-1 p-8 text-center text-sm text-text-3">
+                没有匹配的收藏课程，请尝试更改搜索关键词
+              </div>
+            )}
+            {filteredSubscriptions.map(sub => {
               const blocked = working || data.busySubscriptionIds.includes(sub.id)
               const resources = data.resources.filter(
                 r => r.course.key === sub.course.key && (!sub.lastCheckedAt || r.lastSeenAt >= sub.lastCheckedAt)
@@ -387,14 +430,26 @@ export function ResourceLibrary() {
               <fieldset className="flex flex-wrap items-center gap-4 text-sm sm:col-span-2">
                 <legend className="mb-1.5 text-xs font-medium text-text-2">关注内容</legend>
                 {source !== 'audited' && (
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={files} onChange={e => setFiles(e.target.checked)} className="accent-accent" />
-                    课件
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={files}
+                      onChange={e => setFiles(e.target.checked)}
+                      className="sr-only"
+                    />
+                    <TriCheckbox state={files ? 'all' : 'none'} />
+                    <span>课件</span>
                   </label>
                 )}
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={videos} onChange={e => setVideos(e.target.checked)} className="accent-accent" />
-                  视频
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={videos}
+                    onChange={e => setVideos(e.target.checked)}
+                    className="sr-only"
+                  />
+                  <TriCheckbox state={videos ? 'all' : 'none'} />
+                  <span>视频</span>
                 </label>
                 {videos && source !== 'cnmooc' && (
                   <div className="flex items-center gap-2">

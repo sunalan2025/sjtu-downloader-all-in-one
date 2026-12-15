@@ -10,8 +10,18 @@ import type Electron from 'electron'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import type {
+  CanvasLectureTextSummary,
+  CanvasMindmapNode,
+  CanvasSummaryDocumentSkim
+} from '../../shared/types'
 import { safeFetch } from './safe-fetch'
-import { sanitizeFsName } from '../../shared/utils'
+import {
+  formatMindmapOutlineMarkdown,
+  formatTimelineMs,
+  sanitizeFsName,
+  resolveArchiveFolderSegments
+} from '../../shared/utils'
 
 export interface AiTranscriptRawItem {
   startTime?: number | string
@@ -63,21 +73,7 @@ export function formatSrtTime(ms: number): string {
  * 将毫秒时间戳转换为便于阅读的分钟/秒时间轴标题: HH:mm:ss 或 mm:ss
  * 例如 83000 -> 01:23
  */
-export function formatTimelineTime(ms: number): string {
-  const safeMs = Math.max(0, Math.floor(Number.isFinite(ms) ? ms : 0))
-  const hours = Math.floor(safeMs / 3600000)
-  const minutes = Math.floor((safeMs % 3600000) / 60000)
-  const seconds = Math.floor((safeMs % 60000) / 1000)
-
-  const mm = String(minutes).padStart(2, '0')
-  const ss = String(seconds).padStart(2, '0')
-
-  if (hours > 0) {
-    const hh = String(hours).padStart(2, '0')
-    return `${hh}:${mm}:${ss}`
-  }
-  return `${mm}:${ss}`
-}
+export const formatTimelineTime = formatTimelineMs
 
 /**
  * 标准化 ASR 原始片段数组
@@ -125,11 +121,24 @@ export function convertAiTranscriptToSrt(items: AiTranscriptItem[]): string {
 }
 
 /**
+ * 将 Canvas 思维导图递归节点编译为清晰的 Markdown 树状大纲
+ */
+export function convertMindmapToMarkdown(nodes: CanvasMindmapNode[], depth = 0): string {
+  return formatMindmapOutlineMarkdown(nodes, depth)
+}
+
+export interface TranscriptMarkdownExtra {
+  officialSummary?: CanvasLectureTextSummary | null
+  aiSummaryMarkdown?: string
+}
+
+/**
  * 将 AI 语音切片编译为结构化 Markdown 图文时间轴复习笔记
  */
 export function convertAiTranscriptToMarkdown(
   items: AiTranscriptItem[],
-  meta: TranscriptMetadata
+  meta: TranscriptMetadata,
+  extra?: TranscriptMarkdownExtra
 ): string {
   const lines: string[] = []
 
@@ -143,6 +152,58 @@ export function convertAiTranscriptToMarkdown(
   if (meta.beginTime) lines.push(`- **授课时间**: ${meta.beginTime}`)
   lines.push(`- **语音段落总数**: ${items.length} 段`)
   lines.push('')
+
+  const official = extra?.officialSummary
+  if (official?.summary) {
+    const { keyPoints, fullOverview, documentSkims } = official.summary
+    if (keyPoints.length > 0 || fullOverview || documentSkims.length > 0) {
+      lines.push('---')
+      lines.push('')
+      lines.push('## 内容概要与关键词')
+      lines.push('')
+      if (keyPoints.length > 0) {
+        lines.push(`- **节次关键词**: ${keyPoints.join('、')}`)
+        lines.push('')
+      }
+      if (fullOverview) {
+        lines.push(fullOverview)
+        lines.push('')
+      }
+      if (documentSkims.length > 0) {
+        lines.push('## 章节导航')
+        lines.push('')
+        for (const skim of documentSkims) {
+          const ts = skim.timeRanges?.[0]?.start
+          const tsPrefix = typeof ts === 'number' && Number.isFinite(ts) ? `[${formatTimelineTime(ts)}] ` : ''
+          lines.push(`### ${tsPrefix}${skim.overview}`)
+          if (skim.content) lines.push(skim.content)
+          lines.push('')
+        }
+      }
+    }
+  }
+
+  if (official?.mindmap?.nodes?.length) {
+    const mindmapMd = convertMindmapToMarkdown(official.mindmap.nodes)
+    if (mindmapMd) {
+      lines.push('---')
+      lines.push('')
+      lines.push('## 思维导图大纲')
+      lines.push('')
+      lines.push(mindmapMd)
+      lines.push('')
+    }
+  }
+
+  if (extra?.aiSummaryMarkdown?.trim()) {
+    lines.push('---')
+    lines.push('')
+    lines.push('## AI 课堂重点总结')
+    lines.push('')
+    lines.push(extra.aiSummaryMarkdown.trim())
+    lines.push('')
+  }
+
   lines.push('---')
   lines.push('')
   lines.push('## 课堂时间轴逐字纪要')
@@ -163,6 +224,137 @@ export function convertAiTranscriptToMarkdown(
   }
 
   return lines.join('\n')
+}
+
+export function normalizeTextSummary(
+  rawData: unknown,
+  fallbackCourseId: string | number
+): CanvasLectureTextSummary | null {
+  if (!rawData || typeof rawData !== 'object') return null
+  const r = rawData as Record<string, unknown>
+
+  const normalizeNodes = (list: unknown): CanvasMindmapNode[] => {
+    if (!Array.isArray(list)) return []
+    const out: CanvasMindmapNode[] = []
+    for (const node of list) {
+      if (!node || typeof node !== 'object') continue
+      const n = node as Record<string, unknown>
+      const label = typeof n.label === 'string' ? n.label.trim() : ''
+      if (!label) continue
+      const timeRanges = Array.isArray(n.timeRanges)
+        ? n.timeRanges
+            .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+            .map(t => ({ start: Number(t.start) || 0, end: Number(t.end) || 0 }))
+        : undefined
+      const children = Array.isArray(n.children) ? normalizeNodes(n.children) : null
+      out.push({
+        id: String(n.id ?? out.length + 1),
+        label,
+        timeRanges,
+        children
+      })
+    }
+    return out
+  }
+
+  const rawMindmap = r.mindmap as Record<string, unknown> | undefined
+  const mindmapNodes = normalizeNodes(rawMindmap?.nodes)
+  const rawSummary = r.summary as Record<string, unknown> | undefined
+  const keyPoints = Array.isArray(rawSummary?.keyPoints)
+    ? rawSummary.keyPoints.filter((k): k is string => typeof k === 'string' && Boolean(k.trim()))
+    : []
+  const fullOverview = typeof rawSummary?.fullOverview === 'string' ? rawSummary.fullOverview.trim() : ''
+  const documentSkims: CanvasSummaryDocumentSkim[] = Array.isArray(rawSummary?.documentSkims)
+    ? rawSummary.documentSkims
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map(s => ({
+          overview: typeof s.overview === 'string' ? s.overview.trim() : '',
+          content: typeof s.content === 'string' ? s.content.trim() : '',
+          timeRanges: Array.isArray(s.timeRanges)
+            ? s.timeRanges
+                .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+                .map(t => ({ start: Number(t.start) || 0, end: Number(t.end) || 0 }))
+            : undefined
+        }))
+        .filter(s => s.overview || s.content)
+    : []
+
+  if (mindmapNodes.length === 0 && keyPoints.length === 0 && !fullOverview && documentSkims.length === 0) {
+    return null
+  }
+
+  return {
+    courId: Number(r.courId ?? fallbackCourseId) || 0,
+    id: typeof r.id === 'string' ? r.id : undefined,
+    mindmap: mindmapNodes.length > 0 ? { nodes: mindmapNodes } : undefined,
+    summary:
+      keyPoints.length > 0 || fullOverview || documentSkims.length > 0
+        ? { keyPoints, fullOverview, documentSkims }
+        : undefined
+  }
+}
+
+/**
+ * 抓取单讲课堂实录的官方 AI 概要与思维导图数据 (/v1/course/ai/textSummary/{courseId})
+ */
+export async function fetchCanvasTextSummary(
+  ses: Electron.Session,
+  token: string,
+  courseId: string | number
+): Promise<CanvasLectureTextSummary | null> {
+  try {
+    const url = `https://v.sjtu.edu.cn/jy-application-resourcemanage/v1/course/ai/textSummary/${encodeURIComponent(String(courseId))}`
+    const resp = await safeFetch(ses, url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        Authorization: `Bearer ${token}`,
+        Referer: 'https://v.sjtu.edu.cn/'
+      }
+    })
+    if (!resp.ok) {
+      console.warn(`[transcript] fetchCanvasTextSummary courseId=${courseId} HTTP ${resp.status}`)
+      return null
+    }
+    const json = (await resp.json()) as { data?: unknown }
+    return normalizeTextSummary(json?.data ?? json, courseId)
+  } catch (err) {
+    console.warn(`[transcript] fetchCanvasTextSummary courseId=${courseId} 异常:`, err)
+    return null
+  }
+}
+
+/**
+ * 导出单讲 Canvas 官方 AI 概要 Word 文档 (.docx)
+ */
+export async function exportCanvasSummaryDocx(
+  ses: Electron.Session,
+  token: string,
+  courseId: string | number,
+  destPath: string
+): Promise<{ ok: boolean; path?: string; error?: string }> {
+  try {
+    const url = `https://v.sjtu.edu.cn/jy-application-resourcemanage/v1/course/ai/summary/export/${encodeURIComponent(String(courseId))}`
+    const resp = await safeFetch(ses, url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document, */*',
+        Authorization: `Bearer ${token}`,
+        Referer: 'https://v.sjtu.edu.cn/'
+      }
+    })
+    if (!resp.ok) {
+      return { ok: false, error: `导出官方概要失败: HTTP ${resp.status}` }
+    }
+    const buf = Buffer.from(await resp.arrayBuffer())
+    if (buf.length === 0) {
+      return { ok: false, error: '当前讲次暂未生成官方概要文档' }
+    }
+    writeFileSync(destPath, buf)
+    return { ok: true, path: destPath }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
 }
 
 /**
@@ -207,8 +399,10 @@ export interface LectureTranscriptExportOpts {
   destRoot: string
   courseId: string | number
   token: string
+  namingTemplate?: string
   exportSrt?: boolean
   exportMarkdown?: boolean
+  includeOfficialSummary?: boolean
 }
 
 /**
@@ -222,21 +416,29 @@ export async function downloadLectureTranscript(
   try {
     const {
       courseName, term, lectureName, videoBaseName,
-      videoSession, destRoot, courseId, token,
-      exportSrt = true, exportMarkdown = true
+      videoSession, destRoot, courseId, token, namingTemplate,
+      exportSrt = true, exportMarkdown = true, includeOfficialSummary = true
     } = opts
 
     onProgress?.(`正在获取 ${lectureName} AI语音逐字稿…`)
-    const items = await fetchAiTranscript(ses, token, courseId)
-    if (items.length === 0) {
+    const [items, officialSummary] = await Promise.all([
+      fetchAiTranscript(ses, token, courseId),
+      exportMarkdown && includeOfficialSummary
+        ? fetchCanvasTextSummary(ses, token, courseId).catch(() => null)
+        : Promise.resolve(null)
+    ])
+    if (items.length === 0 && !officialSummary) {
       return { ok: true, count: 0 }
     }
 
-    // 目录路径：Canvas课程/{term}/{courseName}/videos/课堂视频/
     const base = destRoot || mkdtempSync(join(tmpdir(), 'sjtu-transcript-'))
-    const parts = [sanitizeFsName(courseName)]
-    if (term) parts.unshift(sanitizeFsName(term))
-    const outDir = join(base, 'Canvas课程', parts.join('/'), 'videos', '课堂视频')
+    const folderSegs = resolveArchiveFolderSegments(namingTemplate, {
+      term,
+      course: courseName,
+      category: '课堂视频',
+      platform: 'Canvas课程'
+    })
+    const outDir = join(base, ...folderSegs)
     mkdirSync(outDir, { recursive: true })
 
     const cleanBaseName = sanitizeFsName(videoBaseName)
@@ -244,23 +446,27 @@ export async function downloadLectureTranscript(
     let mdPath: string | undefined
 
     // 1. 导出同名 .srt 外挂字幕
-    if (exportSrt) {
+    if (exportSrt && items.length > 0) {
       onProgress?.(`生成字幕文件: ${cleanBaseName}.srt`)
       const srtContent = convertAiTranscriptToSrt(items)
       srtPath = join(outDir, `${cleanBaseName}.srt`)
       writeFileSync(srtPath, srtContent, 'utf-8')
     }
 
-    // 2. 导出时间轴笔记 .md
+    // 2. 导出时间轴笔记 .md（优先附带官方概要与思维导图大纲）
     if (exportMarkdown) {
       onProgress?.(`生成复习笔记: ${cleanBaseName}-AI逐字稿笔记.md`)
-      const mdContent = convertAiTranscriptToMarkdown(items, {
-        courseName,
-        lectureName,
-        teacher: videoSession?.teacher,
-        classroom: videoSession?.classroom,
-        beginTime: videoSession?.beginTime
-      })
+      const mdContent = convertAiTranscriptToMarkdown(
+        items,
+        {
+          courseName,
+          lectureName,
+          teacher: videoSession?.teacher,
+          classroom: videoSession?.classroom,
+          beginTime: videoSession?.beginTime
+        },
+        { officialSummary }
+      )
       mdPath = join(outDir, `${cleanBaseName}-AI逐字稿笔记.md`)
       writeFileSync(mdPath, mdContent, 'utf-8')
     }

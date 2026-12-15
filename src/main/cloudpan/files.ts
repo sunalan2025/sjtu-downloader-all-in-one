@@ -1,4 +1,4 @@
-import type { CloudPanItem, CloudPanDirectoryListing } from '../../shared/types'
+import type { CloudPanItem, CloudPanDirectoryListing, CloudPanGlobalSearchItem } from '../../shared/types'
 import { PAN_BASE, api, ensureCred, enc, createdFolderPaths, FOLDER_CACHE_TTL_MS } from './client'
 import { validateCloudPath } from '../../shared/cloud-drive'
 // ─── folder creation ───────────────────────────────────────────
@@ -92,6 +92,65 @@ export async function listDirectoryContents(
     pageSize: raw.pageSize ?? raw.page_size ?? pageSize,
     contents
   }
+}
+
+/**
+ * 交大云盘个人空间全局跨目录文件名搜索
+ */
+export async function searchCloudGlobal(
+  userToken: string,
+  keyword: string,
+  limit = 20
+): Promise<{ items: CloudPanGlobalSearchItem[]; hasMore: boolean }> {
+  const trimmed = String(keyword || '').trim().slice(0, 200)
+  if (!trimmed) return { items: [], hasMore: false }
+  const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(1, Math.trunc(limit)), 50) : 20
+  const cred = await ensureCred(userToken)
+  const url = `${PAN_BASE}/user/v1/directory-search/1/global-search?user_token=${encodeURIComponent(userToken)}`
+  const raw = await api<{
+    hasMore?: boolean
+    contents?: Array<{
+      name?: string
+      type?: 'dir' | 'file'
+      path?: string[]
+      size?: string | number
+      spaceId?: string
+      spaceTag?: string
+      modificationTime?: string
+    }>
+  }>(url, {
+    method: 'POST',
+    body: {
+      keyword: trimmed,
+      accurate: true,
+      scope: '',
+      type: ['all'],
+      searchBy: 'fileName',
+      limit: safeLimit,
+      spaceId: cred.spaceId
+    }
+  })
+
+  const items: CloudPanGlobalSearchItem[] = []
+  for (const entry of raw?.contents || []) {
+    if (!entry || !Array.isArray(entry.path) || entry.path.length === 0) continue
+    if (entry.spaceTag && entry.spaceTag !== 'personal') continue
+    if (entry.spaceId && entry.spaceId !== cred.spaceId) continue
+    const cleanSegments = entry.path.map(s => String(s)).filter(Boolean)
+    if (cleanSegments.length === 0) continue
+    if (cleanSegments.some(s => s === '.' || s === '..' || s.includes('/') || s.includes('\\'))) continue
+    const type: 'dir' | 'file' = entry.type === 'dir' ? 'dir' : 'file'
+    const name = String(entry.name || cleanSegments[cleanSegments.length - 1])
+    const numSize = entry.size !== undefined ? Number(entry.size) : undefined
+    items.push({
+      name,
+      type,
+      path: cleanSegments,
+      size: typeof numSize === 'number' && Number.isFinite(numSize) ? numSize : undefined,
+      modificationTime: entry.modificationTime
+    })
+  }
+  return { items, hasMore: Boolean(raw?.hasMore) }
 }
 
 /**

@@ -8,9 +8,12 @@ import type {
   SemesterCourseCardItem,
   JiaowuOverviewSummary
 } from '../schedule-types'
-import { SJTU_TIME_SLOTS } from '../schedule-helpers'
+import {
+  SJTU_TIME_SLOTS,
+  buildScheduleEventSearchText,
+  matchesMultiTermQuery
+} from '../schedule-helpers'
 import { LockDeadlineBadge, AssignmentStatusBadge } from './ScheduleBadges'
-import { SearchInput } from '../../../components/DownloadUI'
 
 export type { SemesterCourseCardItem, JiaowuOverviewSummary }
 
@@ -28,7 +31,6 @@ interface SemesterScheduleViewProps {
   overviewCourseView: 'grid' | 'cards'
   setOverviewCourseView: (v: 'grid' | 'cards') => void
   searchQuery: string
-  setSearchQuery: (q: string) => void
   hasSemesterNoonEvents: boolean
   expandSemesterNoonSlot: boolean
   setExpandSemesterNoonSlot: (v: boolean) => void
@@ -60,7 +62,6 @@ export function SemesterScheduleView({
   overviewCourseView,
   setOverviewCourseView,
   searchQuery,
-  setSearchQuery,
   hasSemesterNoonEvents,
   expandSemesterNoonSlot,
   setExpandSemesterNoonSlot,
@@ -230,13 +231,6 @@ export function SemesterScheduleView({
               </button>
             </div>
           )}
-
-          <SearchInput
-            placeholder="搜索课程、教师、教室或作业…"
-            value={searchQuery}
-            onChange={setSearchQuery}
-            className="w-56 md:w-64"
-          />
         </div>
       </div>
 
@@ -393,11 +387,7 @@ export function SemesterScheduleView({
                       {cluster.events.map(item => {
                         const isSearchMatched =
                           !searchQuery.trim() ||
-                          item.title.toLowerCase().includes(searchQuery.toLowerCase().trim()) ||
-                          (item.teacher &&
-                            item.teacher.toLowerCase().includes(searchQuery.toLowerCase().trim())) ||
-                          (item.location &&
-                            item.location.toLowerCase().includes(searchQuery.toLowerCase().trim()))
+                          matchesMultiTermQuery(buildScheduleEventSearchText(item), searchQuery)
 
                         const isLab = item.isLabOrLongSession || cluster.span >= 3
                         const isIdeological = cluster.span === 2 || item.startTime.includes('6-8')

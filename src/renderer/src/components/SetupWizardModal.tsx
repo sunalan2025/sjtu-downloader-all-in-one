@@ -3,8 +3,8 @@ import {
   useAppStore,
   type WindowCloseAction
 } from '../store/app'
-import type { DownloadMode, VideoQualityOption, VideoPerspective } from '@shared/types'
-import { formatCloudBreadcrumb, CLOUD_DEST_PRESETS, sanitizeLocalDestRootPreference } from '@shared/utils'
+import type { DownloadMode, VideoPerspective } from '@shared/types'
+import { CLOUD_DEST_PRESETS, normalizeCloudPath, sanitizeLocalDestRootPreference } from '@shared/utils'
 import pkg from '../../../../package.json'
 import { usePresenceTransition } from './FloatingDock'
 
@@ -30,10 +30,6 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
   const cloudDestRoot = typeof useAppStore.getState === 'function' ? useAppStore.getState().cloudDestRoot : storeCloudDestRoot
   const setCloudDestRoot = useAppStore(s => s.setCloudDestRoot)
 
-  const storeVideoQualityOption = useAppStore(s => s.videoQualityOption)
-  const videoQualityOption = typeof useAppStore.getState === 'function' ? useAppStore.getState().videoQualityOption : storeVideoQualityOption
-  const setVideoQualityOption = useAppStore(s => s.setVideoQualityOption)
-
   const storeVideoPerspectivePreference = useAppStore(s => s.videoPerspectivePreference)
   const videoPerspectivePreference = typeof useAppStore.getState === 'function' ? useAppStore.getState().videoPerspectivePreference : storeVideoPerspectivePreference
   const setVideoPerspectivePreference = useAppStore(s => s.setVideoPerspectivePreference)
@@ -56,8 +52,11 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
 
   const [defaultDownloadsDir, setDefaultDownloadsDir] = useState<string>('')
   const [openPathError, setOpenPathError] = useState<string | null>(null)
-  const [wizardStep, setWizardStep] = useState(initialStep)
+  const [wizardStep, setWizardStep] = useState(Math.min(3, Math.max(1, initialStep)))
   const [wizardDirection, setWizardDirection] = useState<'forward' | 'backward'>('forward')
+  const normalizedCloudRoot = cloudDestRoot || '/SJTU课程备份'
+  const isPresetCloudPath = CLOUD_DEST_PRESETS.some(p => p.value === normalizedCloudRoot)
+  const [isCustomCloudPath, setIsCustomCloudPath] = useState(!isPresetCloudPath)
 
   const currentVersion = (typeof window !== 'undefined' && window.api?.version) || pkg.version
   const isUpdate = Boolean(lastSetupVersion && lastSetupVersion !== currentVersion)
@@ -90,13 +89,11 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
     }
   }
 
-  const TOTAL_STEPS = 4
+  const TOTAL_STEPS = 3
   const STEPS = [
-    { id: 1, label: '存储模式', icon: '🎯' },
-    { id: 2, label: '保存目录', icon: '📦' },
-    { id: 3, label: '课件与辅助', icon: '🎬' },
-
-    { id: 4, label: '后台保护', icon: '🚪' }
+    { id: 1, label: '存储与目录', icon: '🎯' },
+    { id: 2, label: '课件与辅助', icon: '🎬' },
+    { id: 3, label: '后台保护', icon: '🚪' }
   ]
 
   const handleNext = (): void => {
@@ -133,31 +130,29 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
     if (p) setLocalDestRoot(p)
   }
 
-  const renderCloudDestRootCard = (badgeText: string) => {
-    const breadcrumb = formatCloudBreadcrumb(cloudDestRoot)
+  const renderCloudDestRootCard = () => {
     return (
-      <div className="space-y-3 rounded-2xl border border-bd bg-surface-2/60 p-5 shadow-2xs">
-        <div className="flex items-center justify-between text-xs">
+      <div className="space-y-3 rounded-2xl border border-bd bg-surface-2/60 p-4 shadow-2xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
             <span className="text-base select-none">☁️</span>
             <span className="font-semibold text-text-2">交大云盘保存目录</span>
-            <span className="rounded-md bg-accent/10 text-accent px-2 py-0.5 text-2xs font-semibold border border-accent/20">
-              {badgeText}
-            </span>
           </div>
-          <span className="text-2xs text-text-4">云端自动按学期与课程分类归档</span>
+          <span className="text-2xs text-text-4">默认按学期与课程分类归档</span>
         </div>
 
-        {/* 3 个快捷预设胶囊按钮 */}
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          <span className="text-2xs font-medium text-text-4 select-none">快捷预设:</span>
+        {/* 快捷预设胶囊 + 按需展开自定义 */}
+        <div className="flex flex-wrap items-center gap-1.5">
           {CLOUD_DEST_PRESETS.map(preset => {
-            const isSelected = cloudDestRoot === preset.value
+            const isSelected = !isCustomCloudPath && normalizedCloudRoot === preset.value
             return (
               <button
                 key={preset.value}
                 type="button"
-                onClick={() => setCloudDestRoot(preset.value)}
+                onClick={() => {
+                  setCloudDestRoot(preset.value)
+                  setIsCustomCloudPath(false)
+                }}
                 className={`rounded-full px-2.5 py-1 text-xs font-medium transition-all cursor-pointer ${
                   isSelected
                     ? 'bg-accent text-white shadow-2xs font-semibold'
@@ -168,36 +163,44 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
               </button>
             )
           })}
+          <button
+            type="button"
+            onClick={() => setIsCustomCloudPath(true)}
+            className={`rounded-full px-2.5 py-1 text-xs font-medium transition-all cursor-pointer ${
+              isCustomCloudPath || !isPresetCloudPath
+                ? 'bg-accent text-white shadow-2xs font-semibold'
+                : 'bg-surface-1 border border-bd text-text-3 hover:text-text-1 hover:border-bd-strong hover:bg-surface-2'
+            }`}
+          >
+            自定义…
+          </button>
         </div>
 
-        {/* 自定义路径输入框 */}
-        <div className="space-y-1.5 pt-1">
-          <div className="flex items-center justify-between text-2xs text-text-3">
-            <span className="font-medium">自定义目标路径</span>
-            <span className="text-3xs text-text-4">以 / 开头，支持自定义多级目录</span>
-          </div>
-          <div className="relative flex items-center">
-            <span className="absolute left-3.5 text-base select-none text-text-4 pointer-events-none">☁️</span>
+        {(isCustomCloudPath || !isPresetCloudPath) && (
+          <div className="flex items-center gap-2 pt-0.5">
+            <span className="text-xs text-text-3 shrink-0">自定义路径：</span>
             <input
               type="text"
               value={cloudDestRoot}
               onChange={e => setCloudDestRoot(e.target.value)}
+              onBlur={() => setCloudDestRoot(normalizeCloudPath(cloudDestRoot))}
               placeholder="/SJTU课程备份"
-              className="w-full rounded-xl border border-bd bg-surface-1 pl-10 pr-4 py-2 font-mono text-xs text-text-1 placeholder:text-text-4 focus:border-accent focus:outline-hidden focus:ring-1 focus:ring-accent/30 transition-all shadow-2xs"
+              className="flex-1 rounded-xl border border-bd bg-surface-1 px-3 py-1.5 font-mono text-xs text-text-1 placeholder:text-text-4 focus:border-accent focus:outline-hidden focus:ring-1 focus:ring-accent/30 transition-all shadow-2xs"
             />
+            {cloudDestRoot !== '/SJTU课程备份' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCloudDestRoot('/SJTU课程备份')
+                  setIsCustomCloudPath(false)
+                }}
+                className="text-2xs text-text-3 hover:text-accent cursor-pointer shrink-0"
+              >
+                恢复默认
+              </button>
+            )}
           </div>
-        </div>
-
-        {/* 实时面包屑预览 */}
-        <div className="rounded-xl bg-surface-1 border border-bd p-3 text-2xs space-y-1">
-          <div className="flex items-center gap-1.5 text-text-4 font-medium select-none">
-            <span>🧭</span>
-            <span>路径层级实时预览</span>
-          </div>
-          <div className="font-mono text-accent truncate text-xs font-medium pl-5" title={breadcrumb}>
-            {breadcrumb}
-          </div>
-        </div>
+        )}
       </div>
     )
   }
@@ -239,7 +242,7 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
             key={wizardStep}
             className={wizardDirection === 'forward' ? 'animate-slide-in-right' : 'animate-slide-in-left'}
           >
-            {/* 卡片 1：存储目标模式 */}
+            {/* 卡片 1：存储方式与保存目录 */}
             {wizardStep === 1 && (
               <div className="space-y-5">
                 <div className="space-y-1.5">
@@ -247,10 +250,10 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
                     <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-accent/10 text-base">
                       🎯
                     </span>
-                    <h2 className="text-base sm:text-lg font-bold text-text-1">存储目标模式</h2>
+                    <h2 className="text-base sm:text-lg font-bold text-text-1">存储方式与保存目录</h2>
                   </div>
                   <p className="text-xs text-text-3 leading-relaxed">
-                    课件与视频下载完成后，您希望如何存放这些文件？
+                    选择下载文件的存放位置，并确认对应的保存路径。
                   </p>
                 </div>
 
@@ -266,8 +269,8 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
                     {
                       key: 'cloud',
                       icon: '☁️',
-                      title: '直传交大云盘',
-                      desc: '直接分片上传至交大云盘个人空间，不占用本地硬盘空间（需在云盘设置中完成免密授权）。',
+                      title: '直存交大云盘',
+                      desc: '直接转存到交大云盘个人空间，不占用本机硬盘空间（需在云盘设置中完成授权）。',
                       badge: '免占本地'
                     },
                     {
@@ -318,151 +321,63 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
                     )
                   })}
                 </div>
-              </div>
-            )}
 
-            {/* 卡片 2：保存目录与路径配置 */}
-            {wizardStep === 2 && (
-              <div className="space-y-5">
-                {downloadMode === 'cloud' ? (
-                  <>
-                    <div className="space-y-1.5">
-                      <div className="flex items-center gap-2">
-                        <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-accent/10 text-base">
-                          ☁️
+                {/* 随所选模式动态展示生效目录 */}
+                {downloadMode !== 'cloud' && (
+                  <div className="space-y-3 rounded-2xl border border-bd bg-surface-2/60 p-4 shadow-2xs">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-text-2">本地保存目录</span>
+                      {isDefaultLocalPath && resolvedLocalPath && (
+                        <span className="shrink-0 rounded-md bg-accent/10 text-accent px-2 py-0.5 text-2xs font-semibold border border-accent/20">
+                          系统默认
                         </span>
-                        <h2 className="text-base sm:text-lg font-bold text-text-1">云端归档与保存目录</h2>
-                      </div>
-                      <p className="text-xs text-text-3 leading-relaxed">
-                        您已选择「直传交大云盘」，课件与视频将直接上传归档至您的交大云盘个人空间。
-                      </p>
-                    </div>
-
-                    <div className="rounded-2xl border border-sky-500/20 bg-sky-500/5 dark:bg-sky-500/10 p-4 text-xs text-text-2 leading-relaxed flex items-start gap-3">
-                      <span className="text-base select-none shrink-0">☁️</span>
-                      <div>
-                        <div className="font-semibold text-text-1">免占本地硬盘空间</div>
-                        <div className="text-3xs text-text-3 mt-0.5 leading-relaxed">
-                          分片直传完成后，临时缓存将自动清理。您可在云盘界面随时查看与在线预览。
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* 交大云盘保存目录（主要配置卡片） */}
-                    {renderCloudDestRootCard('主保存路径')}
-
-                    <div className="space-y-3 rounded-2xl border border-bd bg-surface-2/60 p-5 shadow-2xs">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-text-2">本地缓冲与备用路径</span>
-                        <span className="text-2xs text-text-4">用于切片处理或网络降级备用</span>
-                      </div>
-                      <div className="flex items-center gap-3 rounded-xl border border-bd bg-surface-1 px-4 py-3 font-mono text-xs text-text-1">
-                        <span className="text-lg select-none">📁</span>
-                        <span className="truncate flex-1 font-medium" title={resolvedLocalPath || '系统默认下载目录'}>
-                          {resolvedLocalPath || '系统默认下载目录（Downloads）'}
-                        </span>
-                        {isDefaultLocalPath && resolvedLocalPath && (
-                          <span className="shrink-0 rounded-md bg-accent/10 text-accent px-2 py-0.5 text-2xs font-semibold border border-accent/20">
-                            系统默认
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2.5 pt-1">
-                        <button
-                          type="button"
-                          onClick={handleSelectFolder}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3.5 py-2 text-xs font-semibold text-text-1 shadow-xs hover:bg-surface-3 active:scale-98 transition-all cursor-pointer"
-                        >
-                          <span>📂 更改备用目录…</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenLocalFolder()}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3.5 py-2 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs"
-                        >
-                          <span>打开所在目录 ↗</span>
-                        </button>
-                      </div>
-                      {openPathError && (
-                        <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
-                          {openPathError}
-                        </p>
                       )}
                     </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="space-y-1.5">
-                      <div className="flex items-center gap-2">
-                        <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-accent/10 text-base">
-                          {downloadMode === 'both' ? '🔄' : '📦'}
-                        </span>
-                        <h2 className="text-base sm:text-lg font-bold text-text-1">
-                          {downloadMode === 'both' ? '保存目录与双备份路径' : '本地文件保存目录'}
-                        </h2>
-                      </div>
-                      <p className="text-xs text-text-3 leading-relaxed">
-                        {downloadMode === 'both'
-                          ? '双备份模式下，所有教学资源将首先完整落盘在本地目录，随后自动上传至交大云盘。'
-                          : '所有课件讲义、课堂录像与复习笔记落盘存储的根目录。'}
-                      </p>
+                    <div className="flex items-center gap-3 rounded-xl border border-bd bg-surface-1 px-3.5 py-2.5 font-mono text-xs text-text-1">
+                      <span className="text-base select-none">📁</span>
+                      <span className="truncate flex-1 font-medium" title={resolvedLocalPath || '系统默认下载目录'}>
+                        {resolvedLocalPath || '系统默认下载目录（Downloads）'}
+                      </span>
                     </div>
-
-                    <div className="space-y-3 rounded-2xl border border-bd bg-surface-2/60 p-5 shadow-2xs">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-text-2">本地保存路径</span>
-                        <span className="text-2xs text-text-4">自动按学期与课程分类归档</span>
-                      </div>
-                      <div className="flex items-center gap-3 rounded-xl border border-bd bg-surface-1 px-4 py-3 font-mono text-xs text-text-1">
-                        <span className="text-lg select-none">📁</span>
-                        <span className="truncate flex-1 font-medium" title={resolvedLocalPath || '系统默认下载目录'}>
-                          {resolvedLocalPath || '系统默认下载目录（Downloads）'}
-                        </span>
-                        {isDefaultLocalPath && resolvedLocalPath && (
-                          <span className="shrink-0 rounded-md bg-accent/10 text-accent px-2 py-0.5 text-2xs font-semibold border border-accent/20">
-                            系统默认
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2.5 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSelectFolder}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-accent-light active:scale-98 transition-all cursor-pointer"
+                      >
+                        <span>更改目录…</span>
+                      </button>
+                      {!isDefaultLocalPath && (
                         <button
                           type="button"
-                          onClick={handleSelectFolder}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-accent-light active:scale-98 transition-all cursor-pointer"
+                          onClick={() => setLocalDestRoot('')}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3 py-1.5 text-xs font-medium text-text-3 hover:bg-surface-3 hover:text-accent transition-all cursor-pointer shadow-2xs"
                         >
-                          <span>📂 浏览并选择新目录…</span>
+                          <span>恢复默认目录</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenLocalFolder()}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3.5 py-2 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs"
-                        >
-                          <span>打开所在目录 ↗</span>
-                        </button>
-                      </div>
-                      {openPathError && (
-                        <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
-                          {openPathError}
-                        </p>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenLocalFolder()}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs"
+                      >
+                        <span>打开所在目录 ↗</span>
+                      </button>
                     </div>
-
-                    {/* 交大云盘保存目录（本地/双备份模式均清晰呈现） */}
-                    {renderCloudDestRootCard(downloadMode === 'both' ? '云端备份路径' : '云端归档预设')}
-
-                    <div className="rounded-xl border border-accent/20 bg-accent/5 p-4 text-xs text-text-2 leading-relaxed flex items-start gap-3">
-                      <span className="text-base select-none shrink-0">💡</span>
-                      <p>
-                        <strong className="text-accent">温馨建议：</strong>后续所有从 Canvas、好大学在线与旁听平台抓取的教学资源，都将自动按规范目录清晰收纳至此处。建议选择剩余空间大于 20 GB 的磁盘分区。
+                    {openPathError && (
+                      <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                        {openPathError}
                       </p>
-                    </div>
-                  </>
+                    )}
+                  </div>
                 )}
+
+                {downloadMode !== 'local' && renderCloudDestRootCard()}
               </div>
             )}
 
-            {/* 卡片 3：课件与学习辅助 */}
-            {wizardStep === 3 && (
+            {/* 卡片 2：课件与学习辅助 */}
+            {wizardStep === 2 && (
               <div className="space-y-5">
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2">
@@ -472,56 +387,11 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
                     <h2 className="text-base sm:text-lg font-bold text-text-1">课件与学习辅助</h2>
                   </div>
                   <p className="text-xs text-text-3 leading-relaxed">
-                    自定义课堂视频录播的画质规格、镜头机位偏好，并按需开启 PPT 讲义与 AI 复习材料自动导出。
+                    自定义课堂录播的默认镜头视角偏好，并按需开启 PPT 讲义与 AI 复习笔记导出。
                   </p>
                 </div>
 
-                {/* 分区 1：视频清晰度偏好 */}
-                <div className="space-y-2.5 rounded-2xl border border-bd bg-surface-2/40 p-4 shadow-2xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-text-2 flex items-center gap-1.5">
-                      <span>🖥️</span>
-                      <span>视频优先清晰度</span>
-                    </span>
-                    <span className="text-2xs text-text-4">优先下载此画质（若无则自动匹配最高可用）</span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    {[
-                      { key: 'origin', title: '原画高清', desc: '板书最清晰', badge: '推荐' },
-                      { key: '1080p', title: '1080P 全高清', desc: '画质体积均衡' },
-                      { key: '720p', title: '720P 高清', desc: '便携紧凑加载' }
-                    ].map(opt => {
-                      const selected = (videoQualityOption || 'origin') === opt.key
-                      return (
-                        <div
-                          key={opt.key}
-                          onClick={() => setVideoQualityOption(opt.key as VideoQualityOption)}
-                          className={`flex flex-col justify-between rounded-xl border p-3 cursor-pointer transition-all ${
-                            selected
-                              ? 'border-accent bg-accent/10 shadow-2xs'
-                              : 'border-bd bg-surface-1 hover:border-bd-strong hover:bg-surface-2/60'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className={`text-xs font-bold ${selected ? 'text-accent' : 'text-text-1'}`}>
-                              {opt.title}
-                            </span>
-                            {opt.badge && (
-                              <span className={`rounded-md px-1.5 py-0.2 text-3xs font-semibold ${
-                                selected ? 'bg-accent text-white' : 'bg-surface-3 text-text-3'
-                              }`}>
-                                {opt.badge}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-3xs text-text-3 mt-1">{opt.desc}</p>
-                        </div>
-                      )
-                    })}
-                  </div>
-                </div>
-
-                {/* 分区 2：默认录播机位偏好 */}
+                {/* 分区 1：默认录播机位偏好 */}
                 <div className="space-y-2.5 rounded-2xl border border-bd bg-surface-2/40 p-4 shadow-2xs">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-text-2 flex items-center gap-1.5">
@@ -699,8 +569,8 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
               </div>
             )}
 
-            {/* 卡片 4：窗口退出与关闭行为 */}
-            {wizardStep === 4 && (
+            {/* 卡片 3：窗口退出与关闭行为 */}
+            {wizardStep === 3 && (
               <div className="space-y-5">
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2">

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useToast } from '../../hooks/useToast'
 import { Toast } from '../../components/Toast'
 import { FileTypeBadge, formatBytes } from '../../components/DownloadUI'
@@ -5,6 +6,7 @@ import { useAppStore } from '../../store/app'
 import type { DownloadMode } from '@shared/types'
 import { getDownloadActionLabels } from '@shared/utils'
 import { NetdiskCourseItem, NetdiskCategoryItem, NetdiskFileItem } from './model'
+import { LecturePreviewModal } from './LecturePreviewModal'
 
 export interface FileDetailInspectorProps {
   item: NetdiskFileItem
@@ -26,6 +28,7 @@ export function FileDetailInspector({
   downloadMode: _downloadMode
 }: FileDetailInspectorProps) {
   const { toast, showToast, hideToast } = useToast(2500)
+  const [previewOpen, setPreviewOpen] = useState(false)
   const storeDownloadMode = useAppStore(s => s.downloadMode)
   const effectiveStoreMode = typeof useAppStore.getState === 'function' ? useAppStore.getState().downloadMode : storeDownloadMode
   const activeDownloadMode = _downloadMode ?? effectiveStoreMode ?? storeDownloadMode ?? 'local'
@@ -178,8 +181,18 @@ export function FileDetailInspector({
       {/* Toast 提示浮条 */}
       <Toast toast={toast} onClose={hideToast} position="bottom-wide" />
 
-      {/* 底部双按钮操作区 */}
+      {/* 底部操作区 */}
       <div className="flex flex-col gap-2 mt-auto shrink-0 pt-2">
+        {(isVideo || isAudio) && item.lecturePreview && (
+          <button
+            type="button"
+            onClick={() => setPreviewOpen(true)}
+            className="w-full flex items-center justify-center gap-2 rounded-xl border border-accent/40 bg-accent/10 px-4 py-2 text-xs font-semibold text-accent hover:bg-accent/20 transition-all cursor-pointer"
+          >
+            <span>字幕与预览</span>
+          </button>
+        )}
+
         <button
           type="button"
           data-testid="file-download-btn"
@@ -212,6 +225,15 @@ export function FileDetailInspector({
           <span>{item.selected ? '✓ 已加入清单 · 点击取消' : '+ 勾选此文件加入清单'}</span>
         </button>
       </div>
+
+      <LecturePreviewModal
+        open={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        title={item.name}
+        preview={item.lecturePreview}
+        isAudio={isAudio}
+        onTriggerDownload={item.disabled ? undefined : handleDownloadSingle}
+      />
     </div>
   )
 }

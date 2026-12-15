@@ -23,7 +23,7 @@ import type {
 } from '../../shared/types'
 import { CANVAS_BASE_URL } from '../../shared/types'
 import { safeFetch } from './safe-fetch'
-import { sanitizeFsName, formatBytes } from '../../shared/utils'
+import { sanitizeFsName, formatBytes, buildCloudRemoteSegments, resolveArchiveFolderSegments } from '../../shared/utils'
 
 /** 将 HTML 题目要求转为整洁的 Markdown 格式文本 */
 export function convertHtmlToMarkdown(html?: string): string {
@@ -165,12 +165,6 @@ export function compileAssignmentMarkdown(item: CanvasAssignmentItem): string {
 }
 
 /** 规范化 Canvas 课程名与学期子路径 */
-function canvasCoursePath(courseName: string, term?: string): string {
-  const parts = term ? [sanitizeFsName(term)] : []
-  parts.push(sanitizeFsName(courseName))
-  return parts.join('/')
-}
-
 /** 从题目说明 HTML 富文本中提取教师内嵌的参考课件/试题附件 */
 export function extractTeacherAttachmentsFromHtml(html?: string): CanvasAssignmentFile[] {
   if (!html || !html.trim()) return []
@@ -221,8 +215,7 @@ export async function fetchCourseAssignments(
     })
 
     if (!resp.ok) {
-      console.warn(`[canvas] fetchCourseAssignments course=${courseId} HTTP ${resp.status}`)
-      return []
+      throw new Error(`获取课程作业列表失败: HTTP ${resp.status}`)
     }
 
     const items = (await resp.json()) as Array<Record<string, unknown>>
@@ -312,7 +305,7 @@ export async function fetchCourseAssignments(
     return mapped
   } catch (err) {
     console.warn(`[canvas] fetchCourseAssignments course=${courseId} 异常:`, err)
-    return []
+    throw err
   }
 }
 
@@ -326,13 +319,31 @@ async function downloadSingleFile(
   if (conflictStrategy !== 'overwrite' && existsSync(destPath) && statSync(destPath).size > 0) {
     return true // 已存在跳过
   }
-  const resp = await ses.fetch(url)
-  if (!resp.ok) {
-    throw new Error(`下载文件失败: HTTP ${resp.status}`)
+  const MAX_ATTEMPTS = 3
+  let lastErr: unknown
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30_000)
+    try {
+      const resp = await ses.fetch(url, { signal: controller.signal })
+      if (!resp.ok) {
+        throw new Error(`下载文件失败: HTTP ${resp.status}`)
+      }
+      const arrayBuffer = await resp.arrayBuffer()
+      writeFileSync(destPath, Buffer.from(arrayBuffer))
+      return false
+    } catch (err) {
+      lastErr = err
+      if (attempt < MAX_ATTEMPTS) {
+        const msg = err instanceof Error ? err.message : ''
+        if (/HTTP 4\d\d/.test(msg) && !/HTTP 429|HTTP 408/.test(msg)) break
+        await new Promise(r => setTimeout(r, 400 * attempt))
+      }
+    } finally {
+      clearTimeout(timer)
+    }
   }
-  const arrayBuffer = await resp.arrayBuffer()
-  writeFileSync(destPath, Buffer.from(arrayBuffer))
-  return false
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || '下载文件失败'))
 }
 
 export interface AssignmentDownloadOpts {
@@ -344,6 +355,7 @@ export interface AssignmentDownloadOpts {
   conflictStrategy?: 'skip' | 'overwrite'
   cloudUserToken?: string
   cloudDestRoot?: string
+  namingTemplate?: string
   options?: CanvasAssignmentExportOptions
 }
 
@@ -352,19 +364,26 @@ export async function downloadAssignmentArchive(
   ses: Electron.Session,
   opts: AssignmentDownloadOpts,
   onProgress?: (phase: string) => void
-): Promise<{ ok: boolean; path?: string; skipped?: boolean; error?: string }> {
+): Promise<{ ok: boolean; path?: string; cloudPath?: string; skipped?: boolean; error?: string }> {
   try {
-    const { courseName, assignment, destRoot, term, conflictStrategy = 'skip', options, cloudUserToken, cloudDestRoot } = opts
+    const { courseName, assignment, destRoot, term, conflictStrategy = 'skip', options, cloudUserToken, cloudDestRoot, namingTemplate } = opts
     const base = destRoot || mkdtempSync(join(tmpdir(), 'sjtu-canvas-assign-'))
-    const cPath = canvasCoursePath(courseName, term)
     const assignDirName = sanitizeFsName(assignment.name)
-    const outDir = join(base, 'Canvas课程', cPath, 'assignments', assignDirName)
+    const folderSegs = resolveArchiveFolderSegments(namingTemplate, {
+      term,
+      course: courseName,
+      category: '课程作业',
+      subDir: assignDirName,
+      platform: 'Canvas课程'
+    })
+    const outDir = join(base, ...folderSegs)
 
     const exportMd = options?.exportMarkdown ?? true
     const dlAtt = options?.downloadAttachments ?? true
     const dlSub = options?.downloadSubmissions ?? true
 
     mkdirSync(outDir, { recursive: true })
+    const failures: string[] = []
 
     // 1. 编译并保存《作业说明与评语.md》
     if (exportMd) {
@@ -383,7 +402,9 @@ export async function downloadAssignmentArchive(
         onProgress?.(`下载题目附件 (${i + 1}/${assignment.teacherAttachments.length}): ${att.name}`)
         const dest = join(attDir, att.name)
         await downloadSingleFile(ses, att.url, dest, conflictStrategy).catch(e => {
+          const msg = e instanceof Error ? e.message : String(e)
           console.warn(`[assignment] 附件 ${att.name} 下载异常:`, e)
+          failures.push(`题目附件 ${att.name} 下载失败: ${msg}`)
         })
       }
     }
@@ -397,24 +418,38 @@ export async function downloadAssignmentArchive(
         onProgress?.(`下载提交原件 (${i + 1}/${assignment.submissionFiles.length}): ${sub.name}`)
         const dest = join(subDir, sub.name)
         await downloadSingleFile(ses, sub.url, dest, conflictStrategy).catch(e => {
+          const msg = e instanceof Error ? e.message : String(e)
           console.warn(`[assignment] 提交原件 ${sub.name} 下载异常:`, e)
+          failures.push(`提交原件 ${sub.name} 下载失败: ${msg}`)
         })
       }
     }
 
-    // 4. 若传入 cloudUserToken，同步上传作业归档至交大云盘
+    // 4. 若传入 cloudUserToken，同步转存作业归档至交大云盘
+    let cloudPath: string | undefined
     if (cloudUserToken) {
       try {
         const { uploadLocalFileToCloud } = await import('../cloudpan')
-        const remoteCoursePath = canvasCoursePath(courseName, term)
-        const rootPrefix = cloudDestRoot ? `${cloudDestRoot.replace(/^\/+|\/+$/g, '')}/` : ''
-        const remoteAssignDir = `${rootPrefix}Canvas课程/${remoteCoursePath}/assignments/${assignDirName}`
+        const remoteAssignDir = buildCloudRemoteSegments(cloudDestRoot, folderSegs, 'SJTU Canvas课程').join('/')
+        cloudPath = remoteAssignDir
+
+        const uploadChecked = async (label: string, localFile: string, remoteFile: string): Promise<void> => {
+          try {
+            await uploadLocalFileToCloud(cloudUserToken, localFile, remoteFile, conflictStrategy)
+          } catch (upErr) {
+            if (upErr instanceof Error && upErr.name === 'FileExistsError' && conflictStrategy === 'skip') {
+              return
+            }
+            const msg = upErr instanceof Error ? upErr.message : String(upErr)
+            failures.push(`${label} 云盘上传失败: ${msg}`)
+          }
+        }
 
         if (exportMd) {
           const mdPath = join(outDir, '作业说明与评语.md')
           if (existsSync(mdPath)) {
-            onProgress?.(`上传说明文档至云盘: ${assignment.name}`)
-            await uploadLocalFileToCloud(cloudUserToken, mdPath, `${remoteAssignDir}/作业说明与评语.md`, conflictStrategy)
+            onProgress?.(`转存说明文档到云盘: ${assignment.name}`)
+            await uploadChecked('作业说明与评语.md', mdPath, `${remoteAssignDir}/作业说明与评语.md`)
           }
         }
 
@@ -425,8 +460,8 @@ export async function downloadAssignmentArchive(
               const att = assignment.teacherAttachments[i]
               const dest = join(attDir, att.name)
               if (existsSync(dest)) {
-                onProgress?.(`上传题目附件至云盘 (${i + 1}/${assignment.teacherAttachments.length}): ${att.name}`)
-                await uploadLocalFileToCloud(cloudUserToken, dest, `${remoteAssignDir}/attachments/${att.name}`, conflictStrategy)
+                onProgress?.(`转存题目附件到云盘 (${i + 1}/${assignment.teacherAttachments.length}): ${att.name}`)
+                await uploadChecked(att.name, dest, `${remoteAssignDir}/attachments/${att.name}`)
               }
             }
           }
@@ -439,26 +474,38 @@ export async function downloadAssignmentArchive(
               const sub = assignment.submissionFiles[i]
               const dest = join(subDir, sub.name)
               if (existsSync(dest)) {
-                onProgress?.(`上传提交原件至云盘 (${i + 1}/${assignment.submissionFiles.length}): ${sub.name}`)
-                await uploadLocalFileToCloud(cloudUserToken, dest, `${remoteAssignDir}/submissions/${sub.name}`, conflictStrategy)
+                onProgress?.(`转存提交原件到云盘 (${i + 1}/${assignment.submissionFiles.length}): ${sub.name}`)
+                await uploadChecked(sub.name, dest, `${remoteAssignDir}/submissions/${sub.name}`)
               }
             }
           }
         }
       } catch (cloudErr) {
-        console.warn(`[assignment] 上传至交大云盘异常:`, cloudErr)
+        const msg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr)
+        console.warn(`[assignment] 转存至交大云盘异常:`, cloudErr)
+        failures.push(`转存至交大云盘异常: ${msg}`)
       }
     }
 
-    // 仅云盘上传模式下清理本地临时目录
-    if (!destRoot && cloudUserToken && existsSync(outDir)) {
+    // 仅云盘转存模式下清理本地临时目录
+    const cloudOnly = !destRoot && !!cloudUserToken
+    if (cloudOnly && existsSync(outDir)) {
       try {
         const { rmSync } = await import('node:fs')
         rmSync(base, { recursive: true, force: true })
       } catch {}
     }
 
-    return { ok: true, path: outDir }
+    if (failures.length > 0) {
+      return {
+        ok: false,
+        path: cloudOnly ? undefined : outDir,
+        cloudPath,
+        error: failures.slice(0, 3).join('；') + (failures.length > 3 ? `（共 ${failures.length} 项失败）` : '')
+      }
+    }
+
+    return { ok: true, path: cloudOnly ? undefined : outDir, cloudPath }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     return { ok: false, error: msg }

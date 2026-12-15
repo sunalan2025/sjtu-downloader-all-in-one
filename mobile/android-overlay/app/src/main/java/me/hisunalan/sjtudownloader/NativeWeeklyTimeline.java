@@ -52,7 +52,11 @@ final class NativeWeeklyTimeline {
                     int[] colors=ScheduleColors.widgetPaint(context,block.item,now);
                     card.setTextViewText(R.id.week_native_card,SchedulePresentation.caption(block.item,now));
                     card.setTextColor(R.id.week_native_card,colors[1]);
-                    card.setColorStateList(R.id.week_native_card,"setBackgroundTintList",ColorStateList.valueOf(colors[0]));
+                    if(android.os.Build.VERSION.SDK_INT>=31){
+                        card.setColorStateList(R.id.week_native_card,"setBackgroundTintList",ColorStateList.valueOf(colors[0]));
+                    }else{
+                        card.setInt(R.id.week_native_card,"setBackgroundColor",colors[0]);
+                    }
                     card.setContentDescription(R.id.week_native_card,SchedulePresentation.caption(block.item,now));
                 }
                 row.addView(R.id.week_native_event_row,card);

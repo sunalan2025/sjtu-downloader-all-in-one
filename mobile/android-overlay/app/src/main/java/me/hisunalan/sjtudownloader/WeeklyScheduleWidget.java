@@ -199,7 +199,9 @@ public final class WeeklyScheduleWidget extends AppWidgetProvider {
             R.layout.weekly_schedule_widget);
         view.setInt(R.id.week_widget_root,"setBackgroundResource",AppAppearance.isDark(context)
             ? R.drawable.material_widget_surface_dark:R.drawable.material_widget_surface_light);
-        view.setColorStateList(R.id.week_widget_root,"setBackgroundTintList",ColorStateList.valueOf(AppAppearance.color(context,"surfaceContainer")));
+        if(Build.VERSION.SDK_INT>=31){
+            view.setColorStateList(R.id.week_widget_root,"setBackgroundTintList",ColorStateList.valueOf(AppAppearance.color(context,"surfaceContainer")));
+        }
         view.setTextColor(R.id.week_legend,AppAppearance.color(context,"onSurfaceVariant"));
         view.setTextColor(R.id.week_scroll_hint,AppAppearance.color(context,"onSurfaceVariant"));
         view.setTextColor(R.id.week_range,AppAppearance.color(context,"onSurface"));

@@ -3,7 +3,7 @@ import { Spinner } from '../../components/Spinner'
 import type { DownloadMode } from '@shared/types'
 import { type VideoPerspective } from '../../components/FloatingCommandIsland'
 import { NetdiskCourseItem, NetdiskNavState, NetdiskCategoryItem, NetdiskFileItem } from './model'
-import { useCategoryViewLogic, getTermTriState, toggleTermCourses, CategoryLevelHeader } from './shared'
+import { useCategoryViewLogic, getTermTriState, toggleTermCourses } from './shared'
 import { CourseSelectionSurface, selectableCourses, selectableCategories, selectableFiles } from './Selection'
 
 // ─────────────────────────────────────────────────────────────
@@ -28,8 +28,8 @@ export function CourseCard({ course, onNavigate }: { course: NetdiskCourseItem; 
       onMouseEnter={() => {
         c.onHover?.()
       }}
-      className={`group relative flex flex-col items-center justify-start rounded-xl p-2.5 transition-all duration-150 cursor-pointer select-none ${
-        isSelected ? 'bg-accent/15 ring-1 ring-accent/40 shadow-xs' : 'hover:bg-surface-2/70 active:bg-surface-3/50'
+      className={`drive-card group cursor-pointer select-none ${
+        isSelected ? 'bg-accent/10 ring-1 ring-inset ring-accent/30' : ''
       }`}
       title={`${c.name} · 单击切换全课勾选 · 双击进入查看`}
     >
@@ -49,24 +49,22 @@ export function CourseCard({ course, onNavigate }: { course: NetdiskCourseItem; 
       </div>
 
       {/* 居中 macOS 风格大文件夹 (64px) */}
-      <div className="my-1 flex h-16 w-16 items-center justify-center transition-transform duration-150 group-hover:scale-105 shrink-0">
+      <div className="flex h-16 w-16 items-center justify-center transition-transform duration-150 group-hover:scale-105 shrink-0">
         <MacOSFolderIcon size={64} />
       </div>
 
-      {/* 居中标题与副标 (严格顶部对齐与固定基线) */}
-      <div className="w-full flex flex-col items-center text-center mt-1.5">
-        <h3
-          className={`text-xs font-medium line-clamp-2 break-all leading-snug w-full px-1 h-9 flex items-start justify-center ${
-            isSelected ? 'text-accent font-semibold' : 'text-text-1'
-          }`}
-          title={c.name}
-        >
-          {c.name}
-        </h3>
-        <div className="mt-0.5 text-2xs text-text-4 truncate w-full px-1 font-sans tabular-nums h-4 flex items-center justify-center">
-          {c.teacher ? (c.itemCount > 0 ? `${c.teacher} · ${c.itemCount} 项` : c.teacher) : c.itemCount > 0 ? `${c.itemCount} 项` : ''}
-        </div>
-      </div>
+      {/* 居中标题与副标 (对齐云盘 drive-card 字体与基线) */}
+      <span
+        className={`w-full line-clamp-2 min-h-10 break-all text-center text-sm font-medium ${
+          isSelected ? 'text-accent font-semibold' : 'text-text-1'
+        }`}
+        title={c.name}
+      >
+        {c.name}
+      </span>
+      <span className="w-full truncate text-center text-xs text-text-3 font-sans tabular-nums">
+        {c.teacher ? (c.itemCount > 0 ? `${c.teacher} · ${c.itemCount} 项` : c.teacher) : c.itemCount > 0 ? `${c.itemCount} 项` : '课程文件夹'}
+      </span>
     </div>
   )
 }
@@ -105,12 +103,6 @@ export function GridView({
   const {
     isSelected,
     termGroups,
-    isVideoCat,
-    activePerspective,
-    handleFilterPerspectiveChange,
-    totalCount,
-    teacherCount,
-    pptCount,
     displayedItems,
     handleSingleDownload,
     actionLabels
@@ -151,7 +143,6 @@ export function GridView({
                       >
                         <TriCheckbox state={termState} size="sm" />
                       </span>
-                      <span className="text-sm">📅</span>
                       <h3 className="text-xs font-bold text-text-1">{group.term}</h3>
                       <span className="rounded-full bg-accent/10 px-2 py-0.5 text-2xs font-semibold text-accent">
                         {group.items.length} 门课程
@@ -167,7 +158,7 @@ export function GridView({
                       </button>
                     </div>
                   </div>
-                  <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-3.5">
+                  <div className="drive-grid">
                     {group.items.map(c => (
                       <CourseCard key={c.id} course={c} onNavigate={onNavigate} />
                     ))}
@@ -177,7 +168,7 @@ export function GridView({
             })}
           </div>
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-3.5">
+          <div className="drive-grid">
             {courses.map(c => (
               <CourseCard key={c.id} course={c} onNavigate={onNavigate} />
             ))}
@@ -187,120 +178,101 @@ export function GridView({
     )
   }
 
-  // 课程级目录：展示课程下二级分类文件夹网格（已彻底移除专属操作白板）
+  // 课程级目录：直接展示二级分类文件夹网格（完全对齐交大云盘，彻底去除重复头卡片）
   if (navState.level === 'course' || !currentCategory) {
     return (
       <CourseSelectionSurface label="课程分类网格" items={selectableCategories(currentCourse.categories)}
         onOpen={id => onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: id })}
         className={`h-full overflow-y-auto px-2 py-1.5 ${isSelected ? 'pb-28' : 'pb-4'}`}>
-        <div className="mb-4 flex items-center justify-between rounded-xl border border-bd bg-surface-1 p-3">
-          <div className="flex items-center gap-3">
-            <span
-              role="checkbox"
-              aria-checked={currentCourse.state === 'all'}
-              tabIndex={0}
-              onClick={() => currentCourse.onToggle()}
-              className="cursor-pointer"
-            >
-              <TriCheckbox state={currentCourse.state} size="sm" />
-            </span>
-            <div>
-              <h2 className="text-sm font-bold text-text-1">{currentCourse.name}</h2>
-              <div className="text-xs text-text-3">
-                {currentCourse.teacher ? `${currentCourse.teacher} · ` : ''}
-                {currentCourse.term || ''}
-                {!currentCourse.isLoading && currentCourse.itemCount > 0 ? ` · 共 ${currentCourse.itemCount} 项资源` : ''}
-              </div>
-            </div>
+        {currentCourse.categories.length === 0 ? (
+          <div className="py-12 text-center text-xs text-text-3 flex items-center justify-center gap-2">
+            {currentCourse.isLoading ? (
+              <>
+                <Spinner size={14} />
+                <span>{currentCourse.loadingMessage || '正在扫描内容…'}</span>
+              </>
+            ) : (
+              <span>该课程下暂无资源目录</span>
+            )}
           </div>
-          {currentCourse.isLoading && (
-            <div className="flex items-center gap-2 text-xs text-text-2">
-              <Spinner size={14} />
-              <span>{currentCourse.loadingMessage || '正在扫描内容…'}</span>
-            </div>
-          )}
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-3.5 pb-6">
-          {currentCourse.categories.map(cat => {
-            const isCatSelected = cat.state !== 'none'
-            return (
-              <div
-                key={cat.id}
-                data-selection-id={cat.id}
-                tabIndex={-1}
-                onClick={() => cat.onToggle()}
-                onDoubleClick={e => {
-                  e.stopPropagation()
-                  cat.onEnter?.()
-                  onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: cat.id })
-                }}
-                className={`group relative flex flex-col items-center justify-start rounded-xl p-2.5 transition-all duration-150 cursor-pointer select-none ${
-                  isCatSelected ? 'bg-accent/15 ring-1 ring-accent/40 shadow-xs' : 'hover:bg-surface-2/70 active:bg-surface-3/50'
-                }`}
-                title={`${cat.name} · 单击切换整章勾选 · 双击进入查看`}
-              >
-                {/* macOS 风格圆圈复选框 (左上角) */}
+        ) : (
+          <div className="drive-grid pb-6">
+            {currentCourse.categories.map(cat => {
+              const isCatSelected = cat.state !== 'none'
+              return (
                 <div
-                  data-selection-ignore className="absolute top-2 left-2 z-10"
-                  onClick={e => {
+                  key={cat.id}
+                  data-selection-id={cat.id}
+                  tabIndex={-1}
+                  onClick={() => cat.onToggle()}
+                  onDoubleClick={e => {
                     e.stopPropagation()
-                    cat.onToggle()
+                    cat.onEnter?.()
+                    onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: cat.id })
                   }}
+                  className={`drive-card group cursor-pointer select-none ${
+                    isCatSelected ? 'bg-accent/10 ring-1 ring-inset ring-accent/30' : ''
+                  }`}
+                  title={`${cat.name} · 单击切换整章勾选 · 双击进入查看`}
                 >
-                  <MacOSCircleCheckbox
-                    state={cat.state}
-                    size="sm"
-                    className={isCatSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}
-                  />
-                </div>
+                  {/* macOS 风格圆圈复选框 (左上角) */}
+                  <div
+                    data-selection-ignore className="absolute top-2 left-2 z-10"
+                    onClick={e => {
+                      e.stopPropagation()
+                      cat.onToggle()
+                    }}
+                  >
+                    <MacOSCircleCheckbox
+                      state={cat.state}
+                      size="sm"
+                      className={isCatSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}
+                    />
+                  </div>
 
-                {/* 居中大文件夹图标 (64px) */}
-                <div className="my-1 flex h-16 w-16 items-center justify-center transition-transform duration-150 group-hover:scale-105 shrink-0">
-                  <MacOSFolderIcon size={64} />
-                </div>
+                  {/* 居中大文件夹图标 (64px) */}
+                  <div className="flex h-16 w-16 items-center justify-center transition-transform duration-150 group-hover:scale-105 shrink-0">
+                    <MacOSFolderIcon size={64} />
+                  </div>
 
-                {/* 居中标题与副标 (严格顶部对齐与固定基线) */}
-                <div className="w-full flex flex-col items-center text-center mt-1.5">
-                  <h4
-                    className={`text-xs font-medium line-clamp-2 break-all leading-snug w-full px-1 h-9 flex items-start justify-center ${
+                  {/* 居中标题与副标 */}
+                  <span
+                    className={`w-full line-clamp-2 min-h-10 break-all text-center text-sm font-medium ${
                       isCatSelected ? 'text-accent font-semibold' : 'text-text-1'
                     }`}
                   >
                     {cat.name}
-                  </h4>
-                  <div className="mt-0.5 text-2xs text-text-4 truncate w-full px-1 font-sans tabular-nums h-4 flex items-center justify-center">
+                  </span>
+                  <span className="w-full truncate text-center text-xs text-text-3 font-sans tabular-nums">
                     {cat.items.length} {cat.itemUnit || (cat.chipKey === 'videos' ? '讲视频' : cat.chipKey === 'assignments' ? '项作业' : '个文件')}
-                  </div>
+                  </span>
                 </div>
-              </div>
-            )
-          })}
-        </div>
+              )
+            })}
+          </div>
+        )}
       </CourseSelectionSurface>
     )
   }
 
-  // 三级分类目录：展示具体文件/视频流（顶部内嵌视角筛选器，支持单文件悬停极速下载）
+  // 三级分类目录：对齐云盘 drive-grid / drive-card
   return (
     <CourseSelectionSurface label="课件网格" items={selectableFiles(displayedItems)}
       onOpen={id => { const item = displayedItems.find(item => item.id === id); if (item) onInspectFile?.(item) }}
       className={`h-full overflow-y-auto px-2 py-1.5 ${isSelected ? 'pb-28' : 'pb-4'}`}>
-      <CategoryLevelHeader
-        category={currentCategory}
-        displayedCount={displayedItems.length}
-        isVideoCategory={isVideoCat}
-        perspective={activePerspective}
-        totalCount={totalCount}
-        teacherCount={teacherCount}
-        pptCount={pptCount}
-        onPerspectiveChange={handleFilterPerspectiveChange}
-      />
-
       {displayedItems.length === 0 ? (
-        <div className="py-12 text-center text-xs text-text-3">{currentCategory.emptyMessage || '该分类下暂无资源'}</div>
+        <div className="py-12 text-center text-xs text-text-3 flex items-center justify-center gap-2">
+          {currentCategory.isLoading ? (
+            <>
+              <Spinner size={14} />
+              <span>{currentCategory.loadingMessage || '正在加载文件…'}</span>
+            </>
+          ) : (
+            <span>{currentCategory.emptyMessage || '该分类下暂无资源'}</span>
+          )}
+        </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 2xl:grid-cols-10 gap-3 pb-6 select-none p-1">
+        <div className="drive-grid pb-6 select-none">
           {displayedItems.map(item => (
             <div
               key={item.id}
@@ -310,11 +282,11 @@ export function GridView({
                 if (item.disabled) return
                 item.onToggle()
               }}
-              className={`group relative flex flex-col items-center justify-start rounded-xl p-2.5 transition-all duration-150 select-none ${
+              className={`drive-card group select-none ${
                 item.disabled
-                  ? 'opacity-50 cursor-not-allowed'
+                  ? 'opacity-50 cursor-not-allowed hover:bg-transparent'
                   : 'cursor-pointer ' +
-                    (item.selected ? 'bg-accent/15 ring-1 ring-accent/40 shadow-xs' : 'hover:bg-surface-2/70 active:bg-surface-3/50')
+                    (item.selected ? 'bg-accent/10 ring-1 ring-inset ring-accent/30' : '')
               }`}
               title={
                 item.disabled
@@ -382,38 +354,36 @@ export function GridView({
                 </button>
               )}
 
-              {/* 居中大文档图标 (58px) */}
-              <div className="my-1 flex h-16 w-16 items-center justify-center transition-transform duration-150 group-hover:scale-105 shrink-0">
-                <MacOSDocumentIcon filename={item.name} type={item.type} size={58} />
+              {/* 居中大文档图标 (64px) */}
+              <div className="flex h-16 w-16 items-center justify-center transition-transform duration-150 group-hover:scale-105 shrink-0">
+                <MacOSDocumentIcon filename={item.name} type={item.type} size={64} />
               </div>
 
-              {/* 居中文件名与副标 (严格顶部对齐与固定基线) */}
-              <div className="w-full flex flex-col items-center text-center mt-1.5">
-                <span
-                  className={`text-xs font-medium line-clamp-2 break-all leading-snug w-full px-1 h-9 flex items-start justify-center ${
-                    item.disabled ? 'text-text-3' : item.selected ? 'text-accent font-semibold' : 'text-text-1'
-                  }`}
-                  title={item.name}
-                >
-                  {item.name}
-                </span>
-                {item.assignmentMeta ? (
-                  <div className="mt-0.5 text-2xs flex flex-col items-center justify-center w-full px-0.5 font-sans tabular-nums leading-tight">
-                    <span className={`truncate max-w-full font-medium ${item.assignmentMeta.hasSubmission ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
-                      {item.assignmentMeta.hasSubmission
-                        ? (item.assignmentMeta.submissionScore !== undefined ? `已提交 · ${item.assignmentMeta.submissionScore}分` : '已提交待批改')
-                        : '未提交'}
-                    </span>
-                    <span className="text-text-4 truncate max-w-full text-[10px] mt-0.5 scale-95">
-                      {item.assignmentMeta.submissionFileCount}原件 · {item.assignmentMeta.teacherAttachmentCount}附件
-                    </span>
-                  </div>
-                ) : (
-                  <span className="mt-0.5 text-2xs text-text-4 truncate w-full px-1 font-sans tabular-nums h-4 flex items-center justify-center">
-                    {item.disabledReason || (item.size ? formatBytes(item.size) : item.date || '文件')}
+              {/* 居中文件名与副标 (对齐云盘 drive-card) */}
+              <span
+                className={`w-full line-clamp-2 min-h-10 break-all text-center text-sm font-medium ${
+                  item.disabled ? 'text-text-3' : item.selected ? 'text-accent font-semibold' : 'text-text-1'
+                }`}
+                title={item.name}
+              >
+                {item.name}
+              </span>
+              {item.assignmentMeta ? (
+                <div className="text-xs flex flex-col items-center justify-center w-full font-sans tabular-nums leading-tight">
+                  <span className={`truncate max-w-full font-medium ${item.assignmentMeta.hasSubmission ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                    {item.assignmentMeta.hasSubmission
+                      ? (item.assignmentMeta.submissionScore !== undefined ? `已提交 · ${item.assignmentMeta.submissionScore}分` : '已提交待批改')
+                      : '未提交'}
                   </span>
-                )}
-              </div>
+                  <span className="text-text-3 truncate max-w-full text-[11px] mt-0.5">
+                    {item.assignmentMeta.submissionFileCount}原件 · {item.assignmentMeta.teacherAttachmentCount}附件
+                  </span>
+                </div>
+              ) : (
+                <span className="w-full truncate text-center text-xs text-text-3 font-sans tabular-nums">
+                  {item.disabledReason || (item.size ? formatBytes(item.size) : item.date || '文件')}
+                </span>
+              )}
 
               {item.renderExtra && (
                 <div data-selection-ignore className="mt-1 w-full" onClick={e => e.stopPropagation()}>

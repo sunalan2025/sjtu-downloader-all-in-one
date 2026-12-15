@@ -6,6 +6,7 @@ import {
   validateUserToken,
   getSpaceInfo,
   listDirectoryContents,
+  searchCloudGlobal,
   createDirectory,
   deleteCloudItem,
   renameCloudItem,
@@ -98,6 +99,17 @@ export function registerCloudPanHandlers(): void {
       return { ok: true, data }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : '获取目录列表失败' }
+    }
+  })
+
+  handle('cloudpan:search-global', async (_e, keyword: string, limit = 20) => {
+    const userToken = getCachedUserToken()
+    if (!userToken) return { ok: false, error: '未登录云盘' }
+    try {
+      const data = await searchCloudGlobal(userToken, keyword, limit)
+      return { ok: true, data }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '云盘搜索失败' }
     }
   })
 

@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron'
 import type Electron from 'electron'
 import { CANVAS_BASE_URL } from '../../shared/types'
 import { snapshotSjtuSessionCookies } from '../auth'
+import { sessionRequest } from './safe-fetch'
 
 let ses: Electron.Session | null = null
 
@@ -28,21 +29,19 @@ export function invalidateCanvasLogin(): void {
 
 /** 轻量探测当前 persist:sjtu 是否已持有可直接访问 Canvas API 的有效会话 Cookie */
 export async function isCanvasSessionValid(session: Electron.Session): Promise<boolean> {
-  if (!session || typeof session.fetch !== 'function') return false
+  if (!session) return false
   try {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 3000)
-    try {
-      const resp = await session.fetch(`${CANVAS_BASE_URL}/api/v1/users/self`, {
+    const resp = await sessionRequest(
+      session,
+      `${CANVAS_BASE_URL}/api/v1/users/self`,
+      {
         method: 'GET',
         redirect: 'manual',
-        signal: controller.signal,
         headers: { Accept: 'application/json' }
-      })
-      return resp.ok
-    } finally {
-      clearTimeout(timer)
-    }
+      },
+      4000
+    )
+    return resp.ok
   } catch {
     return false
   }

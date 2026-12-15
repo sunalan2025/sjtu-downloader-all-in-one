@@ -38,6 +38,12 @@ jobs:
         working-directory: website
         run: npm ci
 
+      - name: Sync latest release metadata
+        working-directory: website
+        run: npm run sync-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Verify download metadata and platform selection
         working-directory: website
         run: npm test

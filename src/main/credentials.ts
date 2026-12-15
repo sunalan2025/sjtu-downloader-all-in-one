@@ -7,10 +7,14 @@ import type { StoredCredential, MaskedCredential } from '../shared/types'
 // AES-256-GCM 兜底高熵独立秘钥管理（当运行环境无 safeStorage 时使用）
 let _cachedFallbackKey: Buffer | null = null
 let memoryWorkerTokenCache: string | null = null
+let memoryAiKeyCache: string | null = null
+let memoryQoderPatMapCache: Record<string, string> | null = null
 
 export function _resetFallbackKeyForTesting(): void {
   _cachedFallbackKey = null
   memoryWorkerTokenCache = null
+  memoryAiKeyCache = null
+  memoryQoderPatMapCache = null
 }
 
 function getFallbackKey(): Buffer {
@@ -239,6 +243,20 @@ export async function clearAllCredentials(): Promise<{ ok: boolean; error?: stri
       unlinkSync(workerTokenPath)
     }
     memoryWorkerTokenCache = ''
+    const aiKeyPath = getAiKeyFilePath()
+    if (existsSync(aiKeyPath)) {
+      unlinkSync(aiKeyPath)
+    }
+    memoryAiKeyCache = ''
+    const qoderPatPath = getLegacyQoderPatFilePath()
+    if (existsSync(qoderPatPath)) {
+      unlinkSync(qoderPatPath)
+    }
+    const qoderPatMapPath = getQoderPatMapFilePath()
+    if (existsSync(qoderPatMapPath)) {
+      unlinkSync(qoderPatMapPath)
+    }
+    memoryQoderPatMapCache = {}
     return { ok: true }
   } catch (err: unknown) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to clear credentials' }
@@ -249,14 +267,90 @@ function getWorkerTokenFilePath(): string {
   return join(app.getPath('userData'), 'credentials', 'worker.enc.json')
 }
 
+function getAiKeyFilePath(): string {
+  return join(app.getPath('userData'), 'credentials', 'ai.enc.json')
+}
+
+function getLegacyQoderPatFilePath(): string {
+  return join(app.getPath('userData'), 'credentials', 'qoder-pat.enc.json')
+}
+
+function getQoderPatMapFilePath(): string {
+  return join(app.getPath('userData'), 'credentials', 'qoder-pats.enc.json')
+}
+
+interface StoredQoderPatMapRecord {
+  version: 1
+  entries: Record<string, { encryptedToken: string; updatedAt: number }>
+}
+
+function normalizeQoderAccountKey(accountKey?: string | null): string {
+  return (accountKey || '').trim().toLowerCase()
+}
+
+function loadQoderPatMapRaw(): Record<string, string> {
+  if (memoryQoderPatMapCache !== null) return memoryQoderPatMapCache
+  const map: Record<string, string> = {}
+  const filePath = getQoderPatMapFilePath()
+  if (existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<StoredQoderPatMapRecord>
+      if (parsed && parsed.entries && typeof parsed.entries === 'object') {
+        for (const [k, rec] of Object.entries(parsed.entries)) {
+          if (rec && typeof rec.encryptedToken === 'string' && rec.encryptedToken.trim()) {
+            try {
+              const plain = decryptSecret(rec.encryptedToken)
+              if (plain.trim()) map[k] = plain.trim()
+            } catch {
+              /* skip corrupted entry */
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[credentials] failed to parse qoder-pats map:', e)
+    }
+  }
+  memoryQoderPatMapCache = map
+  return map
+}
+
+function persistQoderPatMap(map: Record<string, string>): void {
+  const filePath = getQoderPatMapFilePath()
+  const entries: Record<string, { encryptedToken: string; updatedAt: number }> = {}
+  const now = Date.now()
+  for (const [k, plain] of Object.entries(map)) {
+    if (plain.trim()) {
+      entries[k] = { encryptedToken: encryptSecret(plain.trim()), updatedAt: now }
+    }
+  }
+  if (Object.keys(entries).length === 0) {
+    if (existsSync(filePath)) {
+      try { unlinkSync(filePath) } catch { /* ignore */ }
+    }
+    memoryQoderPatMapCache = {}
+    return
+  }
+  const dir = dirname(filePath)
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  const record: StoredQoderPatMapRecord = { version: 1, entries }
+  const tmpPath = `${filePath}.${randomBytes(4).toString('hex')}.tmp`
+  writeFileSync(tmpPath, JSON.stringify(record, null, 2), { encoding: 'utf8', mode: 0o600 })
+  renameSync(tmpPath, filePath)
+  memoryQoderPatMapCache = { ...map }
+}
+
 interface StoredWorkerTokenRecord {
   encryptedToken: string
   updatedAt: number
 }
 
-export async function saveWorkerAuthToken(token: string): Promise<void> {
+async function saveEncryptedTokenFile(
+  filePath: string,
+  setCache: (v: string) => void,
+  token: string
+): Promise<void> {
   const trimmed = typeof token === 'string' ? token.trim() : ''
-  const filePath = getWorkerTokenFilePath()
   const dir = dirname(filePath)
 
   if (!trimmed) {
@@ -267,7 +361,7 @@ export async function saveWorkerAuthToken(token: string): Promise<void> {
         /* ignore */
       }
     }
-    memoryWorkerTokenCache = ''
+    setCache('')
     return
   }
 
@@ -284,17 +378,21 @@ export async function saveWorkerAuthToken(token: string): Promise<void> {
   const tmpPath = filePath + '.tmp'
   writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf8')
   renameSync(tmpPath, filePath)
-  memoryWorkerTokenCache = trimmed
+  setCache(trimmed)
 }
 
-export async function getWorkerAuthToken(): Promise<string> {
-  if (memoryWorkerTokenCache !== null) {
-    return memoryWorkerTokenCache
+async function loadEncryptedTokenFile(
+  filePath: string,
+  getCache: () => string | null,
+  setCache: (v: string) => void
+): Promise<string> {
+  const cached = getCache()
+  if (cached !== null) {
+    return cached
   }
 
-  const filePath = getWorkerTokenFilePath()
   if (!existsSync(filePath)) {
-    memoryWorkerTokenCache = ''
+    setCache('')
     return ''
   }
 
@@ -303,14 +401,170 @@ export async function getWorkerAuthToken(): Promise<string> {
     const parsed = JSON.parse(raw) as Partial<StoredWorkerTokenRecord>
     if (parsed && typeof parsed.encryptedToken === 'string' && parsed.encryptedToken.trim()) {
       const decrypted = decryptSecret(parsed.encryptedToken)
-      memoryWorkerTokenCache = decrypted
+      setCache(decrypted)
       return decrypted
     }
   } catch (e) {
-    console.error('[credentials] failed to parse or decrypt worker token file:', e)
+    console.error('[credentials] failed to parse or decrypt token file:', e)
   }
 
-  memoryWorkerTokenCache = ''
+  setCache('')
+  return ''
+}
+
+export async function saveWorkerAuthToken(token: string): Promise<void> {
+  await saveEncryptedTokenFile(getWorkerTokenFilePath(), v => { memoryWorkerTokenCache = v }, token)
+}
+
+export async function getWorkerAuthToken(): Promise<string> {
+  return loadEncryptedTokenFile(
+    getWorkerTokenFilePath(),
+    () => memoryWorkerTokenCache,
+    v => { memoryWorkerTokenCache = v }
+  )
+}
+
+const AI_KEY_ORIGIN_MISMATCH_PREFIX = '__SJTU_ORIGIN_BIND__'
+
+export interface StoredAiKeyEnvelope {
+  v: 1
+  apiKey: string
+  boundOrigin: string
+}
+
+export function normalizeAiKeyOrigin(endpointUrl?: string): string {
+  const raw = (endpointUrl || '').trim()
+  if (!raw) return ''
+  try {
+    const u = new URL(raw)
+    if (u.protocol === 'https:' || u.protocol === 'http:') {
+      return u.origin
+    }
+    return ''
+  } catch {
+    return ''
+  }
+}
+
+function parseStoredAiKey(raw: string): { apiKey: string; boundOrigin: string; legacy: boolean } {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return { apiKey: '', boundOrigin: '', legacy: false }
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<StoredAiKeyEnvelope> & { marker?: string }
+      if (typeof parsed.apiKey === 'string') {
+        return {
+          apiKey: parsed.apiKey.trim(),
+          boundOrigin: typeof parsed.boundOrigin === 'string' ? normalizeAiKeyOrigin(parsed.boundOrigin) : '',
+          legacy: false
+        }
+      }
+    } catch {
+      /* treat malformed JSON as legacy opaque key */
+    }
+  }
+  return { apiKey: trimmed, boundOrigin: '', legacy: true }
+}
+
+export async function saveAiApiKey(apiKey: string, endpointUrl?: string): Promise<void> {
+  const trimmedKey = apiKey.trim()
+  if (!trimmedKey) {
+    await saveEncryptedTokenFile(getAiKeyFilePath(), v => { memoryAiKeyCache = v }, '')
+    return
+  }
+  const envelope: StoredAiKeyEnvelope = {
+    v: 1,
+    apiKey: trimmedKey,
+    boundOrigin: normalizeAiKeyOrigin(endpointUrl)
+  }
+  await saveEncryptedTokenFile(
+    getAiKeyFilePath(),
+    v => { memoryAiKeyCache = v },
+    `${AI_KEY_ORIGIN_MISMATCH_PREFIX ? '' : ''}${JSON.stringify(envelope)}`
+  )
+}
+
+export async function getAiApiKey(): Promise<string> {
+  const raw = await loadEncryptedTokenFile(
+    getAiKeyFilePath(),
+    () => memoryAiKeyCache,
+    v => { memoryAiKeyCache = v }
+  )
+  return parseStoredAiKey(raw).apiKey
+}
+
+export async function getAiApiKeyForEndpoint(
+  endpointUrl?: string
+): Promise<{ apiKey: string; boundOrigin: string; originMismatch: boolean }> {
+  const raw = await loadEncryptedTokenFile(
+    getAiKeyFilePath(),
+    () => memoryAiKeyCache,
+    v => { memoryAiKeyCache = v }
+  )
+  const parsed = parseStoredAiKey(raw)
+  if (!parsed.apiKey) {
+    return { apiKey: '', boundOrigin: '', originMismatch: false }
+  }
+  const targetOrigin = normalizeAiKeyOrigin(endpointUrl)
+  if (!parsed.boundOrigin || (targetOrigin && parsed.boundOrigin !== targetOrigin)) {
+    return { apiKey: '', boundOrigin: parsed.boundOrigin, originMismatch: true }
+  }
+  if (!targetOrigin && parsed.boundOrigin) {
+    return { apiKey: '', boundOrigin: parsed.boundOrigin, originMismatch: true }
+  }
+  return { apiKey: parsed.apiKey, boundOrigin: parsed.boundOrigin, originMismatch: false }
+}
+
+export async function getAiApiKeyStatus(
+  endpointUrl?: string
+): Promise<{ hasKey: boolean; boundOrigin?: string; originMismatch?: boolean }> {
+  const res = await getAiApiKeyForEndpoint(endpointUrl)
+  return {
+    hasKey: Boolean(res.apiKey),
+    ...(res.boundOrigin ? { boundOrigin: res.boundOrigin } : {}),
+    ...(res.originMismatch ? { originMismatch: true } : {})
+  }
+}
+
+export async function saveQoderPat(pat: string, accountKey?: string | null): Promise<void> {
+  const key = normalizeQoderAccountKey(accountKey) || '_default'
+  const map = { ...loadQoderPatMapRaw() }
+  const trimmed = typeof pat === 'string' ? pat.trim() : ''
+  if (!trimmed) {
+    delete map[key]
+  } else {
+    map[key] = trimmed
+  }
+  persistQoderPatMap(map)
+  // 清理已迁移的旧版单文件，避免多账号串用
+  const legacyPath = getLegacyQoderPatFilePath()
+  if (existsSync(legacyPath)) {
+    try { unlinkSync(legacyPath) } catch { /* ignore */ }
+  }
+}
+
+export async function getQoderPat(accountKey?: string | null): Promise<string> {
+  const key = normalizeQoderAccountKey(accountKey)
+  if (!key) return ''
+  const map = loadQoderPatMapRaw()
+  if (map[key]) return map[key]
+
+  // 一次性向后兼容迁移：仅当新版按账号库尚为空且存在旧版单文件时迁移给当前登录账号
+  const legacyPath = getLegacyQoderPatFilePath()
+  if (Object.keys(map).length === 0 && existsSync(legacyPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(legacyPath, 'utf8')) as Partial<StoredWorkerTokenRecord>
+      if (parsed && typeof parsed.encryptedToken === 'string' && parsed.encryptedToken.trim()) {
+        const plain = decryptSecret(parsed.encryptedToken).trim()
+        if (plain) {
+          await saveQoderPat(plain, key)
+          return plain
+        }
+      }
+    } catch {
+      /* ignore corrupted legacy file */
+    }
+  }
   return ''
 }
 

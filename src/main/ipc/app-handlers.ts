@@ -6,11 +6,16 @@ import {
   Notification,
   shell
 } from 'electron'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, extname, isAbsolute, normalize } from 'node:path'
 import { request as httpsRequest } from 'node:https'
 import { getDefaultLocalDownloadsDir, normalizeComparePath } from '../utils/paths'
+import { registerPlayableMediaPath, toMediaProtocolUrl } from '../utils/media-protocol'
 import type {
+  AiProviderPreset,
+  QoderAuthorizeResult,
+  QoderQuotaSnapshot,
+  QoderServiceStatus,
   UpdateCheckResult,
   PrivateWorkerTunnelConfig,
   PrivateWorkerTaskPayload
@@ -37,8 +42,25 @@ import {
   clearAllCredentials,
   getCredentialForFill,
   saveWorkerAuthToken,
-  getWorkerAuthToken
+  getWorkerAuthToken,
+  saveAiApiKey,
+  getAiApiKeyForEndpoint,
+  getAiApiKeyStatus
 } from '../credentials'
+import { summarizeLectureWithAi, testAiConnection, validateAiEndpointUrl } from '../ai/summarizer'
+import { authorizeQoderWithJaccount } from '../ai/qoder-auth'
+import {
+  clearQoderAuthData,
+  fetchQoderModels,
+  fetchQoderQuota,
+  getQoderServiceStatus,
+  pickPreferredLiveModel,
+  resolveQoderRuntimeConnection,
+  rotateQoderLocalApiKey,
+  setQoderServiceEnabled
+} from '../ai/qoder-service'
+import { fetchVsjtuPptSliceList } from '../canvas/ppt-download'
+import { sanitizeFsName } from '../canvas/api'
 import {
   testPrivateWorker,
   dispatchPrivateWorkerTask,
@@ -439,4 +461,320 @@ export function registerAppHandlers(): void {
     }
     return deployRemoteWorkerViaSsh(config)
   })
+
+  // ─── 校验并登记可回放的本机已下载音视频文件（生成 sjtu-media:// 安全地址） ───
+  ipcMain.handle(
+    'app:resolve-playable-media',
+    (event, candidates: unknown): { ok: boolean; mediaUrl?: string; filePath?: string; error?: string } => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      if (!Array.isArray(candidates)) return { ok: false }
+      for (const candidate of candidates) {
+        if (typeof candidate !== 'string') continue
+        const registered = registerPlayableMediaPath(candidate)
+        if (registered) {
+          return {
+            ok: true,
+            filePath: registered,
+            mediaUrl: toMediaProtocolUrl(registered)
+          }
+        }
+      }
+      return { ok: false }
+    }
+  )
+
+  // ─── 保存 Markdown / 纯文本文件（用于导图大纲或 AI 总结导出） ───
+  ipcMain.handle(
+    'app:save-text-file',
+    async (
+      event,
+      payload: { defaultName: string; content: string }
+    ): Promise<{ ok: boolean; path?: string; canceled?: boolean; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      try {
+        const safeName = sanitizeFsName(payload.defaultName || '课堂笔记.md')
+        const dlg = await dialog.showSaveDialog({
+          title: '保存 Markdown 笔记',
+          defaultPath: safeName.endsWith('.md') ? safeName : `${safeName}.md`,
+          filters: [{ name: 'Markdown 文件', extensions: ['md'] }]
+        })
+        if (dlg.canceled || !dlg.filePath) return { ok: false, canceled: true }
+        writeFileSync(dlg.filePath, payload.content, 'utf-8')
+        return { ok: true, path: dlg.filePath }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  )
+
+  // ─── AI 课堂总结、交大 Qoder 自动托管与自定义接口 ───
+  ipcMain.handle(
+    'ai:get-key-status',
+    async (
+      event,
+      endpointUrl?: string
+    ): Promise<{ hasKey: boolean; boundOrigin?: string; originMismatch?: boolean }> => {
+      if (!validateIpcSender(event)) return { hasKey: false }
+      return getAiApiKeyStatus(endpointUrl)
+    }
+  )
+
+  ipcMain.handle(
+    'ai:save-api-key',
+    async (
+      event,
+      payload: string | { apiKey: string; endpointUrl?: string }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      try {
+        const apiKey = typeof payload === 'string' ? payload : payload?.apiKey || ''
+        const endpointUrl = typeof payload === 'string' ? undefined : payload?.endpointUrl
+        if (apiKey.trim() && endpointUrl !== undefined) {
+          const endpointCheck = validateAiEndpointUrl(endpointUrl)
+          if (!endpointCheck.ok) {
+            return { ok: false, error: endpointCheck.error }
+          }
+        }
+        await saveAiApiKey(apiKey, endpointUrl)
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  )
+
+  ipcMain.handle('ai:qoder-status', async (event): Promise<QoderServiceStatus> => {
+    if (!validateIpcSender(event)) {
+      return {
+        enabled: false,
+        binaryAvailable: false,
+        running: false,
+        authorized: false,
+        authorizing: false,
+        baseUrl: '',
+        apiBaseUrl: '',
+        port: null,
+        apiKey: '',
+        lastError: DEFAULT_UNTRUSTED_IPC_ERROR
+      }
+    }
+    return getQoderServiceStatus()
+  })
+
+  ipcMain.handle(
+    'ai:qoder-set-enabled',
+    async (event, enabled: boolean): Promise<QoderServiceStatus> => {
+      if (!validateIpcSender(event)) {
+        return {
+          enabled: false,
+          binaryAvailable: false,
+          running: false,
+          authorized: false,
+          authorizing: false,
+          baseUrl: '',
+          apiBaseUrl: '',
+          port: null,
+          apiKey: '',
+          lastError: DEFAULT_UNTRUSTED_IPC_ERROR
+        }
+      }
+      return setQoderServiceEnabled(Boolean(enabled))
+    }
+  )
+
+  ipcMain.handle(
+    'ai:qoder-authorize',
+    async (
+      event,
+      opts?: { showWindow?: boolean }
+    ): Promise<QoderAuthorizeResult> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      return authorizeQoderWithJaccount({ showWindow: Boolean(opts?.showWindow) })
+    }
+  )
+
+  ipcMain.handle(
+    'ai:qoder-rotate-key',
+    async (
+      event
+    ): Promise<{ ok: boolean; apiKey?: string; status?: QoderServiceStatus; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      return rotateQoderLocalApiKey()
+    }
+  )
+
+  ipcMain.handle('ai:qoder-logout', async (event): Promise<{ ok: boolean; error?: string }> => {
+    if (!validateIpcSender(event)) {
+      return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+    }
+    try {
+      await clearQoderAuthData()
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  ipcMain.handle(
+    'ai:qoder-models',
+    async (event): Promise<{ ok: boolean; models: string[]; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, models: [], error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      return fetchQoderModels()
+    }
+  )
+
+  ipcMain.handle('ai:qoder-quota', async (event): Promise<QoderQuotaSnapshot> => {
+    if (!validateIpcSender(event)) {
+      return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+    }
+    return fetchQoderQuota()
+  })
+
+  ipcMain.handle(
+    'ai:test-connection',
+    async (
+      event,
+      payload: {
+        provider?: AiProviderPreset
+        endpointUrl?: string
+        model?: string
+        apiKey?: string
+      }
+    ): Promise<{ ok: boolean; latencyMs?: number; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      if (payload.provider === 'qoder') {
+        const conn = await resolveQoderRuntimeConnection()
+        if (!conn.ok || !conn.endpointUrl) {
+          return { ok: false, error: conn.error || '交大 Qoder 服务尚未就绪' }
+        }
+        let targetModel = (payload.model || '').trim()
+        if (!targetModel) {
+          const live = await fetchQoderModels()
+          targetModel = pickPreferredLiveModel(live.models)
+        }
+        if (!targetModel) {
+          return { ok: false, error: '暂未获取到可用模型，请先刷新模型列表' }
+        }
+        return testAiConnection({
+          endpointUrl: conn.endpointUrl,
+          model: targetModel,
+          apiKey: conn.apiKey || ''
+        })
+      }
+      const endpointUrl = payload.endpointUrl || ''
+      const endpointCheck = validateAiEndpointUrl(endpointUrl)
+      if (!endpointCheck.ok) {
+        return { ok: false, error: endpointCheck.error }
+      }
+      let key = payload.apiKey?.trim() || ''
+      if (!key) {
+        const stored = await getAiApiKeyForEndpoint(endpointUrl)
+        if (stored.originMismatch) {
+          return { ok: false, error: '接口地址已切换，请重新输入并保存新地址对应的调用密钥' }
+        }
+        key = stored.apiKey
+      }
+      return testAiConnection({
+        endpointUrl,
+        model: payload.model || '',
+        apiKey: key
+      })
+    }
+  )
+
+  ipcMain.handle(
+    'ai:summarize-lecture',
+    async (
+      event,
+      payload: {
+        provider?: AiProviderPreset
+        endpointUrl?: string
+        model?: string
+        courseName: string
+        lectureTitle: string
+        transcriptItems?: Array<{ startTime: number; endTime: number; text: string }>
+        auditedRefId?: number
+        customNotes?: string
+      }
+    ): Promise<{ ok: boolean; markdown?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+
+      let resolvedEndpoint = payload.endpointUrl || ''
+      let resolvedKey = ''
+      let resolvedModel = (payload.model || '').trim()
+
+      if (payload.provider === 'qoder') {
+        const conn = await resolveQoderRuntimeConnection()
+        if (!conn.ok || !conn.endpointUrl) {
+          return {
+            ok: false,
+            error:
+              conn.error ||
+              '尚未开启交大 AI 服务，请前往「设置 → AI 服务」完成授权或配置自定义接口'
+          }
+        }
+        resolvedEndpoint = conn.endpointUrl
+        resolvedKey = conn.apiKey || ''
+        if (!resolvedModel) {
+          const live = await fetchQoderModels()
+          resolvedModel = pickPreferredLiveModel(live.models)
+        }
+        if (!resolvedModel) {
+          return { ok: false, error: '暂未获取到可用模型，请前往「设置 → AI 服务」刷新模型列表' }
+        }
+      } else {
+        if (!resolvedEndpoint.trim()) {
+          return {
+            ok: false,
+            error: '尚未配置 AI 接口，请前往「设置 → AI 服务」授权交大 Qoder 或填写自定义接口'
+          }
+        }
+        const endpointCheck = validateAiEndpointUrl(resolvedEndpoint)
+        if (!endpointCheck.ok) {
+          return { ok: false, error: endpointCheck.error }
+        }
+        const stored = await getAiApiKeyForEndpoint(resolvedEndpoint)
+        if (stored.originMismatch) {
+          return { ok: false, error: '接口地址已切换，请重新输入并保存新地址对应的调用密钥' }
+        }
+        resolvedKey = stored.apiKey
+      }
+
+      let pptImageUrls: string[] = []
+      if (payload.auditedRefId && (!payload.transcriptItems || payload.transcriptItems.length === 0)) {
+        try {
+          const slices = await fetchVsjtuPptSliceList(payload.auditedRefId)
+          pptImageUrls = slices.map(s => s.pptImgUrl).filter(Boolean)
+        } catch {
+          pptImageUrls = []
+        }
+      }
+      return summarizeLectureWithAi({
+        endpointUrl: resolvedEndpoint,
+        model: resolvedModel,
+        apiKey: resolvedKey,
+        courseName: payload.courseName,
+        lectureTitle: payload.lectureTitle,
+        transcriptItems: payload.transcriptItems,
+        pptImageUrls,
+        customNotes: payload.customNotes
+      })
+    }
+  )
 }

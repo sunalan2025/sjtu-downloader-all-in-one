@@ -23,12 +23,14 @@ const CALENDAR_REFERER = 'https://calendar.sjtu.edu.cn/ui/calendar'
 
 let _calendarLoginPromise: Promise<boolean> | null = null
 let _calendarSsoDone = false
+const _inflightScheduleFetches = new Map<string, Promise<ScheduleFetchResult>>()
 
 
 /** 注销或重置会话时清除 SSO 状态缓存 */
 export function invalidateCalendarLogin(): void {
   _calendarSsoDone = false
   _calendarLoginPromise = null
+  _inflightScheduleFetches.clear()
   invalidateJiaowuLogin()
   invalidateStudyAtSjtuLogin()
   invalidateExamEventsCache()
@@ -44,15 +46,24 @@ export async function isCalendarSessionValid(ses: Electron.Session): Promise<boo
       return false
     }
 
-    // 轻量请求 /ui/calendar 校验会话（未登录时服务端会重定向至 OAuth2 授权）
-    const resp = await safeFetch(ses, `${CALENDAR_BASE}/ui/calendar`, {
+    // 轻量探测真实 JSON API（使用 redirect: 'manual' 避免 SPA 壳页 200 误判）
+    const resp = await safeFetch(ses, `${CALENDAR_BASE}/api/calendar/list`, {
       method: 'GET',
+      redirect: 'manual',
       headers: {
+        Accept: 'application/json, text/plain, */*',
         Referer: CALENDAR_REFERER
       }
     })
 
+    if (resp.status >= 300 && resp.status < 400) {
+      return false
+    }
     if (resp.url && (resp.url.includes('jaccount') || resp.url.includes('oauth2') || resp.url.includes('login'))) {
+      return false
+    }
+    const ct = resp.headers?.get?.('content-type') || ''
+    if (ct && ct.includes('text/html')) {
       return false
     }
     return resp.ok || resp.status === 200
@@ -280,18 +291,32 @@ export async function fetchCalendarEvents(
 
   const range = (startDate && endDate) ? { startDate, endDate } : getDefaultSemesterDateRange()
   const url = `https://calendar.sjtu.edu.cn/api/event/list?startDate=${encodeURIComponent(range.startDate)}&endDate=${encodeURIComponent(range.endDate)}&weekly=true&ids=`
+  const reqHeaders = {
+    Accept: 'application/json, text/plain, */*',
+    Referer: CALENDAR_REFERER,
+    'X-Requested-With': 'XMLHttpRequest'
+  }
 
-  const resp = await safeFetch(ses, url, {
+  let resp = await safeFetch(ses, url, {
     method: 'GET',
-    headers: {
-      Accept: 'application/json, text/plain, */*',
-      Referer: CALENDAR_REFERER,
-      'X-Requested-With': 'XMLHttpRequest'
-    }
+    redirect: 'manual',
+    headers: reqHeaders
   })
 
+  if (resp.status === 401 || resp.status === 403 || (resp.status >= 300 && resp.status < 400)) {
+    _calendarSsoDone = false
+    const reauthed = await ensureCalendarLoggedIn(ses)
+    if (reauthed) {
+      resp = await safeFetch(ses, url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: reqHeaders
+      })
+    }
+  }
+
   if (!resp.ok) {
-    if (resp.status === 401 || resp.status === 403 || resp.status === 302) {
+    if (resp.status === 401 || resp.status === 403 || (resp.status >= 300 && resp.status < 400)) {
       throw new Error('NEED_LOGIN')
     }
     throw new Error(`calendar.sjtu.edu.cn 返回 HTTP ${resp.status}`)
@@ -419,6 +444,11 @@ export async function fetchAllScheduleEvents(
   ses: Electron.Session,
   options?: { startDate?: string; endDate?: string }
 ): Promise<ScheduleFetchResult> {
+  const dedupeKey = `${options?.startDate || ''}|${options?.endDate || ''}`
+  const existing = _inflightScheduleFetches.get(dedupeKey)
+  if (existing) return existing
+
+  const task = (async (): Promise<ScheduleFetchResult> => {
   try {
     let calError: string | null = null
     const [calRes, ddlEvents, examEvents] = await Promise.all([
@@ -462,5 +492,13 @@ export async function fetchAllScheduleEvents(
       events: [],
       error: msg
     }
+  }
+  })()
+
+  _inflightScheduleFetches.set(dedupeKey, task)
+  try {
+    return await task
+  } finally {
+    _inflightScheduleFetches.delete(dedupeKey)
   }
 }

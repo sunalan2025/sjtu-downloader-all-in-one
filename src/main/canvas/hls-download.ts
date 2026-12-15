@@ -62,7 +62,7 @@ export interface HlsProgress {
   segmentsDone: number
   segmentsTotal: number
   bytesWritten: number
-  /** uploading/transcoding 阶段的附加说明（如 "正在重编码为 720p…"） */
+  /** uploading/transcoding 阶段的附加说明（如 "正在提取纯音频 (AAC .m4a)…"） */
   message?: string
 }
 
@@ -467,7 +467,7 @@ function fetchSegment(
             }
             if (retryCount < maxRetries && isRetryableNetErr(err)) {
               const delay = Math.pow(2, retryCount) * 1000
-              console.warn(`[hls:segment] 网络错误，${delay / 1000}s 后重试 (${retryCount + 1}/${maxRetries}): ${(err.message || '').replace(/[\r\n]+/g, ' ')}`)
+              console.warn(`[hls:segment] 网络错误，${delay / 1000}s 后重试 (${retryCount + 1}/${maxRetries}): ${sanitizeForLog(err.message)}`)
               activeTimer = setTimeout(() => attempt(retryCount + 1), delay)
             } else {
               cleanup()
@@ -486,7 +486,7 @@ function fetchSegment(
         }
         if (retryCount < maxRetries && isRetryableNetErr(err)) {
           const delay = Math.pow(2, retryCount) * 1000
-          console.warn(`[hls:segment] 网络错误，${delay / 1000}s 后重试 (${retryCount + 1}/${maxRetries}): ${(err.message || '').replace(/[\r\n]+/g, ' ')}`)
+          console.warn(`[hls:segment] 网络错误，${delay / 1000}s 后重试 (${retryCount + 1}/${maxRetries}): ${sanitizeForLog(err.message)}`)
           activeTimer = setTimeout(() => attempt(retryCount + 1), delay)
         } else {
           cleanup()
@@ -565,96 +565,6 @@ export async function remuxTsToMp4(tsPath: string, mp4Path: string, signal?: Abo
         return
       }
       console.warn(`[hls:remux] execFile 同步抛出: ${err instanceof Error ? err.message : String(err)}`)
-      resolve(false)
-    }
-  })
-}
-
-// ─── 视频重编码（缩放 + 标准 GOP 结构） ──────────────────────
-
-/** 重编码 mp4：缩放到目标高度（保持纵横比），使用标准 GOP 结构替换 I-frame-only。
- *  超高分辨率 + I-frame-only 的 HLS 源在系统播放器中会花屏/卡死，
- *  此函数通过重编码让文件在任何播放器中都能正常播放。
- *  源视频高度 <= maxHeight 时跳过缩放但仍重建 GOP（-c:v libx264）。
- *  成功覆盖原 mp4 并返回 true；失败保留原文件返回 false。 */
-export async function transcodeVideo(
-  srcPath: string,
-  dstPath: string,
-  maxHeight: number,
-  onProgress?: (p: HlsProgress) => void,
-  signal?: AbortSignal
-): Promise<boolean> {
-  if (signal?.aborted) {
-    try { unlinkSync(dstPath) } catch { /* ignore */ }
-    throw new Error('AbortError')
-  }
-  onProgress?.({
-    phase: 'transcoding', segmentsDone: 0, segmentsTotal: 0,
-    bytesWritten: 0, message: `正在重编码为 ${maxHeight}p…（可能需要较长时间）`
-  })
-
-  const filter = `scale=-2:${maxHeight}`
-
-  return new Promise<boolean>((resolve, reject) => {
-    let proc: ChildProcess | null = null
-    let abortListener: (() => void) | null = null
-
-    if (signal) {
-      abortListener = () => {
-        if (proc) {
-          try { proc.kill('SIGTERM') } catch { /* ignore */ }
-        }
-        try { unlinkSync(dstPath) } catch { /* ignore */ }
-        reject(new Error('AbortError'))
-      }
-      signal.addEventListener('abort', abortListener, { once: true })
-    }
-
-    const cleanup = () => {
-      if (signal && abortListener) {
-        signal.removeEventListener('abort', abortListener)
-      }
-    }
-
-    try {
-      proc = execFile(FFMPEG_PATH, [
-        '-y', '-loglevel', 'warning', '-stats',
-        '-i', srcPath,
-        '-vf', filter,
-        '-c:v', 'libx264',
-        '-preset', 'fast',
-        '-crf', '23',
-        '-c:a', 'copy',
-        '-movflags', '+faststart',
-        dstPath
-      ], { timeout: 3600_000, windowsHide: true }, (err) => {
-        cleanup()
-        if (proc) activeFfmpegProcesses.delete(proc)
-        if (signal?.aborted) {
-          try { unlinkSync(dstPath) } catch { /* ignore */ }
-          reject(new Error('AbortError'))
-          return
-        }
-        if (err) {
-          console.warn(`[hls:transcode] ffmpeg 失败: ${(err as NodeJS.ErrnoException).code || ''} ${err.message}`)
-          try { unlinkSync(dstPath) } catch { /* ignore */ }
-          resolve(false)
-        } else {
-          try {
-            unlinkSync(srcPath)
-            renameSync(dstPath, srcPath)
-          } catch { /* ignore */ }
-          resolve(true)
-        }
-      })
-      if (proc) activeFfmpegProcesses.add(proc)
-    } catch (err) {
-      cleanup()
-      if (signal?.aborted) {
-        reject(new Error('AbortError'))
-        return
-      }
-      console.warn(`[hls:transcode] execFile 同步抛出: ${err instanceof Error ? err.message : String(err)}`)
       resolve(false)
     }
   })
@@ -748,7 +658,6 @@ export async function downloadModuleVideo(
   destDir: string,
   baseName: string,
   onProgress?: (p: HlsProgress) => void,
-  transcodeMaxHeight?: number,
   isAudioOnly = false,
   signal?: AbortSignal
 ): Promise<{ path: string; format: 'mp4' | 'ts' | 'm4a'; skipped?: boolean }> {
@@ -769,6 +678,7 @@ export async function downloadModuleVideo(
       if (await extractAudioFromVideo(tsPath, m4aPath, onProgress, signal)) {
         return { path: m4aPath, format: 'm4a' }
       }
+      throw new Error('音频提取失败，未能生成纯音频文件（已保留缓存便于重试）')
     } else if (await remuxTsToMp4(tsPath, mp4Path, signal)) {
       return { path: mp4Path, format: 'mp4' }
     }
@@ -790,21 +700,17 @@ export async function downloadModuleVideo(
 
   // remux / 纯音频
   onProgress?.({ phase: 'remuxing', segmentsDone: 0, segmentsTotal: 0, bytesWritten: 0, message: '正在处理媒体格式…' })
-  if (await remuxTsToMp4(tsPath, mp4Path, signal)) {
-    if (isAudioOnly) {
+  if (isAudioOnly) {
+    if (await remuxTsToMp4(tsPath, mp4Path, signal)) {
       const ok = await extractAudioFromVideo(mp4Path, m4aPath, onProgress, signal)
       if (ok) return { path: m4aPath, format: 'm4a' }
     }
-    if (transcodeMaxHeight) {
-      const tmpOut = mp4Path + '.transcode.mp4'
-      const ok = await transcodeVideo(mp4Path, tmpOut, transcodeMaxHeight, onProgress, signal)
-      if (ok) return { path: mp4Path, format: 'mp4' }
-    }
-    return { path: mp4Path, format: 'mp4' }
-  }
-  if (isAudioOnly) {
     const ok = await extractAudioFromVideo(tsPath, m4aPath, onProgress, signal)
     if (ok) return { path: m4aPath, format: 'm4a' }
+    throw new Error('音频提取失败，未能生成纯音频文件（已保留缓存便于重试）')
+  }
+  if (await remuxTsToMp4(tsPath, mp4Path, signal)) {
+    return { path: mp4Path, format: 'mp4' }
   }
   return { path: tsPath, format: 'ts' }
 }
@@ -815,7 +721,6 @@ export interface HlsOptions {
   session?: Electron.Session
   onProgress?: (p: HlsProgress) => void
   maxWorkers?: number
-  transcodeMaxHeight?: number
   isAudioOnly?: boolean
   privateWorker?: PrivateWorkerConfig
   signal?: AbortSignal
@@ -867,6 +772,7 @@ export async function downloadHlsVideo(
       if (audioOk) {
         return { path: m4aPath, format: 'm4a' }
       }
+      throw new Error('音频提取失败，未能生成纯音频文件（已保留缓存便于重试）')
     }
 
     // 3. remux TS 到 MP4
@@ -883,13 +789,6 @@ export async function downloadHlsVideo(
       throw new Error('AbortError')
     }
     if (remuxOk) {
-      if (options?.transcodeMaxHeight) {
-        const tmpOut = destMp4Path + '.transcode.mp4'
-        await transcodeVideo(destMp4Path, tmpOut, options.transcodeMaxHeight, options.onProgress, options?.signal)
-        if (options?.signal?.aborted) {
-          throw new Error('AbortError')
-        }
-      }
       return { path: destMp4Path, format: 'mp4' }
     }
 

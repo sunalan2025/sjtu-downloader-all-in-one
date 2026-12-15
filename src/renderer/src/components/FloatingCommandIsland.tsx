@@ -113,6 +113,8 @@ export function FloatingCommandIsland({
   const globalPerspective = useAppStore((s) => s.videoPerspectivePreference)
   const currentPerspective = perspective ?? globalPerspective ?? internalPerspective
   const isAudioOnly = videoQualityOption === 'audio_only' || currentPerspective === 'audio'
+  const activeTab = useAppStore((s) => s.activeTab)
+  const islandRef = useRef<HTMLDivElement | null>(null)
   const perspectiveLabel = PERSPECTIVE_LABELS[currentPerspective] || '仅教师视角'
 
   const videoChipLabel = isAudioOnly
@@ -145,19 +147,19 @@ export function FloatingCommandIsland({
       if (privateWorkerConfig?.storageMode === 'server_local') {
         return {
           ...actionLabels,
-          ctaPrefix: '校内节点下载至主机',
-          inProgressText: '校内节点下载中…'
+          ctaPrefix: '转存到校内节点',
+          inProgressText: '校内节点转存中…'
         }
       }
       return {
         ...actionLabels,
-        ctaPrefix: '校内节点代传至云盘',
-        inProgressText: '校内节点代传中…'
+        ctaPrefix: '转存到云盘（校内节点）',
+        inProgressText: '校内节点转存中…'
       }
     }
     return {
       ...actionLabels,
-      ctaPrefix: '校内节点加速下载',
+      ctaPrefix: '下载到本机（校内节点）',
       inProgressText: '校内节点下载中…'
     }
   }, [actionLabels, isWorkerActive, currentDownloadMode, privateWorkerConfig?.storageMode])
@@ -192,6 +194,8 @@ export function FloatingCommandIsland({
     if (selectedSummary.totalItems <= 0 && !batchActive) return
 
     const handleKeyDown = (e: KeyboardEvent): void => {
+      if (activeTab !== 'canvas' && activeTab !== 'audited' && activeTab !== 'cnmooc') return
+      if (islandRef.current?.closest('.hidden')) return
       const target = e.target as HTMLElement | null
       if (target) {
         const tag = target.tagName ? target.tagName.toLowerCase() : ''
@@ -214,7 +218,7 @@ export function FloatingCommandIsland({
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [handleStartDownload, onClearSelection, selectedSummary.totalItems, batchActive, storeDownloading])
+  }, [handleStartDownload, onClearSelection, selectedSummary.totalItems, batchActive, storeDownloading, activeTab])
 
   // 当没有选中任何项目时平滑隐藏（带 180ms 退场过渡，期间冻结最后展示文案避免闪变）。
   // [Bug Fix] 下载进行中不隐藏：岛的进度环是批量进度的实时展示位，
@@ -240,7 +244,7 @@ export function FloatingCommandIsland({
   const interactive = isOpen && visible
 
   return (
-    <div className="fixed bottom-6 inset-x-0 z-40 flex justify-center px-4 pointer-events-none">
+    <div ref={islandRef} className="fixed bottom-6 inset-x-0 z-40 flex justify-center px-4 pointer-events-none">
       <div
         role="toolbar"
         aria-label="下载底栏智能指挥动作岛"
@@ -322,21 +326,23 @@ export function FloatingCommandIsland({
               <span>作业 {selectedSummary.assignCount ?? 0}</span>
             </button>
 
-            {/* PPT 讲义芯片 */}
-            <button
-              type="button"
-              role="button"
-              aria-pressed={activeCategoryState.pptPdf}
-              onClick={() => handleToggleCategory('pptPdf')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
-                activeCategoryState.pptPdf
-                  ? 'bg-accent/10 text-accent font-semibold border-accent/30 shadow-2xs'
-                  : 'border-bd text-text-3 hover:text-text-1 bg-surface-2 hover:bg-surface-3'
-              }`}
-            >
-              <IconSlides size={13} />
-              <span>PPT讲义 {selectedSummary.pptCount ?? 0}</span>
-            </button>
+            {/* PPT 讲义芯片（仅在选中 PPT 投屏或双机位视角时显示） */}
+            {!isAudioOnly && (currentPerspective === 'ppt' || currentPerspective === 'all') && (
+              <button
+                type="button"
+                role="button"
+                aria-pressed={activeCategoryState.pptPdf}
+                onClick={() => handleToggleCategory('pptPdf')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border transition-all duration-150 cursor-pointer ${
+                  activeCategoryState.pptPdf
+                    ? 'bg-accent/10 text-accent font-semibold border-accent/30 shadow-2xs'
+                    : 'border-bd text-text-3 hover:text-text-1 bg-surface-2 hover:bg-surface-3'
+                }`}
+              >
+                <IconSlides size={13} />
+                <span>PPT讲义 {selectedSummary.pptCount ?? 0}</span>
+              </button>
+            )}
           </div>
 
           {/* 分割线 */}
@@ -350,7 +356,7 @@ export function FloatingCommandIsland({
           role="status"
           aria-label={`批量下载进度 ${batchProgress.done}/${batchProgress.total}`}
           className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-surface-2 border border-bd text-xs select-none whitespace-nowrap shrink-0 shadow-2xs"
-          title={`完成 ${batchProgress.done} / ${batchProgress.total}${batchProgress.downloading > 0 ? ` · 下载中 ${batchProgress.downloading}` : ''}${batchProgress.uploading > 0 ? ` · 上传中 ${batchProgress.uploading}` : ''}${batchProgress.failed > 0 ? ` · 失败 ${batchProgress.failed}` : ''}`}
+          title={`完成 ${batchProgress.done} / ${batchProgress.total}${batchProgress.downloading > 0 ? ` · 下载中 ${batchProgress.downloading}` : ''}${batchProgress.uploading > 0 ? ` · 转存中 ${batchProgress.uploading}` : ''}${batchProgress.failed > 0 ? ` · 失败 ${batchProgress.failed}` : ''}`}
         >
           {/* 环形进度：done 实心段 + inflight 半透明段，中心 spinner */}
           <span className="relative inline-flex h-6 w-6 items-center justify-center">

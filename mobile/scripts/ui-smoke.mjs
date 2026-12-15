@@ -1,4 +1,4 @@
-import { reminderCategory, allDaySettings, syncSettings, settingsRoot, settleSettings } from './ui-settings.mjs'
+import { reminderCategory, syncSettings, settingsRoot } from './ui-settings.mjs'
 import { mockNative } from './ui-fixtures.mjs'
 import { chromium } from 'playwright'
 import assert from 'node:assert/strict'

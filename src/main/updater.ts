@@ -48,6 +48,7 @@ let activeStream: WriteStream | null = null
 let destPath: string | null = null
 let verifiedFilePath: string | null = null
 let downloading = false
+let downloadGeneration = 0
 /** 安装已发起（spawn 了安装器）→ cancelUpdate 不再干预，避免删掉正在使用的临时文件 */
 let installing = false
 
@@ -69,6 +70,7 @@ export function _resetUpdaterStateForTesting(): void {
     try { unlinkSync(destPath) } catch { /* ignore */ }
     destPath = null
   }
+  downloadGeneration += 1
   verifiedFilePath = null
   downloading = false
   installing = false
@@ -179,6 +181,7 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
   if (downloading) return { ok: false, error: '已有下载在进行' }
 
   downloading = true
+  const myGen = ++downloadGeneration
   verifiedFilePath = null
   const dir = join(app.getPath('temp'), 'sjtu-update')
   try { mkdirSync(dir, { recursive: true }) } catch { /* ignore */ }
@@ -217,7 +220,7 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
   }
 
   const fail = (err: string): void => {
-    if (!downloading) return
+    if (!downloading || myGen !== downloadGeneration) return
     downloading = false
     activeReq = null
     verifiedFilePath = null
@@ -229,6 +232,7 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
   }
 
   const fetchOnce = (url: string, depth: number): void => {
+    if (myGen !== downloadGeneration) return
     if (depth > 5) { fail('重定向过多'); return }
     let u: URL
     try { u = new URL(url) } catch { fail('URL 解析失败'); return }
@@ -266,7 +270,7 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
         })
         resp.pipe(fileStream)
         fileStream.on('finish', async () => {
-          if (!downloading) return
+          if (!downloading || myGen !== downloadGeneration) return
 
           let expectedHash: string | null = null
           if (manifestPromise) {
@@ -276,6 +280,7 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
               expectedHash = null
             }
           }
+          if (!downloading || myGen !== downloadGeneration) return
 
           downloading = false
           activeReq = null
@@ -329,6 +334,7 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
 /** 取消下载（用户取消 / 应用退出清理）。安装已发起时 no-op。 */
 export function cancelUpdate(): void {
   if (installing) return
+  downloadGeneration += 1
   if (activeReq) {
     try { activeReq.destroy() } catch { /* ignore */ }
     activeReq = null

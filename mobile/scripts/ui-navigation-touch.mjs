@@ -1,4 +1,4 @@
-import { reminderCategory, allDaySettings, syncSettings, settingsRoot, settleSettings } from './ui-settings.mjs'
+import { reminderCategory } from './ui-settings.mjs'
 import {chromium} from 'playwright'
 import {preview} from 'vite'
 import sharp from 'sharp'

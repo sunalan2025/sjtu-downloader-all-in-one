@@ -64,3 +64,6 @@ build/icons/
 # 诊断与临时脚本目录
 scratch/
 
+# 本地编译生成的 Qoder 代理可执行文件（CI 会按各平台现场构建）
+resources/qoder/**/qoder2api*
+

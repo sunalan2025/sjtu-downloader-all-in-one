@@ -1,6 +1,6 @@
 {
   "name": "sjtu-course-downloader",
-  "version": "2.5.4",
+  "version": "2.5.5",
   "description": "上海交通大学 (SJTU) 课程下载器，批量下载旁听课程视频、Canvas 课件录播与好大学在线，支持交大云盘备份",
   "keywords": [
     "sjtu",
@@ -33,6 +33,7 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write \"src/**/*.{ts,tsx,mjs}\"",
     "test": "vitest run",
+    "auth:probe": "node scripts/run-interactive-login.mjs",
     "test:watch": "vitest",
     "worker:start": "node scripts/private-worker-daemon.mjs"
   },
@@ -105,7 +106,16 @@
         "nsis",
         "msi"
       ],
-      "icon": "build/icons/icon.ico"
+      "icon": "build/icons/icon.ico",
+      "extraResources": [
+        {
+          "from": "resources/qoder/win32",
+          "to": "qoder",
+          "filter": [
+            "qoder2api.exe"
+          ]
+        }
+      ]
     },
     "mac": {
       "identity": null,
@@ -113,13 +123,31 @@
         "dmg",
         "zip"
       ],
-      "icon": "build/icons/icon.png"
+      "icon": "build/icons/icon.png",
+      "extraResources": [
+        {
+          "from": "resources/qoder/darwin",
+          "to": "qoder",
+          "filter": [
+            "qoder2api"
+          ]
+        }
+      ]
     },
     "linux": {
       "target": [
         "AppImage"
       ],
-      "icon": "build/icons/icon.png"
+      "icon": "build/icons/icon.png",
+      "extraResources": [
+        {
+          "from": "resources/qoder/linux",
+          "to": "qoder",
+          "filter": [
+            "qoder2api"
+          ]
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,

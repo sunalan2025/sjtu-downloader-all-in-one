@@ -1,7 +1,7 @@
 import sharp from 'sharp'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mkdir, writeFile, copyFile, stat } from 'node:fs/promises'
+import { mkdir, writeFile, stat } from 'node:fs/promises'
 
 const mobile = join(dirname(fileURLToPath(import.meta.url)), '..')
 const root = join(mobile, '..')

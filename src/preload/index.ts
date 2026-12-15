@@ -1,8 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { CloudDriveApi } from '../shared/cloud-drive'
 import type {
+  AiProviderPreset,
   ApiEnvelope,
   AuditCourseDetail,
+  QoderAuthorizeResult,
+  QoderQuotaSnapshot,
+  QoderServiceStatus,
   AuditCourseItem,
   AuthStatus,
   CanvasAssignmentItem,
@@ -10,6 +14,7 @@ import type {
   CanvasCourse,
   CanvasDownloadTaskSpec,
   CanvasFileItem,
+  CanvasLectureTextSummary,
   CourseResourceSummary,
   CanvasLectureDownloadItem,
   CanvasLectureGroup,
@@ -97,6 +102,56 @@ const api = {
   openPath: (fullPath?: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('app:open-path', fullPath),
   /** 获取系统默认下载目录路径（Downloads/SJTU课程） */
   getDefaultDownloadsDir: (): Promise<string> => ipcRenderer.invoke('app:get-default-downloads-dir'),
+  /** 校验本机候选媒体路径并生成安全 sjtu-media:// 回放地址 */
+  resolvePlayableMedia: (candidates: string[]): Promise<{ ok: boolean; mediaUrl?: string; filePath?: string; error?: string }> =>
+    ipcRenderer.invoke('app:resolve-playable-media', candidates),
+  /** 弹出保存对话框并将 Markdown / 文本写盘 */
+  saveTextFile: (defaultName: string, content: string): Promise<{ ok: boolean; path?: string; canceled?: boolean; error?: string }> =>
+    ipcRenderer.invoke('app:save-text-file', { defaultName, content }),
+  /** AI 课堂总结、交大 Qoder 自动托管与自定义接口（密钥仅存主进程加密保险库） */
+  ai: {
+    getKeyStatus: (
+      endpointUrl?: string
+    ): Promise<{ hasKey: boolean; boundOrigin?: string; originMismatch?: boolean }> =>
+      ipcRenderer.invoke('ai:get-key-status', endpointUrl),
+    saveApiKey: (
+      payload: string | { apiKey: string; endpointUrl?: string }
+    ): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('ai:save-api-key', payload),
+    qoderStatus: (): Promise<QoderServiceStatus> => ipcRenderer.invoke('ai:qoder-status'),
+    qoderSetEnabled: (enabled: boolean): Promise<QoderServiceStatus> =>
+      ipcRenderer.invoke('ai:qoder-set-enabled', enabled),
+    qoderAuthorize: (opts?: { showWindow?: boolean }): Promise<QoderAuthorizeResult> =>
+      ipcRenderer.invoke('ai:qoder-authorize', opts),
+    qoderRotateKey: (): Promise<{
+      ok: boolean
+      apiKey?: string
+      status?: QoderServiceStatus
+      error?: string
+    }> => ipcRenderer.invoke('ai:qoder-rotate-key'),
+    qoderLogout: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('ai:qoder-logout'),
+    qoderModels: (): Promise<{ ok: boolean; models: string[]; error?: string }> =>
+      ipcRenderer.invoke('ai:qoder-models'),
+    qoderQuota: (): Promise<QoderQuotaSnapshot> => ipcRenderer.invoke('ai:qoder-quota'),
+    testConnection: (payload: {
+      provider?: AiProviderPreset
+      endpointUrl?: string
+      model?: string
+      apiKey?: string
+    }): Promise<{ ok: boolean; latencyMs?: number; error?: string }> =>
+      ipcRenderer.invoke('ai:test-connection', payload),
+    summarizeLecture: (payload: {
+      provider?: AiProviderPreset
+      endpointUrl?: string
+      model?: string
+      courseName: string
+      lectureTitle: string
+      transcriptItems?: Array<{ startTime: number; endTime: number; text: string }>
+      auditedRefId?: number
+      customNotes?: string
+    }): Promise<{ ok: boolean; markdown?: string; error?: string }> =>
+      ipcRenderer.invoke('ai:summarize-lecture', payload)
+  },
   // ─── 应用内自动更新（asset 取 check-update 缓存；下载到 temp → spawn 安装器 → quit 释放文件锁） ───
   /** 下载当前平台安装包到临时目录（进度经 onUpdateProgress 推送） */
   downloadUpdate: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('app:download-update'),
@@ -230,6 +285,12 @@ const api = {
       pageSize?: number
     ): Promise<{ ok: boolean; data?: CloudPanDirectoryListing; error?: string }> =>
       ipcRenderer.invoke('cloudpan:list-dir', dirPath, page, pageSize),
+    /** 交大云盘个人空间全局跨目录文件名搜索 */
+    searchGlobal: (
+      keyword: string,
+      limit?: number
+    ): Promise<{ ok: boolean; data?: { items: import('../shared/types').CloudPanGlobalSearchItem[]; hasMore: boolean }; error?: string }> =>
+      ipcRenderer.invoke('cloudpan:search-global', keyword, limit),
     /** 在交大云盘中创建文件夹 */
     createFolder: (dirPath: string[]): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('cloudpan:create-dir', dirPath),
@@ -290,9 +351,10 @@ const api = {
       canvasCourseId: string,
       destRoot: string,
       conflictStrategy?: FileConflictStrategy,
-      term?: string
+      term?: string,
+      namingTemplate?: string
     ): Promise<{ ok: boolean; specs?: CanvasDownloadTaskSpec[]; error?: string }> =>
-      ipcRenderer.invoke('canvas:class-video-download', courseName, courseId, sessions, selectedTeachers, token, canvasCourseId, destRoot, conflictStrategy, term),
+      ipcRenderer.invoke('canvas:class-video-download', courseName, courseId, sessions, selectedTeachers, token, canvasCourseId, destRoot, conflictStrategy, term, namingTemplate),
     /** 扫描课程模块中的视频（三类来源：Page iframe HLS / ExternalTool 直接MP4 / ExternalUrl 直接MP4） */
     moduleVideoScan: (courseId: number): Promise<{
       ok: boolean
@@ -310,12 +372,12 @@ const api = {
       extUrls: Array<{ uuid: string; title: string }>,
       destRoot: string,
       conflictStrategy?: FileConflictStrategy,
-      term?: string
+      term?: string,
+      namingTemplate?: string
     ): Promise<{ ok: boolean; specs?: CanvasDownloadTaskSpec[]; error?: string }> =>
-      ipcRenderer.invoke('canvas:module-video-download', courseName, courseId, extTools, extUrls, destRoot, conflictStrategy, term),
+      ipcRenderer.invoke('canvas:module-video-download', courseName, courseId, extTools, extUrls, destRoot, conflictStrategy, term, namingTemplate),
     /** 立即下载单个模块内嵌视频（不经 queue，同步返回落盘路径）。
      *  cloudUserToken 存在时，下载完 mp4 后上传到云盘。
-     *  transcodeMaxHeight: 720/1080 时，remux 后重编码（缩放+标准GOP），0 或不传 = 不重编码。
      *  skipped=true：本地已复用 / 云盘已存在，未产生新内容（与 PPT 课件一致）。 */
     downloadModuleVideoNow: (
       courseName: string,
@@ -327,9 +389,10 @@ const api = {
       conflictStrategy?: FileConflictStrategy,
       qualityOption?: number | string,
       term?: string,
-      cloudDestRoot?: string
+      cloudDestRoot?: string,
+      namingTemplate?: string
     ): Promise<{ ok: boolean; skipped?: boolean; path?: string; format?: string; cloudPath?: string; error?: string }> =>
-      ipcRenderer.invoke('canvas:download-module-video-now', courseName, iframeUrl, baseName, destRoot, taskId, cloudUserToken, conflictStrategy, qualityOption, term, cloudDestRoot),
+      ipcRenderer.invoke('canvas:download-module-video-now', courseName, iframeUrl, baseName, destRoot, taskId, cloudUserToken, conflictStrategy, qualityOption, term, cloudDestRoot, namingTemplate),
     /** 下载指定讲次列表（按 lectureItems 按需解析流直链） */
     downloadLectures: (
       courseName: string,
@@ -339,9 +402,10 @@ const api = {
       destRoot: string,
       conflictStrategy?: FileConflictStrategy,
       term?: string,
-      qualityOption?: VideoQualityOption
+      qualityOption?: VideoQualityOption,
+      namingTemplate?: string
     ): Promise<{ ok: boolean; specs?: CanvasDownloadTaskSpec[]; error?: string }> =>
-      ipcRenderer.invoke('canvas:download-lectures', courseName, courseId, lectureItems, token, destRoot, conflictStrategy, term, qualityOption),
+      ipcRenderer.invoke('canvas:download-lectures', courseName, courseId, lectureItems, token, destRoot, conflictStrategy, term, qualityOption, namingTemplate),
     onScanProgress: (cb: (p: { courseId: number; phase: string; message: string }) => void) => subscribe<{ courseId: number; phase: string; message: string }>('canvas:scan-progress', cb),
     onHlsProgress: (cb: (p: { taskId: string; baseName: string; phase: string; segmentsDone: number; segmentsTotal: number; bytesWritten: number; message?: string }) => void) => subscribe<{ taskId: string; baseName: string; phase: string; segmentsDone: number; segmentsTotal: number; bytesWritten: number; message?: string }>('canvas:hls-progress', cb),
     /** 批量下载与归档课程作业 (Assignments & Submissions) */
@@ -356,15 +420,35 @@ const api = {
       options?: CanvasAssignmentExportOptions
       cloudUserToken?: string
       cloudDestRoot?: string
+      namingTemplate?: string
     }): Promise<{
       ok: boolean
-      results?: Array<{ assignmentName: string; ok: boolean; path?: string; error?: string }>
+      results?: Array<{ assignmentName: string; ok: boolean; path?: string; cloudPath?: string; error?: string }>
       error?: string
     }> =>
       ipcRenderer.invoke('canvas:assignment-download-batch', opts),
     /** 订阅作业归档进度事件 */
     onAssignmentProgress: (cb: (p: { taskId?: string; current: number; total: number; phase: string; assignmentName?: string }) => void) =>
       subscribe<{ taskId?: string; current: number; total: number; phase: string; assignmentName?: string }>('canvas:assignment-progress', cb),
+    /** 在线获取单讲课堂视频 AI 语音逐字稿（不落盘，支持客户端同步预览与检索） */
+    fetchTranscript: (courseId: string | number, token?: string): Promise<{
+      ok: boolean
+      items?: Array<{ startTime: number; endTime: number; text: string }>
+      error?: string
+    }> => ipcRenderer.invoke('canvas:fetch-transcript', { courseId, token }),
+    /** 在线获取单讲课堂实录官方概要与思维导图 (/v1/course/ai/textSummary) */
+    fetchTextSummary: (courseId: string | number, token?: string): Promise<{
+      ok: boolean
+      data?: CanvasLectureTextSummary | null
+      error?: string
+    }> => ipcRenderer.invoke('canvas:fetch-text-summary', { courseId, token }),
+    /** 导出单讲 Canvas 官方 AI 概要 Word 文档 (.docx) */
+    exportSummaryDocx: (courseId: string | number, defaultName?: string, token?: string): Promise<{
+      ok: boolean
+      path?: string
+      canceled?: boolean
+      error?: string
+    }> => ipcRenderer.invoke('canvas:export-summary-docx', { courseId, defaultName, token }),
     /** 导出单讲课堂实录 AI 语音逐字稿与字幕 (.srt / .md) */
     downloadTranscript: (opts: {
       courseName: string
@@ -374,8 +458,10 @@ const api = {
       videoSession?: { beginTime: string; teacher: string; classroom: string }
       destRoot: string
       courseId: string | number
+      namingTemplate?: string
       exportSrt?: boolean
       exportMarkdown?: boolean
+      includeOfficialSummary?: boolean
     }): Promise<{ ok: boolean; srtPath?: string; mdPath?: string; count?: number; error?: string }> =>
       ipcRenderer.invoke('canvas:transcript-download', opts),
     /** 批量导出多讲课堂实录 AI 语音逐字稿与字幕 */
@@ -384,6 +470,7 @@ const api = {
       courseName: string
       term?: string
       destRoot: string
+      namingTemplate?: string
       lectures: Array<{
         lectureName: string
         videoBaseName: string
@@ -392,6 +479,7 @@ const api = {
       }>
       exportSrt?: boolean
       exportMarkdown?: boolean
+      includeOfficialSummary?: boolean
     }): Promise<{
       ok: boolean
       results?: Array<{ lectureName: string; ok: boolean; srtPath?: string; mdPath?: string; count?: number; error?: string }>
@@ -437,6 +525,8 @@ const api = {
       taskId?: string
       /** vod 系统的 videoId（加密串，非数值）。主进程用 resolveIvsVideoId 解析成 PPT API 需要的数值型 ivsVideoId。 */
       ivsVideoId: string
+      refId?: number
+      source?: 'canvas' | 'vsjtu'
       courseName: string
       lectureName: string
       destRoot: string
@@ -446,14 +536,17 @@ const api = {
       videoSession?: { beginTime: string; teacher: string; classroom: string }
       saveImages?: boolean
       cloudDestRoot?: string
+      privateWorker?: PrivateWorkerConfig
+      namingTemplate?: string
     }): Promise<{ ok: boolean; skipped?: boolean; path?: string; cloudPath?: string; error?: string }> =>
       ipcRenderer.invoke('canvas:ppt-download', opts),
-    /** 批量下载多讲 PPT 课件（可选云盘上传）。进度事件 canvas:ppt-progress 带 taskId，
+    /** 批量下载多讲 PPT 课件（可选转存云盘）。进度事件 canvas:ppt-progress 带 taskId，
      *  current/total 为讲次级（X/Y 讲），单讲内图片进度折进 phase。 */
     downloadBatch: (opts: {
       ltiToken?: string
       taskId?: string
-      lectures: Array<{ ivsVideoId: string; lectureName: string; videoSession?: { beginTime: string; teacher: string; classroom: string } }>
+      source?: 'canvas' | 'vsjtu'
+      lectures: Array<{ ivsVideoId: string; refId?: number; lectureName: string; videoSession?: { beginTime: string; teacher: string; classroom: string } }>
       courseName: string
       destRoot: string
       cloudUserToken?: string
@@ -462,6 +555,7 @@ const api = {
       saveImages?: boolean
       cloudDestRoot?: string
       privateWorker?: PrivateWorkerConfig
+      namingTemplate?: string
     }): Promise<{ ok: boolean; results?: Array<{ lectureName: string; ok: boolean; skipped?: boolean; path?: string; cloudPath?: string; error?: string }>; error?: string }> =>
       ipcRenderer.invoke('canvas:ppt-download-batch', opts),
     /** 订阅 PPT 下载进度事件（含 taskId，用于映射到 UI 进度条） */

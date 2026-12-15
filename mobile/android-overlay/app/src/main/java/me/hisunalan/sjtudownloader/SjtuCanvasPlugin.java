@@ -221,10 +221,21 @@ public class SjtuCanvasPlugin extends Plugin {
                 if (!checking.compareAndSet(false, true)) return;
                 io.execute(() -> {
                     boolean ok = false;
+                    HttpURLConnection connection = null;
                     try {
-                        HttpURLConnection connection = connect(BASE + "/api/v1/users/self/profile", null);
-                        ok = connection.getResponseCode() == 200;
-                        connection.disconnect();
+                        connection = connect(BASE + "/api/v1/users/self/profile", null);
+                        int code = connection.getResponseCode();
+                        String finalHost = connection.getURL() != null ? connection.getURL().getHost() : "";
+                        String contentType = connection.getContentType();
+                        boolean isHtml = contentType != null && contentType.toLowerCase(Locale.ROOT).contains("text/html");
+                        if (code == 200 && "oc.sjtu.edu.cn".equalsIgnoreCase(finalHost) && !isHtml) {
+                            String body;
+                            try (InputStream in = connection.getInputStream()) {
+                                body = readString(in);
+                            }
+                            JSONObject profile = new JSONObject(body);
+                            ok = profile.has("id") || profile.has("name");
+                        }
                         if (ok) {
                             verifiedSessionActive = true;
                             lastSilentCanvasFailureAt = 0L;
@@ -236,7 +247,11 @@ public class SjtuCanvasPlugin extends Plugin {
                             // new calendar SSO using the just-authenticated jAccount jar.
                             startSilentCalendarSso();
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Exception ignored) {
+                        ok = false;
+                    } finally {
+                        if (connection != null) connection.disconnect();
+                    }
                     final boolean verified = ok;
                     new Handler(Looper.getMainLooper()).post(() -> {
                         checking.set(false);
@@ -1844,7 +1859,9 @@ public class SjtuCanvasPlugin extends Plugin {
                             JSONObject assignment = raw.optJSONObject("assignment");
                             String date = raw.optString("start_at", raw.optString("due_at", ""));
                             if (date.isEmpty() && assignment != null) date = assignment.optString("due_at", "");
-                            if (date.isEmpty() || !date.startsWith(month)) continue;
+                            String localDay = shanghaiDayFromApi(date);
+                            String monthCheckDay = localDay.isEmpty() ? date : localDay;
+                            if (date.isEmpty() || !monthCheckDay.startsWith(month)) continue;
                             String title = raw.optString("title", "");
                             if (title.isEmpty() && assignment != null) title = assignment.optString("name", "");
                             if (title.isEmpty()) continue;
@@ -1875,7 +1892,9 @@ public class SjtuCanvasPlugin extends Plugin {
                                 JSONObject item = assignments.optJSONObject(i);
                                 if (item == null) continue;
                                 String date = AssignmentStatus.due(item);
-                                if (date.isEmpty() || !date.startsWith(month)) continue;
+                                String localDay = shanghaiDayFromApi(date);
+                                String monthCheckDay = localDay.isEmpty() ? date : localDay;
+                                if (date.isEmpty() || !monthCheckDay.startsWith(month)) continue;
                                 String assignmentId = item.optString("id", String.valueOf(i));
                                 JSObject event = new JSObject();
                                 event.put("id", "assignment:" + id + ":" + assignmentId);
@@ -2114,6 +2133,13 @@ public class SjtuCanvasPlugin extends Plugin {
                 JSObject result = new JSObject();
                 result.put("loggedIn", true);
                 result.put("name", profile.optString("name", ""));
+                String loginId = profile.optString("sis_user_id", "").trim();
+                if (loginId.isEmpty()) loginId = profile.optString("login_id", "").trim();
+                if (loginId.isEmpty()) {
+                    long numId = profile.optLong("id", 0L);
+                    if (numId > 0L) loginId = String.valueOf(numId);
+                }
+                if (!loginId.isEmpty()) result.put("loginId", loginId);
                 result.put("savedSessionEncrypted", vault().hasSavedSession());
                 call.resolve(result);
             } catch (CanvasAuthException expired) {

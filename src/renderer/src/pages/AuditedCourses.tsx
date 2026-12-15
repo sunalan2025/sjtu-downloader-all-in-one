@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react'
 import { useAppStore, useDownloadStats, useEffectiveProgress } from '../store/app'
 import { useShallow } from 'zustand/shallow'
 import { Spinner } from '../components/Spinner'
-import { useDownloadCompletion, useRelogin } from '../hooks/useSharedBrowserHooks'
+import { useDownloadCompletion, useRelogin, usePendingCourseJump } from '../hooks/useSharedBrowserHooks'
 import { isAuthSessionError } from '@shared/utils'
 import { submitDownloadBatch } from '../download/submit'
-import { auditedTaskId } from '../download/taskIds'
+import { resolveLocalDestination } from '../download/destination'
+import { auditedTaskId, auditedPptItemTaskId, auditedPptPdfBatchTaskId } from '../download/taskIds'
 import { computeBatchStats } from '../download/progress'
 import type {
   AuditCourseDetail,
@@ -18,9 +19,7 @@ import type {
 import {
   GlobalCtrlButton,
   ProgressBar,
-  NetdiskViewModeSwitch,
   TaskCtrlButtons,
-  SearchInput,
   triStateFromCount
 } from '../components/DownloadUI'
 import {
@@ -93,7 +92,8 @@ export function AuditedCourses() {
     resetScanResults,
     setDownloading,
     courseViewMode, setCourseViewMode,
-    videoQualityOption
+    videoQualityOption,
+    videoPerspectivePreference
   } = useAppStore(useShallow(s => ({
     scanState: s.scanState,
     scanMessage: s.scanMessage,
@@ -109,23 +109,30 @@ export function AuditedCourses() {
     setDownloading: s.setDownloading,
     courseViewMode: s.courseViewMode,
     setCourseViewMode: s.setCourseViewMode,
-    videoQualityOption: s.videoQualityOption
+    videoQualityOption: s.videoQualityOption,
+    videoPerspectivePreference: s.videoPerspectivePreference
   })))
 
   // ── 辅助：both 模式下判断单个任务是否完成 / 出错 ──
   const isBothMode = downloadMode === 'both' && Object.keys(cloudLinkedIds).length > 0
-  const [searchQuery, setSearchQuery] = useState('')
+  const activeTab = useAppStore(s => s.activeTab)
+  const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
+  const setActiveExplorerContext = useAppStore(s => s.setActiveExplorerContext)
   const [navState, setNavState] = useState<NetdiskNavState>({ level: 'root' })
+  const searchQuery = activeTab === 'audited' && navState.level === 'root' ? globalSearchQuery : ''
+
+  useEffect(() => {
+    setActiveExplorerContext('audited', { courseId: navState.courseId, categoryId: navState.categoryId })
+  }, [navState.courseId, navState.categoryId, setActiveExplorerContext])
 
   // ── 搜索筛选 ──
   const filteredCourses = useMemo(() => {
     if (!searchQuery.trim()) return courses
-    const q = searchQuery.trim().toLowerCase()
-    return courses.filter(c =>
-      c.name.toLowerCase().includes(q) ||
-      (c.courseCode && c.courseCode.toLowerCase().includes(q)) ||
-      (c.teacher && c.teacher.toLowerCase().includes(q))
-    )
+    const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    return courses.filter(c => {
+      const hay = `${c.name} ${c.courseCode || ''} ${c.teacher || ''} ${c.org || ''} ${c.term || ''}`.toLowerCase()
+      return terms.every(term => hay.includes(term))
+    })
   }, [courses, searchQuery])
 
   // PERF: stable key that only changes when the actual task arrays change (not just
@@ -141,7 +148,6 @@ export function AuditedCourses() {
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tasksKey])
-  const selectedCount = selected.size
 
   // 选中任务的 id 列表 —— 喂给 useDownloadStats 做编码统计，
   // 避免顶层订阅整个 progress map 导致每 2s 进度回调都重渲染 Browser + ActionBar
@@ -149,7 +155,12 @@ export function AuditedCourses() {
     () => allTasks.filter(t => selected.has(t.taskId)).map(t => t.taskId),
     [allTasks, selected]
   )
-  const stats = useDownloadStats(selectedTaskIds, isBothMode)
+  const batchTaskIds = useAppStore(s => s.batchTaskIds)
+  const trackedTaskIds = useMemo(
+    () => (batchTaskIds.length > 0 ? batchTaskIds : selectedTaskIds),
+    [batchTaskIds, selectedTaskIds]
+  )
+  const stats = useDownloadStats(trackedTaskIds, isBothMode)
 
   // 进入页面自动扫描，防止 strict-mode 双调用用 ref 锁一下
   const scanStartedRef = useRef(false)
@@ -244,10 +255,25 @@ export function AuditedCourses() {
     void runScan()
   }, [runScan, scanState])
 
+  useEffect(() => {
+    if (!window.api?.ppt?.onProgress) return
+    return window.api.ppt.onProgress(p => {
+      if (!p.taskId || !p.taskId.startsWith('audited_ppt_')) return
+      useAppStore.getState().applyProgress({
+        taskId: p.taskId,
+        state: 'downloading',
+        received: p.current,
+        total: p.total,
+        fileName: p.lectureName ? `${p.lectureName} · PPT课件` : undefined,
+        message: p.phase
+      })
+    })
+  }, [])
+
   // 全任务都到 final 状态时收尾（使用共享 hook）
   // [Bug 29 Fix] 传入 skipWhenEmpty=true：当 selectedTaskIds 为空时不要立即判定完成，
   // 因为 main 进程中的任务可能仍在运行（用户取消全选不会取消已开始的任务）。
-  useDownloadCompletion(selectedTaskIds, stats.active, true, stats.done, stats.failed)
+  useDownloadCompletion(trackedTaskIds, stats.active, true, stats.done, stats.failed)
 
   // [Bug Fix] 下载进行中锁定选择：selectedTaskIds 派生自实时 selected，若下载开始后
   // 用户取消勾选部分任务，selectedTaskIds 缩小，剩余选中项跑完就 active===0 →
@@ -262,10 +288,28 @@ export function AuditedCourses() {
     toggleSelectMany(ids, on)
   }, [downloading, toggleSelectMany])
 
-  const onDownload = async (): Promise<void> => {
-    if (selectedCount === 0 || downloading) return
+  const onDownload = async (overrideSelected?: Set<string>): Promise<void> => {
+    const activeSelection = overrideSelected ?? selected
+    if (activeSelection.size === 0 || downloading) return
 
-    const chosen = allTasks.filter(t => selected.has(t.taskId))
+    const curProgress = useAppStore.getState().progress
+    const curDownloadMode = useAppStore.getState().downloadMode
+    const curLinked = useAppStore.getState().cloudLinkedIds
+    const snap = useAppStore.getState()
+    const needsLocal = curDownloadMode === 'local' || curDownloadMode === 'both'
+    const needsCloud = curDownloadMode === 'cloud' || curDownloadMode === 'both'
+
+    const chosen = allTasks.filter(t => activeSelection.has(t.taskId))
+
+    // 筛选已选中的旁听 PPT 课件任务（每讲从 teacherTasks 读取 refId）
+    const selectedPptByCourse = new Map<number, { course: Course; lectures: VideoTask[] }>()
+    for (const c of courses) {
+      const courseTeacherTasks = (tasksByCourse[c.id] ?? EMPTY_TASKS).filter(t => t.angle === 0)
+      const picked = courseTeacherTasks.filter(t => activeSelection.has(auditedPptItemTaskId(c.id, t.videoId)))
+      if (picked.length > 0) {
+        selectedPptByCourse.set(c.id, { course: c, lectures: picked })
+      }
+    }
 
     // 清空上一轮 batchTaskIds（不动 progress——progress 的 done 态用于下方跳过已完成），
     // 避免底部动作岛进度环的 total 跨批次累积。
@@ -280,9 +324,6 @@ export function AuditedCourses() {
     }
 
     // 构建需要处理的任务 spec：跳过已完全完成的（本地 done 且云端 done）
-    const curProgress = useAppStore.getState().progress
-    const curDownloadMode = useAppStore.getState().downloadMode
-    const curLinked = useAppStore.getState().cloudLinkedIds
     const specs: DownloadTaskSpec[] = []
     for (const items of byLecture.values()) {
       for (const t of items) {
@@ -294,7 +335,7 @@ export function AuditedCourses() {
           || curProgress[cloudId]?.state === 'done'
           || curProgress[cloudId]?.state === 'skipped'
         if (localDone && cloudDone) continue
-        const isAudioOnly = useAppStore.getState().videoQualityOption === 'audio_only'
+        const isAudioOnly = snap.videoQualityOption === 'audio_only'
         // 在仅提取音频模式下，自动跳过无声/重复的 PPT 视角 (angle=3)，只保留教师视角 (angle=0)！
         if (isAudioOnly && t.angle === 3) continue
         const finalFileName = isAudioOnly ? t.fileName.replace(/\.mp4$/, '.m4a') : t.fileName
@@ -303,6 +344,10 @@ export function AuditedCourses() {
           taskId: t.taskId,
           url: '',
           courseName: t.courseName,
+          term: t.term,
+          teacher: t.teacher,
+          category: isAudioOnly ? '教师原声音频' : (t.angle === 3 ? '课堂PPT实录' : '教师实录'),
+          platform: '旁听课程',
           fileName: finalFileName,
           refId: t.refId,
           angle: t.angle,
@@ -311,19 +356,177 @@ export function AuditedCourses() {
       }
     }
 
-    if (specs.length === 0) return
+    if (specs.length === 0 && selectedPptByCourse.size === 0) return
     setDownloading(true)
 
-    // [Phase 1] 提交编排收口到领域层 submitDownloadBatch：占位 pending、
-    // batchTaskIds、both 镜像、IPC 启动与失败回滚统一处理。
-    const result = await submitDownloadBatch(specs, {
-      isBothMode: downloadMode === 'both',
-      existingCloudLinkedIds: curLinked
-    })
-    if (!result.ok) {
+    let videoBatchStarted = false
+    if (specs.length > 0) {
+      // [Phase 1] 提交编排收口到领域层 submitDownloadBatch：占位 pending、
+      // batchTaskIds、both 镜像、IPC 启动与失败回滚统一处理。
+      const result = await submitDownloadBatch(specs, {
+        isBothMode: downloadMode === 'both',
+        existingCloudLinkedIds: curLinked
+      })
+      videoBatchStarted = result.ok
+    }
+
+    if (selectedPptByCourse.size > 0) {
+      const localDestRoot = needsLocal ? await resolveLocalDestination(curDownloadMode, snap.localDestRoot) : ''
+      const workerEnabled = Boolean(snap.privateWorkerConfig?.enabled && snap.privateWorkerConfig.endpointUrl?.trim())
+      const pptStorageMode = workerEnabled && snap.privateWorkerConfig?.storageMode === 'server_local'
+        ? 'server_local'
+        : curDownloadMode === 'cloud'
+          ? 'cloudpan'
+          : undefined
+      for (const [cid, { course, lectures }] of selectedPptByCourse) {
+        const courseName = [course.name, course.teacher || '未署名'].filter(Boolean).join('-')
+        const pptTaskId = auditedPptPdfBatchTaskId(cid)
+        snap.addBatchTaskIds([pptTaskId])
+        snap.applyProgress({
+          taskId: pptTaskId,
+          state: 'pending',
+          received: 0,
+          total: lectures.length,
+          fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
+          courseName,
+          storageMode: pptStorageMode,
+          transferKind: pptStorageMode === 'server_local' ? 'worker-relay' : curDownloadMode === 'cloud' ? 'cloud-stream' : 'course-download',
+          message: `正在获取PPT课件 (${lectures.length} 讲)…`
+        })
+        try {
+          if (needsCloud && !snap.cloudUserToken && pptStorageMode !== 'server_local') {
+            throw new Error('请先连接交大云盘')
+          }
+          const r = await window.api.ppt.downloadBatch({
+            source: 'vsjtu',
+            taskId: pptTaskId,
+            lectures: lectures.map(l => ({
+              ivsVideoId: String(l.refId),
+              refId: l.refId,
+              lectureName: `${l.lectureLabel}${l.lectureDate ? ` ${l.lectureDate.slice(0, 10)}` : ''}`
+            })),
+            courseName,
+            destRoot: localDestRoot,
+            cloudUserToken: needsCloud ? snap.cloudUserToken ?? undefined : undefined,
+            conflictStrategy: snap.fileConflictStrategy,
+            term: course.term,
+            saveImages: snap.pptSaveImages,
+            cloudDestRoot: snap.cloudDestRoot,
+            privateWorker: snap.privateWorkerConfig,
+            namingTemplate: snap.namingTemplate
+          })
+          const successCount = r.results?.filter(x => x.ok && !x.skipped).length ?? 0
+          const skippedCount = r.results?.filter(x => x.skipped).length ?? 0
+          const failCount = (r.results?.length ?? 0) - successCount - skippedCount
+          const parts: string[] = []
+          if (successCount > 0) parts.push(`${successCount}成功`)
+          if (skippedCount > 0) parts.push(`${skippedCount}跳过`)
+          if (failCount > 0) parts.push(`${failCount}失败`)
+          snap.applyProgress({
+            taskId: pptTaskId,
+            state: !r.ok || failCount > 0 ? 'error' : 'done',
+            received: successCount,
+            total: lectures.length,
+            fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
+            courseName,
+            filePath: (needsLocal || pptStorageMode === 'server_local') ? r.results?.find(x => x.path)?.path : undefined,
+            cloudPath: r.results?.find(x => x.cloudPath)?.cloudPath,
+            storageMode: pptStorageMode,
+            message: !r.ok ? (r.error || 'PPT获取失败') : `PPT: ${parts.join('，') || '无操作'}`
+          })
+        } catch (err) {
+          snap.applyProgress({
+            taskId: pptTaskId,
+            state: 'error',
+            received: 0,
+            total: lectures.length,
+            fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
+            courseName,
+            storageMode: pptStorageMode,
+            message: err instanceof Error ? err.message : 'PPT获取失败'
+          })
+        }
+      }
+    }
+
+    if (!videoBatchStarted) {
       setDownloading(false)
     }
   }
+
+  // 单讲旁听 PPT 课件（图片/PDF）直下/转存通道
+  const handleSingleAuditedPpt = useCallback(
+    async (course: Course, task: VideoTask) => {
+      const snap = useAppStore.getState()
+      const taskId = auditedPptItemTaskId(course.id, task.videoId)
+      if (['pending', 'downloading', 'uploading'].includes(snap.progress[taskId]?.state ?? '')) return
+      const needsLocal = snap.downloadMode === 'local' || snap.downloadMode === 'both'
+      const needsCloud = snap.downloadMode !== 'local'
+      const workerEnabled = Boolean(snap.privateWorkerConfig?.enabled && snap.privateWorkerConfig.endpointUrl?.trim())
+      const pptStorageMode = workerEnabled && snap.privateWorkerConfig?.storageMode === 'server_local'
+        ? 'server_local'
+        : snap.downloadMode === 'cloud'
+          ? 'cloudpan'
+          : undefined
+      const lectureName = `${task.lectureLabel}${task.lectureDate ? ` ${task.lectureDate.slice(0, 10)}` : ''}`
+      if (!useAppStore.getState().downloading) snap.resetBatchTaskIds()
+    snap.addBatchTaskIds([taskId])
+      snap.applyProgress({
+        taskId,
+        state: 'pending',
+        received: 0,
+        total: 0,
+        courseName: task.courseName,
+        fileName: `${lectureName} · PPT课件`,
+        storageMode: pptStorageMode,
+        transferKind: pptStorageMode === 'server_local' ? 'worker-relay' : snap.downloadMode === 'cloud' ? 'cloud-stream' : 'course-download',
+        message: '准备提取单讲 PPT 课件…'
+      })
+      try {
+        const localDestRoot = needsLocal ? await resolveLocalDestination(snap.downloadMode, snap.localDestRoot) : ''
+        if (needsCloud && !snap.cloudUserToken && pptStorageMode !== 'server_local') {
+          throw new Error('请先连接交大云盘')
+        }
+        const r = await window.api.ppt.download({
+          source: 'vsjtu',
+          refId: task.refId,
+          taskId,
+          ivsVideoId: String(task.refId),
+          courseName: task.courseName,
+          lectureName,
+          destRoot: localDestRoot,
+          cloudUserToken: needsCloud ? snap.cloudUserToken ?? undefined : undefined,
+          conflictStrategy: snap.fileConflictStrategy,
+          term: course.term,
+          saveImages: snap.pptSaveImages,
+          cloudDestRoot: snap.cloudDestRoot,
+          privateWorker: snap.privateWorkerConfig,
+          namingTemplate: snap.namingTemplate
+        })
+        if (!r.ok) throw new Error(r.error || '单讲 PPT 课件获取失败')
+        snap.applyProgress({
+          taskId,
+          state: r.skipped ? 'skipped' : 'done',
+          received: 1,
+          total: 1,
+          filePath: (needsLocal || pptStorageMode === 'server_local') ? r.path : undefined,
+          cloudPath: r.cloudPath,
+          storageMode: pptStorageMode,
+          message: r.skipped ? '已存在，跳过' : '单讲 PPT 课件已完成'
+        })
+      } catch (error) {
+        snap.applyProgress({
+          taskId,
+          state: 'error',
+          received: 0,
+          total: 0,
+          storageMode: pptStorageMode,
+          message: error instanceof Error ? error.message : '单讲 PPT 课件获取失败'
+        })
+      }
+    },
+    []
+  )
 
   // 单条极速下载/上传通道
   const handleSingleDownloadTask = useCallback(
@@ -335,12 +538,17 @@ export function AuditedCourses() {
         taskId: task.taskId,
         url: '',
         courseName: task.courseName,
+        term: task.term,
+        teacher: task.teacher,
+        category: isAudioOnly ? '教师原声音频' : (task.angle === 3 ? '课堂PPT实录' : '教师实录'),
+        platform: '旁听课程',
         fileName: finalFileName,
         refId: task.refId,
         angle: task.angle,
         extractAudio: isAudioOnly
       }
       const curLinked = useAppStore.getState().cloudLinkedIds
+      if (!useAppStore.getState().downloading) useAppStore.getState().resetBatchTaskIds()
       setDownloading(true)
       const result = await submitDownloadBatch([spec], {
         isBothMode: downloadMode === 'both',
@@ -383,14 +591,19 @@ export function AuditedCourses() {
   const netdiskCourses = useMemo<NetdiskCourseItem[]>(() => {
     return filteredCourses.map(c => {
       const tasks = tasksByCourse[c.id] ?? EMPTY_TASKS
-      const taskIds = tasks.map(t => t.taskId)
-      const selCount = tasks.filter(t => selected.has(t.taskId)).length
-      const triState = triStateFromCount(selCount, tasks.length)
-
-      // 教师实录与 PPT 画面
-      const isAudioOnly = videoQualityOption === 'audio_only'
+      // 按全局视角 / 仅音频设置严格过滤可见文件夹
+      const isAudioOnly = videoQualityOption === 'audio_only' || videoPerspectivePreference === 'audio'
+      const showTeacherFolder = isAudioOnly || videoPerspectivePreference === 'teacher' || videoPerspectivePreference === 'all'
+      const showPptFolders = !isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')
       const teacherTasks = tasks.filter(t => t.angle === 0)
       const pptTasks = tasks.filter(t => t.angle === 3)
+      const pptPdfIds = teacherTasks.map(t => auditedPptItemTaskId(c.id, t.videoId))
+      const selectableIds = [
+        ...(showTeacherFolder ? teacherTasks.map(t => t.taskId) : []),
+        ...(showPptFolders ? [...pptTasks.map(t => t.taskId), ...pptPdfIds] : [])
+      ]
+      const selCount = selectableIds.filter(id => selected.has(id)).length
+      const triState = triStateFromCount(selCount, selectableIds.length)
 
       const teacherItems: NetdiskFileItem[] = teacherTasks.map(t => ({
         id: t.taskId,
@@ -402,6 +615,16 @@ export function AuditedCourses() {
         selected: selected.has(t.taskId),
         onToggle: () => onToggle(t.taskId),
         onDownloadSingle: () => { void handleSingleDownloadTask(t) },
+        lecturePreview: {
+          platform: 'audited',
+          courseName: c.name,
+          term: c.term,
+          categoryName: isAudioOnly ? '教师原声音频 (M4A)' : '教师实录 (MP4)',
+          taskId: t.taskId,
+          isAudio: isAudioOnly,
+          auditedRefId: t.refId,
+          candidateFileNames: [t.fileName]
+        },
         renderExtra: (
           <AuditedItemProgress
             tid={t.taskId}
@@ -430,6 +653,18 @@ export function AuditedCourses() {
           if (isAudioOnly) return
           void handleSingleDownloadTask(t)
         },
+        lecturePreview: isAudioOnly
+          ? undefined
+          : {
+              platform: 'audited',
+              courseName: c.name,
+              term: c.term,
+              categoryName: '课堂PPT实录 (MP4)',
+              taskId: t.taskId,
+              isAudio: false,
+              auditedRefId: t.refId,
+              candidateFileNames: [t.fileName]
+            },
         renderExtra: (
           <AuditedItemProgress
             tid={t.taskId}
@@ -440,38 +675,74 @@ export function AuditedCourses() {
         )
       }))
 
+      const pptPdfItems: NetdiskFileItem[] = teacherTasks.map(t => {
+        const pid = auditedPptItemTaskId(c.id, t.videoId)
+        return {
+          id: pid,
+          name: `${c.name} - ${t.lectureLabel} PPT课件.pdf`,
+          type: 'PDF',
+          date: t.lectureDate,
+          selected: selected.has(pid),
+          onToggle: () => onToggle(pid),
+          onDownloadSingle: () => { void handleSingleAuditedPpt(c, t) },
+          renderExtra: (
+            <AuditedItemProgress
+              tid={pid}
+              onPauseTask={onPauseTask}
+              onCancelTask={onCancelTask}
+              onResumeTask={onResumeTask}
+            />
+          )
+        }
+      })
+
       const teacherSelCount = teacherTasks.filter(t => selected.has(t.taskId)).length
       const pptSelCount = pptTasks.filter(t => selected.has(t.taskId)).length
+      const pptPdfSelCount = pptPdfIds.filter(id => selected.has(id)).length
 
-      const categories: NetdiskCategoryItem[] = [
-        {
+      const categories: NetdiskCategoryItem[] = []
+      if (showTeacherFolder) {
+        categories.push({
           id: 'teacher',
           chipKey: 'videos',
-          name: isAudioOnly ? '🎵 教师原声音频 (M4A)' : '👨‍🏫 教师实录 (MP4)',
+          name: isAudioOnly ? '教师原声音频 (M4A)' : '教师实录 (MP4)',
           icon: isAudioOnly ? 'audio' : 'video',
           state: triStateFromCount(teacherSelCount, teacherTasks.length),
           onToggle: () => {
-            toggleSelectMany(teacherTasks.map(t => t.taskId), teacherSelCount === 0)
+            onToggleMany(teacherTasks.map(t => t.taskId), teacherSelCount === 0)
           },
           items: teacherItems,
           emptyMessage: isAudioOnly ? '暂无教师音频录像' : '暂无教师视角录像'
-        },
-        {
-          id: 'ppt',
-          chipKey: 'videos',
-          name: isAudioOnly ? '📑 课堂PPT实录 (无独立音频)' : '📑 课堂PPT实录 (MP4)',
-          icon: 'presentation',
-          state: isAudioOnly ? 'none' : triStateFromCount(pptSelCount, pptTasks.length),
-          disabled: isAudioOnly,
-          disabledReason: isAudioOnly ? '无独立音频流' : undefined,
-          onToggle: () => {
-            if (isAudioOnly) return
-            toggleSelectMany(pptTasks.map(t => t.taskId), pptSelCount === 0)
+        })
+      }
+      if (showPptFolders) {
+        categories.push(
+          {
+            id: 'ppt',
+            chipKey: 'videos',
+            name: '课堂PPT实录 (MP4)',
+            icon: 'video',
+            state: triStateFromCount(pptSelCount, pptTasks.length),
+            onToggle: () => {
+              onToggleMany(pptTasks.map(t => t.taskId), pptSelCount === 0)
+            },
+            items: pptItems,
+            emptyMessage: '暂无课堂PPT视角录像'
           },
-          items: pptItems,
-          emptyMessage: '暂无课堂PPT视角录像'
-        }
-      ]
+          {
+            id: 'pptPdf',
+            chipKey: 'pptPdf',
+            name: 'PPT课件 (PDF/图片)',
+            icon: 'presentation',
+            state: triStateFromCount(pptPdfSelCount, pptPdfItems.length),
+            onToggle: () => {
+              onToggleMany(pptPdfIds, pptPdfSelCount === 0)
+            },
+            items: pptPdfItems,
+            emptyMessage: '暂无可用讲次的 PPT 课件'
+          }
+        )
+      }
 
       // 统计进度（[Phase 1] 收口到领域层 computeBatchStats，消除与 Canvas/Cnmooc 的三份手抄）
       let stats: ReturnType<typeof computeBatchStats> | undefined
@@ -495,10 +766,10 @@ export function AuditedCourses() {
         teacher: c.teacher,
         term: c.term,
         state: triState,
-        itemCount: tasks.length,
+        itemCount: selectableIds.length,
         categories,
         onToggle: () => {
-          onToggleMany(taskIds, triState === 'none')
+          onToggleMany(selectableIds, triState === 'none')
         },
         summary: stats && (stats.done > 0 || stats.active > 0 || stats.failed > 0)
           ? { done: stats.done, downloading: stats.active, errors: stats.failed, inflight: stats.inflight, total: stats.total }
@@ -507,8 +778,8 @@ export function AuditedCourses() {
     })
   }, [
     filteredCourses, tasksByCourse, selected, progressMap, isBothMode,
-    cloudLinkedIds, onToggleMany, onToggle, toggleSelectMany, onPauseTask, onCancelTask, onResumeTask,
-    videoQualityOption, handleSingleDownloadTask
+    cloudLinkedIds, onToggleMany, onToggle, onPauseTask, onCancelTask, onResumeTask,
+    videoQualityOption, videoPerspectivePreference, handleSingleDownloadTask, handleSingleAuditedPpt
   ])
 
   const handleRelogin = useRelogin()
@@ -532,65 +803,67 @@ export function AuditedCourses() {
     [tasksByCourse]
   )
 
+  const jumpToCourse = useCallback((courseId: number | string) => {
+    handleNavigate({ level: 'course', courseId: Number(courseId) })
+  }, [handleNavigate])
+  usePendingCourseJump('audited', jumpToCourse)
+
   return (
     <div className="ui-page">
-      {/* 顶部粘性操作栏 (搜索 + 刷新 + 已选统计 + 全选 + 立即下载) */}
-      <div className="ui-toolbar justify-between sticky top-0 z-30 no-drag">
-        <div className="flex min-w-0 flex-wrap items-center gap-3">
-          <SearchInput
-            value={searchQuery}
-            onChange={setSearchQuery}
-            placeholder="搜索旁听课程/教师..."
-            className="h-9 w-48"
-          />
-
-          {scanState === 'scanning' && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-text-2">
-              <Spinner size={12} /> {scanMessage}
-            </span>
-          )}
-        </div>
-
-        {/* 右侧：下载控制 + 视图切换 */}
-        <div className="flex min-w-0 flex-wrap items-center gap-3">
-          {downloading && (
-            <div className="flex items-center gap-1 rounded-xl bg-surface-2 p-1">
-              <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部下载任务" />
-              <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部下载任务" />
-              <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部下载任务" />
-            </div>
-          )}
-
-          <NetdiskViewModeSwitch
-            mode={courseViewMode}
-            onChange={setCourseViewMode}
-          />
-        </div>
-      </div>
-
-      <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 min-h-0 overflow-hidden">
         {scanState === 'scanning' && courses.length === 0 && <ScanningHero msg={scanMessage} />}
-        {scanState === 'error' && (
+        {scanState === 'error' && courses.length === 0 && (
           <ErrorHero msg={scanMessage} onRetry={() => void runScan()} onRelogin={handleRelogin} />
         )}
         {scanState === 'done' && courses.length === 0 && <EmptyHero />}
-        {scanState === 'done' && courses.length > 0 && filteredCourses.length === 0 && (
-          <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
-            <div className="text-base font-medium text-text-1">没有匹配的旁听课程</div>
-            <div className="mt-2 text-sm text-text-3">请尝试更改搜索关键词</div>
-          </div>
-        )}
-        {filteredCourses.length > 0 && (
+        {courses.length > 0 && (
           <NetdiskCourseExplorer
             courses={netdiskCourses}
             viewMode={courseViewMode}
+            onViewModeChange={setCourseViewMode}
             navState={navState}
             onNavigate={handleNavigate}
             onDownloadSingle={item => {
               if (item.onDownloadSingle) item.onDownloadSingle()
             }}
+            onDownloadEntries={files => void onDownload(new Set(files.map(f => f.id)))}
             onStartDownload={() => void onDownload()}
             hideCategoryChips
+            emptySearchPlaceholder={
+              <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
+                <div className="text-base font-medium text-text-1">没有匹配的旁听课程</div>
+                <div className="mt-2 text-sm text-text-3">请尝试更改搜索关键词</div>
+              </div>
+            }
+            toolbarStatus={
+              scanState === 'scanning' ? (
+                <span className="inline-flex items-center gap-1.5 text-xs text-text-3 whitespace-nowrap">
+                  <Spinner size={12} /> {scanMessage}
+                </span>
+              ) : undefined
+            }
+            toolbarControls={
+              downloading ? (
+                <div className="flex items-center gap-1 rounded-lg bg-surface-2 p-0.5">
+                  <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部下载任务" />
+                  <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部下载任务" />
+                  <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部下载任务" />
+                </div>
+              ) : undefined
+            }
+            moreMenuExtra={closeMenu => (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeMenu()
+                  void runScan()
+                }}
+                className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-text-1 transition-colors hover:bg-surface-2 cursor-pointer"
+              >
+                刷新课程列表
+              </button>
+            )}
           />
         )}
       </div>

@@ -6,7 +6,7 @@ import type Electron from 'electron'
 import { writeFileSync } from 'node:fs'
 import type { ScheduleEvent, IcsExportOptions, ScheduleFetchResult, IcsExportResult, JiaowuScheduleResult } from '../../shared/types'
 import { fetchAllScheduleEvents, fetchJiaowuSchedule } from './schedule-fetcher'
-import { generateIcsContent } from './ics-generator'
+import { generateIcsWithStats } from './ics-generator'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 
 let appSession: Electron.Session | null = null
@@ -86,13 +86,17 @@ export function registerScheduleHandlers(
           targetPath = res.filePath
         }
 
-        const icsText = generateIcsContent(events, options)
+        const { content: icsText, count, skippedCount } = generateIcsWithStats(events, options)
+        if (count === 0) {
+          return { ok: false, error: '当前没有包含有效时间的日程可导出' }
+        }
         writeFileSync(targetPath, icsText, 'utf-8')
 
         return {
           ok: true,
           path: targetPath,
-          count: events.length
+          count,
+          skippedCount
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)

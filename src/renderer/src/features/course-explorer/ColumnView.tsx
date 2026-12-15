@@ -1,11 +1,11 @@
 import { useMemo, useEffect, useRef, useState, useCallback } from 'react'
-import { TriCheckbox, ItemCheckbox, FileTypeBadge, MacOSFolderIcon, formatBytes } from '../../components/DownloadUI'
+import { TriCheckbox, ItemCheckbox, MacOSFolderIcon, MacOSDocumentIcon, formatBytes } from '../../components/DownloadUI'
 import { Spinner } from '../../components/Spinner'
 import { EmptyState } from '../../components/ui'
 import type { DownloadMode } from '@shared/types'
 import { type VideoPerspective } from '../../components/FloatingCommandIsland'
 import { NetdiskCourseItem, NetdiskCategoryItem, NetdiskFileItem } from './model'
-import { groupCoursesByTerm, getTermTriState, toggleTermCourses, CategoryIcon } from './shared'
+import { groupCoursesByTerm, getTermTriState, toggleTermCourses } from './shared'
 import { FileDetailInspector } from './Inspectors'
 import { CourseSelectionSurface, selectableCourses, selectableCategories, selectableFiles } from './Selection'
 
@@ -161,7 +161,7 @@ export function ColumnView({
                         >
                           <TriCheckbox state={termState} size="sm" />
                         </span>
-                        <span className="truncate">📅 {group.term}</span>
+                        <span className="truncate">{group.term}</span>
                       </div>
                       <span className="font-mono text-text-4 shrink-0">{group.items.length}</span>
                     </div>
@@ -220,7 +220,7 @@ export function ColumnView({
                     >
                       <TriCheckbox state={cat.state} size="sm" />
                     </span>
-                    <CategoryIcon icon={cat.icon} />
+                    <MacOSFolderIcon size={24} />
                     <span className="truncate text-xs min-w-0 flex-1">{cat.name}</span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0 ml-1.5">
@@ -294,7 +294,7 @@ export function ColumnView({
                           }}
                         />
                       </span>
-                      <FileTypeBadge filename={item.name} type={item.type} />
+                      <MacOSDocumentIcon filename={item.name} type={item.type} size={24} />
                       <span
                         className={`min-w-0 flex-1 truncate text-xs ${item.disabled ? 'text-text-3' : 'text-text-1'}`}
                         title={item.name}

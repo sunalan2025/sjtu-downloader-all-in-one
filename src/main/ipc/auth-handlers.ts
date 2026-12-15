@@ -1,8 +1,15 @@
 import { ipcMain } from 'electron'
 import { V_SJTU_API } from '../../shared/types'
 import { clearCachedCredentials } from '../cloudpan'
+import { suspendQoderForLogout } from '../ai/qoder-service'
+import { autoBootstrapQoderOnLogin } from '../ai/qoder-auth'
 import { clearSjtuSessionCookies } from '../session'
-import { invalidateVshareLogin } from '../canvas/video-tokens'
+import {
+  invalidateVshareLogin,
+  clearVodChannelsCache,
+  clearExtToolTokenCache
+} from '../canvas/video-tokens'
+import { clearLtiTokenCache } from '../canvas/scanner'
 import { invalidateCnmoocLogin } from '../cnmooc/orchestrator'
 import { invalidateCanvasLogin } from '../canvas/orchestrator'
 import { invalidateCalendarLogin } from '../schedule/schedule-fetcher'
@@ -22,6 +29,9 @@ import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-gua
  */
 export async function clearSjtuSession(): Promise<void> {
   await clearSjtuSessionCookies()
+  clearLtiTokenCache()
+  clearVodChannelsCache()
+  clearExtToolTokenCache()
   invalidateVshareLogin()
   invalidateCnmoocLogin()
   invalidateCanvasLogin()
@@ -42,12 +52,16 @@ export function registerAuthHandlers(): void {
 
   handle('auth:set-jwt-token', (_e, token: string | null, userInfo?: { name?: string; studentId?: string }) => {
     setJwtToken(token, userInfo)
+    if (token) {
+      void autoBootstrapQoderOnLogin().catch(() => undefined)
+    }
     return { ok: true }
   })
 
   handle('auth:logout', async () => {
     clearAuthState()
     clearCachedCredentials()
+    await suspendQoderForLogout().catch(() => undefined)
     await clearSjtuSession()
     return { loggedIn: false, checkedAt: new Date().toISOString() }
   })
@@ -72,6 +86,9 @@ export function registerAuthHandlers(): void {
   handle('auth:exchange-code', async (_e, code: string) => {
     if (!code) return { success: false }
     const token = await exchangeVsjtuJwtByCode(code)
+    if (token) {
+      void autoBootstrapQoderOnLogin().catch(() => undefined)
+    }
     return { success: !!token, token }
   })
 

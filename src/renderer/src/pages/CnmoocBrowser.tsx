@@ -3,17 +3,15 @@ import { useShallow } from 'zustand/shallow'
 import { useAppStore, useDownloadStats, useEffectiveProgress } from '../store/app'
 import {
   useDownloadCompletion,
-  useRelogin
+  useRelogin,
+  usePendingCourseJump
 } from '../hooks/useSharedBrowserHooks'
 import { isAuthSessionError } from '@shared/utils'
 import { prefetchCnmoocCourses } from '../services/prefetch'
 import {
   GlobalCtrlButton,
-  NetdiskViewModeSwitch,
   ProgressBar,
-  ResourceTypeSegmented,
   TaskCtrlButtons,
-  SearchInput,
   triStateFromCount
 } from '../components/DownloadUI'
 import {
@@ -200,8 +198,15 @@ export function CnmoocBrowser() {
     }))
   )
 
-  const [searchQuery, setSearchQuery] = useState('')
+  const activeTab = useAppStore(s => s.activeTab)
+  const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
+  const setActiveExplorerContext = useAppStore(s => s.setActiveExplorerContext)
   const [navState, setNavState] = useState<NetdiskNavState>({ level: 'root' })
+  const searchQuery = activeTab === 'cnmooc' && navState.level === 'root' ? globalSearchQuery : ''
+
+  useEffect(() => {
+    setActiveExplorerContext('cnmooc', { courseId: navState.courseId, categoryId: navState.categoryId })
+  }, [navState.courseId, navState.categoryId, setActiveExplorerContext])
 
   // 摊平所有条目的 taskId（用于全选 / 计数 / 统计）。
   const allTaskIds = useMemo(() => {
@@ -223,14 +228,18 @@ export function CnmoocBrowser() {
     }
     return out
   }, [courses, courseData, resourceFilter, videoQualityOption])
-  const selectedCount = selected.size
 
   const selectedTaskIds = useMemo(
     () => allTaskIds.filter(id => selected.has(id)),
     [allTaskIds, selected]
   )
+  const batchTaskIds = useAppStore(s => s.batchTaskIds)
+  const trackedTaskIds = useMemo(
+    () => (batchTaskIds.length > 0 ? batchTaskIds : selectedTaskIds),
+    [batchTaskIds, selectedTaskIds]
+  )
   const isBothMode = downloadMode === 'both'
-  const stats = useDownloadStats(selectedTaskIds, isBothMode)
+  const stats = useDownloadStats(trackedTaskIds, isBothMode)
 
   // ─── 扫描：课程列表 + 并行拉取每门课章节（仅 HTML，不预探直链） ───
   const scanStartedRef = useRef(false)
@@ -250,19 +259,18 @@ export function CnmoocBrowser() {
   // 搜索过滤课程
   const filteredCourses = useMemo(() => {
     if (!searchQuery.trim()) return courses
-    const q = searchQuery.trim().toLowerCase()
-    return courses.filter(c =>
-      c.name.toLowerCase().includes(q) ||
-      c.courseId.toLowerCase().includes(q) ||
-      (courseData[c.courseId]?.chapters ?? []).some(ch =>
-        ch.chapter.toLowerCase().includes(q) ||
-        ch.items.some(it => it.title.toLowerCase().includes(q))
-      )
-    )
+    const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    return courses.filter(c => {
+      const chaptersText = (courseData[c.courseId]?.chapters ?? [])
+        .map(ch => `${ch.chapter} ${ch.items.map(it => it.title).join(' ')}`)
+        .join(' ')
+      const hay = `${c.name} ${c.courseId} ${chaptersText}`.toLowerCase()
+      return terms.every(term => hay.includes(term))
+    })
   }, [courses, searchQuery, courseData])
 
-  // 全部任务到终态时收尾（单源扁平列表，复用 hook 形式）
-  useDownloadCompletion(selectedTaskIds, stats.active, true, stats.done, stats.failed)
+  // 全部任务到终态时收尾（同时覆盖批量勾选与单条快速下载）
+  useDownloadCompletion(trackedTaskIds, stats.active, true, stats.done, stats.failed)
 
   // 下载进行中锁定选择
   const onToggle = useCallback((id: string) => {
@@ -275,8 +283,9 @@ export function CnmoocBrowser() {
   }, [toggleSelectMany])
 
   // ─── 下载：收集选中条目 → build-specs（占位 url）→ download:start ───
-  const onDownload = useCallback(async (): Promise<void> => {
-    if (selectedCount === 0 || downloading) return
+  const onDownload = useCallback(async (overrideSelected?: Set<string>): Promise<void> => {
+    const activeSelection = overrideSelected ?? selected
+    if (activeSelection.size === 0 || downloading) return
 
     const curProgress = useAppStore.getState().progress
     const curDownloadMode = useAppStore.getState().downloadMode
@@ -290,7 +299,7 @@ export function CnmoocBrowser() {
       for (const ch of chapters) {
         for (const it of ch.items) {
           const tid = makeTid(c.courseId, it.itemId)
-          if (!selected.has(tid)) continue
+          if (!activeSelection.has(tid)) continue
           // 跳过已完全完成的（本地+云端均 done/skipped）。
           // [Bug Fix] 仅 both 模式查镜像映射：cloudLinkedIds 残留历史批次的陈旧
           // 映射会让单模式批次误判 cloudDone、把未完成任务当成已完成而跳过
@@ -337,7 +346,7 @@ export function CnmoocBrowser() {
     if (!result.ok) {
       setDownloading(false)
     }
-  }, [selectedCount, downloading, courses, courseData, selected, resourceFilter, downloadMode, setDownloading])
+  }, [downloading, courses, courseData, selected, resourceFilter, downloadMode, setDownloading])
 
   // 单条极速下载/上传通道
   const handleSingleDownloadItem = useCallback(
@@ -359,6 +368,9 @@ export function CnmoocBrowser() {
         }
       }
       const curLinked = useAppStore.getState().cloudLinkedIds
+      if (!useAppStore.getState().downloading) {
+        useAppStore.getState().resetBatchTaskIds()
+      }
       setDownloading(true)
       const result = await submitDownloadBatch(specs, {
         isBothMode: downloadMode === 'both',
@@ -420,6 +432,16 @@ export function CnmoocBrowser() {
             selected: selected.has(tid),
             onToggle: () => onToggle(tid),
             onDownloadSingle: () => { void handleSingleDownloadItem(c, it, ch.chapter) },
+            lecturePreview: meta.isVideo
+              ? {
+                  platform: 'cnmooc',
+                  courseName: c.name,
+                  categoryName: ch.chapter,
+                  taskId: tid,
+                  isAudio: isAudioOnly,
+                  candidateFileNames: [meta.displayName]
+                }
+              : undefined,
             renderExtra: (
               <CnmoocItemProgress
                 tid={tid}
@@ -522,71 +544,106 @@ export function CnmoocBrowser() {
     [courseData]
   )
 
+  const jumpToCourse = useCallback((courseId: number | string) => {
+    handleNavigate({ level: 'course', courseId: String(courseId) })
+  }, [handleNavigate])
+  usePendingCourseJump('cnmooc', jumpToCourse)
+
   const handleRelogin = useRelogin()
 
   return (
     <div className="ui-page">
-      {/* 顶部单行置顶操作栏 (对齐设计图：搜索框 + 资源类型筛选 + 统计 + 全选 + 立即下载) */}
-      <div className="ui-toolbar justify-between sticky top-0 z-30 no-drag">
-        {/* 左侧：搜索框 + 资源类型筛选胶囊 + 刷新 */}
-        <div className="flex min-w-0 flex-wrap items-center gap-3">
-          <SearchInput
-            value={searchQuery}
-            onChange={setSearchQuery}
-            placeholder="搜索课程/章节/课件..."
-            className="h-9 w-48"
-          />
-
-          <div className="flex items-center gap-2">
-            <ResourceTypeSegmented value={resourceFilter} onChange={setResourceFilter} />
-          </div>
-
-          {scanState === 'scanning' && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-text-2">
-              <Spinner size={12} /> {scanMessage}
-            </span>
-          )}
-        </div>
-
-        {/* 右侧：下载控制 + 视图切换 */}
-        <div className="flex min-w-0 flex-wrap items-center gap-3">
-          {downloading && (
-            <div className="flex items-center gap-1 rounded-xl bg-surface-2 p-1">
-              <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部下载任务" />
-              <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部下载任务" />
-              <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部下载任务" />
-            </div>
-          )}
-
-          <NetdiskViewModeSwitch
-            mode={courseViewMode}
-            onChange={setCourseViewMode}
-          />
-        </div>
-      </div>
-
-      {/* 课程列表：网盘资源浏览器 */}
-      <div className="flex-1 overflow-y-auto">
+      {/* 课程列表：统一交大云盘风格单行 Finder 顶栏 */}
+      <div className="flex-1 min-h-0 overflow-hidden">
         {scanState === 'scanning' && courses.length === 0 && <ScanningHero msg={scanMessage} />}
-        {scanState === 'error' && <ErrorHero msg={scanMessage} onRetry={() => void runScan()} onRelogin={handleRelogin} />}
+        {scanState === 'error' && courses.length === 0 && <ErrorHero msg={scanMessage} onRetry={() => void runScan()} onRelogin={handleRelogin} />}
         {scanState === 'done' && courses.length === 0 && <EmptyHero />}
-        {scanState === 'done' && courses.length > 0 && filteredCourses.length === 0 && (
-          <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
-            <div className="text-base font-medium text-text-1">没有匹配的好大学课程</div>
-            <div className="mt-2 text-sm text-text-3">请尝试更改搜索关键词</div>
-          </div>
-        )}
-        {filteredCourses.length > 0 && (
+        {courses.length > 0 && (
           <NetdiskCourseExplorer
             courses={netdiskCourses}
             viewMode={courseViewMode}
+            onViewModeChange={setCourseViewMode}
             navState={navState}
             onNavigate={handleNavigate}
             onDownloadSingle={item => {
               if (item.onDownloadSingle) item.onDownloadSingle()
             }}
+            onDownloadEntries={files => void onDownload(new Set(files.map(f => f.id)))}
             onStartDownload={() => void onDownload()}
             hideCategoryChips
+            emptySearchPlaceholder={
+              <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
+                <div className="text-base font-medium text-text-1">没有匹配的好大学课程</div>
+                <div className="mt-2 text-sm text-text-3">请尝试更改搜索关键词</div>
+              </div>
+            }
+            toolbarStatus={
+              scanState === 'scanning' ? (
+                <span className="inline-flex items-center gap-1.5 text-xs text-text-3 whitespace-nowrap">
+                  <Spinner size={12} /> {scanMessage}
+                </span>
+              ) : undefined
+            }
+            toolbarControls={
+              downloading ? (
+                <div className="flex items-center gap-1 rounded-lg bg-surface-2 p-0.5">
+                  <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部下载任务" />
+                  <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部下载任务" />
+                  <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部下载任务" />
+                </div>
+              ) : undefined
+            }
+            hasActiveExtraFilter={resourceFilter !== 'all'}
+            moreMenuExtra={closeMenu => (
+              <>
+                <div className="flex items-center justify-between px-2 py-1 text-2xs font-medium text-text-4">
+                  <span>资源类型</span>
+                  {resourceFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setResourceFilter('all')}
+                      className="text-accent hover:underline cursor-pointer"
+                    >
+                      重置
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1 px-1 pb-1">
+                  {([
+                    { value: 'all', label: '全部' },
+                    { value: 'video', label: '仅视频' },
+                    { value: 'document', label: '仅文档' }
+                  ] as const).map(opt => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={resourceFilter === opt.value}
+                      onClick={() => setResourceFilter(opt.value)}
+                      className={`rounded-md px-2 py-1 text-center transition-colors cursor-pointer ${
+                        resourceFilter === opt.value
+                          ? 'bg-accent/12 font-semibold text-accent'
+                          : 'text-text-2 hover:bg-surface-2 hover:text-text-1'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="my-1 border-t border-bd" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu()
+                    void runScan()
+                  }}
+                  className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-text-1 transition-colors hover:bg-surface-2 cursor-pointer"
+                >
+                  刷新课程列表
+                </button>
+              </>
+            )}
           />
         )}
       </div>

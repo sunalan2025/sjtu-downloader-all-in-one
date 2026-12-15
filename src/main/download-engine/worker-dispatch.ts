@@ -11,8 +11,10 @@
 import type { DownloadMode, DownloadTaskSpec, PrivateWorkerConfig, DownloadState, PrivateWorkerTaskPayload } from '../../shared/types'
 import { registerTaskMeta, emitProgress, getDownloadSnapshot } from './progress'
 import { effectiveCourseName, resolveDirectUrl, activeWorkerIds } from './shared'
+import { DEFAULT_NAMING_TEMPLATE, formatPathFromTemplate, resolveSpecArchiveVars } from '../../shared/utils'
 import { sjtuSession } from '../session'
 import { CANVAS_BASE_URL } from '../../shared/types'
+import { sessionRequest } from '../canvas/safe-fetch'
 import {
   isWorkerDelegated,
   dispatchPrivateWorkerTask,
@@ -35,6 +37,7 @@ export interface BuildWorkerPayloadParams {
   cachedCloudToken?: string
   conflictStrategy?: 'skip' | 'overwrite'
   cloudDestRoot?: string
+  namingTemplate?: string
 }
 
 /**
@@ -42,17 +45,22 @@ export interface BuildWorkerPayloadParams {
  * 若 Worker 存储模式为 server_local（就地落盘），严禁携带 cloudUserToken
  */
 export function buildWorkerPayload(params: BuildWorkerPayloadParams): PrivateWorkerTaskPayload {
-  const { spec, directUrl, worker, cachedCloudToken, conflictStrategy, cloudDestRoot } = params
+  const { spec, directUrl, worker, cachedCloudToken, conflictStrategy, cloudDestRoot, namingTemplate } = params
   const isServerLocal = worker.storageMode === 'server_local'
   const rawSpec = spec as { fileSize?: number; destRelPath?: string; categoryName?: string }
   const course = effectiveCourseName(spec)
+  const effectiveTpl = namingTemplate ?? spec.namingTemplate
 
-  const effectiveSpec = {
+  const effectiveSpec: DownloadTaskSpec = {
     ...spec,
-    cloudDestRoot: cloudDestRoot ?? spec.cloudDestRoot
+    cloudDestRoot: cloudDestRoot ?? spec.cloudDestRoot,
+    namingTemplate: effectiveTpl
   }
+  const resolvedRelPath = typeof effectiveTpl === 'string'
+    ? formatPathFromTemplate(effectiveTpl, resolveSpecArchiveVars(effectiveSpec))
+    : formatPathFromTemplate(DEFAULT_NAMING_TEMPLATE, resolveSpecArchiveVars(effectiveSpec))
   const targetDestPath = isServerLocal
-    ? (rawSpec.destRelPath || '')
+    ? (rawSpec.destRelPath || resolvedRelPath)
     : cloudRemotePath(effectiveSpec)
 
   const payload: PrivateWorkerTaskPayload = {
@@ -162,9 +170,27 @@ async function fetchWorkerTaskState(
   return queryRes.ok ? queryRes.task : undefined
 }
 
+export function isCampusCookieGatedUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false
+  try {
+    const u = new URL(rawUrl)
+    const host = u.hostname.toLowerCase()
+    if (host === 'jaccount.sjtu.edu.cn' || host === 'cnmooc.org' || host === 'www.cnmooc.org') {
+      return true
+    }
+    if (host === 'oc.sjtu.edu.cn' && (u.pathname.includes('/files/') || u.pathname.includes('/login'))) {
+      return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 /**
  * 将 Canvas 的 /files/{id}/download 端点重定向解析为 S3 预签名直链
  * 使用 Electron 会话 Cookie 请求 302 头，无下载体传输，耗时 < 50ms。
+ * 若解析失败或仍停留在需校内 Cookie 鉴权的域，返回空字符串以避免远端中转机明文报错或失败。
  */
 export async function resolveDirectCanvasUrl(rawUrl: string): Promise<string> {
   if (!rawUrl || typeof rawUrl !== 'string') return rawUrl
@@ -174,23 +200,32 @@ export async function resolveDirectCanvasUrl(rawUrl: string): Promise<string> {
       const session = sjtuSession()
       const cookies = await session.cookies.get({ url: CANVAS_BASE_URL })
       const cookieHeader = cookies.map((c: { name: string; value: string }) => `${c.name}=${c.value}`).join('; ')
-      if (!cookieHeader) return rawUrl
+      if (!cookieHeader) return ''
 
-      const res = await session.fetch(rawUrl, {
-        method: 'HEAD',
-        redirect: 'manual',
-        headers: {
-          Cookie: cookieHeader,
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
-      })
+      const res = await sessionRequest(
+        session,
+        rawUrl,
+        {
+          method: 'HEAD',
+          redirect: 'manual',
+          headers: {
+            Cookie: cookieHeader,
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+          }
+        },
+        5000
+      )
       const location = res.headers.get('location')
-      if (location && /^https?:\/\//i.test(location)) {
+      if (location && /^https?:\/\//i.test(location) && !isCampusCookieGatedUrl(location)) {
         return location
       }
+      return ''
+    }
+    if (isCampusCookieGatedUrl(rawUrl)) {
+      return ''
     }
   } catch {
-    // 忽略预解析异常，直接使用原始 URL
+    return ''
   }
   return rawUrl
 }
@@ -210,6 +245,10 @@ export async function pollWorkerTaskProgress(
   pollIntervalMs = 1000,
   maxPollTimeMs = 3600_000
 ): Promise<void> {
+  if (cancelledWorkerIds.has(taskId)) {
+    cancelledWorkerIds.delete(taskId)
+    return
+  }
   let aborted = false
   const abort = (): void => {
     aborted = true
@@ -237,6 +276,14 @@ export async function pollWorkerTaskProgress(
       if (aborted) break
 
       const task = await fetchWorkerTaskState(workerUrl, taskId, effectiveAuth, pollIntervalMs)
+      if (
+        aborted ||
+        activeWorkerTrackers.get(taskId) !== tracker ||
+        cancelledWorkerIds.has(taskId) ||
+        getDownloadSnapshot().some(st => st.taskId === taskId && st.state === 'cancelled')
+      ) {
+        break
+      }
       if (!task) {
         // 网络抖动，继续轮询重试
         continue
@@ -376,10 +423,27 @@ export async function dispatchWorkerBatch(
   const isServerLocal = worker.storageMode === 'server_local'
   const cachedToken = getCachedUserToken()
 
-  try { persistDownloadBatch(specs.map(spec => ({ spec, backend: 'worker', options: { ...options, mode: 'cloud' } }))) }
+  const admissions: DownloadTaskSpec[] = []
+  const seenIds = new Set<string>()
+  for (const spec of specs) {
+    if (
+      seenIds.has(spec.taskId) ||
+      pendingWorkerBatchIds.has(spec.taskId) ||
+      activeWorkerTrackers.has(spec.taskId)
+    ) {
+      continue
+    }
+    seenIds.add(spec.taskId)
+    admissions.push(spec)
+  }
+  if (admissions.length === 0) {
+    return { ok: true }
+  }
+
+  try { persistDownloadBatch(admissions.map(spec => ({ spec, backend: 'worker', options: { ...options, mode: 'cloud' } }))) }
   catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
 
-  for (const spec of specs) {
+  for (const spec of admissions) {
     cancelledWorkerIds.delete(spec.taskId)
     pendingWorkerBatchIds.add(spec.taskId)
     activeWorkerIds.add(spec.taskId)
@@ -410,11 +474,14 @@ export async function dispatchWorkerBatch(
   void (async () => {
     const concurrency = 2
     let nextIndex = 0
+    const isTaskCancelled = (taskId: string): boolean =>
+      cancelledWorkerIds.has(taskId) ||
+      getDownloadSnapshot().some(st => st.taskId === taskId && st.state === 'cancelled')
 
     const runWorkerSlot = async (): Promise<void> => {
-      while (nextIndex < specs.length) {
-        const spec = specs[nextIndex++]
-        if (cancelledWorkerIds.has(spec.taskId)) {
+      while (nextIndex < admissions.length) {
+        const spec = admissions[nextIndex++]
+        if (isTaskCancelled(spec.taskId)) {
           pendingWorkerBatchIds.delete(spec.taskId)
           cancelledWorkerIds.delete(spec.taskId)
           activeWorkerIds.delete(spec.taskId)
@@ -441,7 +508,7 @@ export async function dispatchWorkerBatch(
               total: fileSize
             }
             const resolvedOk = await resolveDirectUrl(taskCtx, !isServerLocal)
-            if (cancelledWorkerIds.has(spec.taskId)) continue
+            if (isTaskCancelled(spec.taskId)) continue
             updateBackupRuntimeSpec(spec)
             if (!resolvedOk || !spec.url) {
               emitProgress({
@@ -457,7 +524,7 @@ export async function dispatchWorkerBatch(
             }
           }
 
-          if (cancelledWorkerIds.has(spec.taskId)) continue
+          if (isTaskCancelled(spec.taskId)) continue
 
           // 2. 协议检查：当前远端节点未部署 ffmpeg，暂不支持分段流媒体 (.m3u8) 合并，需提示回退本地处理
           if (spec.isHls || (spec.url && spec.url.includes('.m3u8'))) {
@@ -479,8 +546,8 @@ export async function dispatchWorkerBatch(
 
           // 3. 预解析可能需要鉴权的 Canvas 文件端点为纯净 S3 签名直链
           const directUrl = await resolveDirectCanvasUrl(spec.url)
-          if (cancelledWorkerIds.has(spec.taskId)) continue
-          if (!directUrl) {
+          if (isTaskCancelled(spec.taskId)) continue
+          if (!directUrl || isCampusCookieGatedUrl(directUrl)) {
             emitProgress({
               taskId: spec.taskId,
               state: 'error',
@@ -488,7 +555,10 @@ export async function dispatchWorkerBatch(
               total: fileSize,
               fileName: spec.fileName,
               courseName: course,
-              message: '下载地址无效'
+              storageMode: isServerLocal ? 'server_local' : 'cloudpan',
+              transferKind: 'worker-relay',
+              canPause: false,
+              message: '该资源链接需校内登录态且暂未获取到直链，已跳过远端代传，请使用本机下载'
             })
             continue
           }
@@ -499,7 +569,8 @@ export async function dispatchWorkerBatch(
             worker,
             cachedCloudToken: cachedToken || undefined,
             conflictStrategy: options.conflictStrategy,
-            cloudDestRoot: options.cloudDestRoot
+            cloudDestRoot: options.cloudDestRoot,
+            namingTemplate: options.namingTemplate
           })
 
           emitProgress({
@@ -520,7 +591,7 @@ export async function dispatchWorkerBatch(
             effectiveWorkerAuth
           )
 
-          if (cancelledWorkerIds.has(spec.taskId)) {
+          if (isTaskCancelled(spec.taskId)) {
             if (res.ok) {
               void cancelPrivateWorkerTask(worker.endpointUrl, spec.taskId, effectiveWorkerAuth).catch(() => {})
             }

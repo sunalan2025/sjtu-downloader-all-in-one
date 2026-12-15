@@ -141,7 +141,11 @@ export async function deleteCloudFile(userToken: string, remotePath: string): Pr
   }
 }
 
-export async function startChunkedUpload(userToken: string, remotePath: string): Promise<ChunkedUploader> {
+export async function startChunkedUpload(
+  userToken: string,
+  remotePath: string,
+  conflictStrategy: 'skip' | 'overwrite' = 'skip'
+): Promise<ChunkedUploader> {
   const cred = await ensureCred(userToken)
 
   // 先用 HEAD 检查文件是否已存在（不创建上传会话）
@@ -170,16 +174,20 @@ export async function startChunkedUpload(userToken: string, remotePath: string):
         method: 'POST',
         body: { partNumberRange: Array.from({ length: MAX_PARTS_PER_REQ }, (_, i) => i + 1) }
       })
-      return buildUploader(userToken, cred, initResult)
+      return buildUploader(userToken, cred, initResult, undefined, undefined, undefined, conflictStrategy)
     }
     throw err
   }
 
-  return buildUploader(userToken, cred, initResult)
+  return buildUploader(userToken, cred, initResult, undefined, undefined, undefined, conflictStrategy)
 }
 
 /** 从保存的会话状态恢复 uploader，跳过已传分片 */
-export async function resumeChunkedUpload(userToken: string, state: UploadSessionState): Promise<ChunkedUploader> {
+export async function resumeChunkedUpload(
+  userToken: string,
+  state: UploadSessionState,
+  conflictStrategy: 'skip' | 'overwrite' = 'skip'
+): Promise<ChunkedUploader> {
   let cred = await ensureCred(userToken)
   const renewBody = { partNumberRange: Array.from({ length: MAX_PARTS_PER_REQ }, (_, i) => state.nextPart + i) }
   let r: CloudPanStartUploadResult
@@ -213,7 +221,8 @@ export async function resumeChunkedUpload(userToken: string, state: UploadSessio
     },
     new Set(state.uploadedParts),
     state.nextPart,
-    state.bytesReceived
+    state.bytesReceived,
+    conflictStrategy
   )
 }
 
@@ -223,7 +232,8 @@ function buildUploader(
   init: CloudPanStartUploadResult,
   alreadyUploaded?: Set<number>,
   startPart?: number,
-  startBytes?: number
+  startBytes?: number,
+  conflictStrategy: 'skip' | 'overwrite' = 'skip'
 ): ChunkedUploader {
   const { confirmKey, domain, uploadId, path: cosPath } = init
   let parts = init.parts
@@ -298,7 +308,7 @@ function buildUploader(
       activePutReq = undefined
     },
     async uploadChunk(chunk: Buffer): Promise<void> {
-      const pn = nextPart++
+      const pn = nextPart
       const now = Date.now()
       if (expiration - now < 30_000 || !parts[String(pn)]) {
         const r = await renewWithRetry(pn)
@@ -339,12 +349,14 @@ function buildUploader(
         }
       }
       trackedParts.add(pn)
+      nextPart = pn + 1
       bytesReceived += chunk.length
     },
     async confirm(): Promise<CloudPanConfirmResult> {
       // COS 在收到 confirm 请求后需要时间整合分片，偶尔会返回 MultipartUploadIncomplete；
       // 网络抖动也可能导致 400/5xx/超时。多次指数退避重试以提升末段鲁棒性。
       const MAX_CONFIRM_RETRIES = 4
+      const confirmConflictStrategy = conflictStrategy === 'overwrite' ? 'overwrite' : 'ask'
       let lastErr: unknown
       for (let attempt = 0; attempt < MAX_CONFIRM_RETRIES; attempt++) {
         if (userToken) {
@@ -354,12 +366,15 @@ function buildUploader(
             // fallback to current activeCred
           }
         }
-        const url = `${PAN_BASE}/api/v1/file/${activeCred.libraryId}/${activeCred.spaceId}/${confirmKey}?confirm&conflict_resolution_strategy=overwrite&access_token=${activeCred.accessToken}`
+        const url = `${PAN_BASE}/api/v1/file/${activeCred.libraryId}/${activeCred.spaceId}/${confirmKey}?confirm&conflict_resolution_strategy=${confirmConflictStrategy}&access_token=${activeCred.accessToken}`
         try {
           return await api<CloudPanConfirmResult>(url, { method: 'POST' })
         } catch (err) {
           lastErr = err
           const msg = err instanceof Error ? err.message : String(err)
+          if (confirmConflictStrategy === 'ask' && (msg.includes('SameNameDirectoryOrFileExists') || msg.includes('HTTP 409'))) {
+            throw new FileExistsError(cosPath)
+          }
           if ((msg.includes('HTTP 401') || msg.includes('401')) && userToken) {
             try {
               activeCred = await ensureCred(userToken, true)
@@ -432,7 +447,7 @@ export async function uploadLocalFileToCloud(
     uploader = customUploader
   } else if (options?.resumeState) {
     try {
-      uploader = await resumeChunkedUpload(userToken, options.resumeState)
+      uploader = await resumeChunkedUpload(userToken, options.resumeState, conflictStrategy)
     } catch (resumeErr) {
       const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
       if (/HTTP 400|HTTP 404|已过期|NoSuchUpload|InvalidArgument/i.test(msg)) {
@@ -441,7 +456,7 @@ export async function uploadLocalFileToCloud(
         const folderSegments = segments.slice(0, -1)
         if (folderSegments.length > 0) await ensureFolderPath(userToken, ...folderSegments)
         if (conflictStrategy === 'overwrite') await deleteCloudFile(userToken, remotePath).catch(() => undefined)
-        uploader = await startChunkedUpload(userToken, remotePath)
+        uploader = await startChunkedUpload(userToken, remotePath, conflictStrategy)
       } else {
         throw resumeErr
       }
@@ -459,7 +474,7 @@ export async function uploadLocalFileToCloud(
       await deleteCloudFile(userToken, remotePath).catch(() => undefined)
     }
 
-    uploader = await startChunkedUpload(userToken, remotePath)
+    uploader = await startChunkedUpload(userToken, remotePath, conflictStrategy)
   }
 
   options?.onUploaderReady?.(uploader)

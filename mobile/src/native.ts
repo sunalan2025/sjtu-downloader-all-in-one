@@ -127,7 +127,7 @@ type NativeCanvasApi = {
   openExamPortal(options: { source: 'study' | 'jiaowu' }): Promise<{ ok: boolean }>
   resumeExamSession(): Promise<{ connected: boolean; source?: string; requiresInteraction?: boolean; recovering?: boolean }>
   diagnoseAuth(): Promise<{ savedSessionEncrypted: boolean; canvasCookie: boolean; jaccountCookie: boolean; officialCalendarCookie: boolean; canvasProfile: string; canvasCalendar: string; canvasCourses: string; officialCalendar: string }>
-  status(): Promise<{ loggedIn: boolean; name?: string; savedSessionEncrypted?: boolean }>
+  status(): Promise<{ loggedIn: boolean; name?: string; loginId?: string; savedSessionEncrypted?: boolean }>
   courses(): Promise<{ items: CanvasCourse[] }>
   files(options: { courseId: string }): Promise<{ items: CanvasFile[] }>
   download(options: { fileId: string; taskId: string; courseName?: string; term?: string }): Promise<{

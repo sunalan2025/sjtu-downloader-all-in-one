@@ -30,7 +30,8 @@ import {
   isCnmoocSpec,
   isTransientCloudError,
   effectiveCourseName,
-  sharedActiveCount
+  sharedActiveCount,
+  shouldClearResolvedUrl
 } from './shared'
 import { cdnFetchOnce, type CdnFetchContext, type CdnFetchCallbacks } from './cdn-fetch'
 import {
@@ -52,7 +53,7 @@ import {
 import { emitProgress, registerTaskMeta } from './progress'
 import { notifyConcurrencySlotAvailable } from '../canvas/orchestrator'
 import { sanitizeForLog } from '../canvas/safe-fetch'
-import { sanitizeFsName, buildCloudRemoteSegments } from '../../shared/utils'
+import { sanitizeFsName, buildCloudRemoteSegments, formatPathFromTemplate, resolveSpecArchiveVars } from '../../shared/utils'
 import {
   ChunkedUploader,
   FileExistsError,
@@ -129,16 +130,7 @@ export function enqueueUnifiedCloudUpload(
 
 /** 把一个 paused 的云端 spec 重新入待处理队列（resume 用） */
 export function reEnqueueCloud(spec: DownloadTaskSpec): void {
-  // [Bug Fix] 同 reEnqueueLocal：清掉过期直链，cloudRunTask 会重新解析。
-  const src = (spec as any).source
-  if (
-    src === 'canvas-files' ||
-    src === 'canvas-video' ||
-    src === 'canvas-class-video' ||
-    src === 'canvas-exttool-video' ||
-    src === 'canvas-exturl-video' ||
-    (src === 'cloudpan' && (spec as any).cloudRemotePath)
-  ) {
+  if (shouldClearResolvedUrl(spec)) {
     spec.url = ''
   }
   pendingCloud.push(spec)
@@ -188,12 +180,26 @@ export function cloudFolderSegments(spec: DownloadTaskSpec): string[] {
   const defaultRoot = isCnmoocSpec(spec) ? CLOUD_CNMOOC_ROOT_FOLDER
     : isCanvasSpec(spec) ? CLOUD_CANVAS_ROOT_FOLDER
     : CLOUD_ROOT_FOLDER
+  if (typeof spec.namingTemplate === 'string') {
+    const vars = resolveSpecArchiveVars(spec)
+    const formatted = formatPathFromTemplate(spec.namingTemplate, vars)
+    const segs = formatted.split('/').filter(Boolean)
+    const folderSegments = segs.length > 1 ? segs.slice(0, -1) : []
+    return buildCloudRemoteSegments(spec.cloudDestRoot, folderSegments, defaultRoot)
+  }
   return buildCloudRemoteSegments(spec.cloudDestRoot, effectiveCourseName(spec).split('/'), defaultRoot)
 }
 
 /** 根据任务 spec 计算云盘远端路径 */
 export function cloudRemotePath(spec: DownloadTaskSpec): string {
   if (spec.cloudTargetPath) return spec.cloudTargetPath
+  if (typeof spec.namingTemplate === 'string') {
+    const vars = resolveSpecArchiveVars(spec)
+    const formatted = formatPathFromTemplate(spec.namingTemplate, vars)
+    const segs = formatted.split('/').filter(Boolean)
+    const targetFile = segs.at(-1) || sanitizeFsName(spec.fileName)
+    return [...cloudFolderSegments(spec), targetFile].join('/')
+  }
   return [...cloudFolderSegments(spec), sanitizeFsName(spec.fileName)].join('/')
 }
 
@@ -245,7 +251,7 @@ async function cloudUploadLocalSource(t: CloudTaskRuntime): Promise<void> {
           received,
           total,
           ...meta,
-          message: t.spec.source === 'cloudpan-upload' ? '正在上传至交大云盘…' : '本地已完成 · 正在上传至交大云盘…'
+          message: t.spec.source === 'cloudpan-upload' ? '正在上传至交大云盘…' : '本地已完成 · 正在转存到交大云盘…'
         })
       }
     },
@@ -441,6 +447,7 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
 
     const remotePath = cloudRemotePath(t.spec)
     const startUrl = t.spec.url
+    const strategy = conflictStrategyByTask.get(t.spec.taskId) ?? 'skip'
 
     // 外层闭包变量：所有 handler 通过引用访问，CDN 200 回退时就地替换
     let uploader: ChunkedUploader
@@ -448,6 +455,8 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
     let activeResp: IncomingMessage | undefined
     let retryCount = 0
     const MAX_RETRIES = 3
+    // 串联当前在途分片上传 Promise：重试重建拉流前必须等上一片 COS PUT 收口，防止新旧 doFetch 并发竞争 uploader
+    let currentUploadPromise: Promise<void> = Promise.resolve()
     // Canvas 下载端点限流重试计数（429/403，仅 oc.sjtu.edu.cn 这一跳；跨 fetchOnce 共享）
     const rlRetries = { count: 0 }
 
@@ -457,7 +466,7 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
       let chunksLen = 0
       let uploading = false
       let ended = false
-      let timedOut = false  // 防止 timeout + error 双重重试
+      let retryScheduled = false
       let speedThrottleTimer: ReturnType<typeof setTimeout> | null = null
 
       const clearSpeedThrottle = (): void => {
@@ -465,6 +474,29 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
           clearTimeout(speedThrottleTimer)
           t.retryTimers.delete(speedThrottleTimer)
           speedThrottleTimer = null
+        }
+      }
+
+      const scheduleFetchRetry = (label: string, destroyTarget?: () => void): void => {
+        if (settled || retryScheduled) return
+        if (retryCount < MAX_RETRIES && t.state === 'downloading') {
+          retryScheduled = true
+          retryCount++
+          noteNetworkError()
+          const delay = Math.pow(2, retryCount) * 1000
+          console.warn(`[cloudpan:cdn] ${label}，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES})`)
+          emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: uploader.bytesReceived, total: t.total, message: `${label}，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES})` })
+          destroyTarget?.()
+          const retryTimer = setTimeout(() => {
+            t.retryTimers.delete(retryTimer)
+            void currentUploadPromise.catch(() => undefined).then(() => {
+              if (settled || t.state !== 'downloading') return
+              doFetch()
+            })
+          }, delay)
+          t.retryTimers.add(retryTimer)
+        } else {
+          fail(new Error(label))
         }
       }
 
@@ -501,7 +533,7 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
             chunksLen = remainder.length
           }
           uploading = true
-          void uploader.uploadChunk(uploadBuf).then(() => {
+          currentUploadPromise = uploader.uploadChunk(uploadBuf).then(() => {
             // 上传字节计入速度指标并增量持久化分片会话（供跨重启断点续传）
             noteUploadBytes(uploadBuf.length)
             updateBackupUploadSession(t.spec.taskId, uploader.getState())
@@ -511,10 +543,12 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
             // 网络抖动（即便每次都恢复）就会整体 fail，把传到 99% 的大文件放弃掉。
             // 按"成功推进即清零"的滑动口径，只有连续失败才计入上限。
             retryCount = 0
+            if (retryScheduled) return
             // 背压解除：缓冲降下来且未处于全局限速暂停时恢复 CDN 拉流
             maybeResumeResp()
             tryUploadNext()  // 排空下一片，或进入 confirm
           }).catch((e: Error) => {
+            uploading = false
             fail(e)
           })
         }
@@ -547,7 +581,7 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
             chunks = []; chunksLen = 0
             uploading = false; ended = false
             void ensureFolderPath(userToken, ...cloudFolderSegments(t.spec))
-              .then(() => startChunkedUpload(userToken, remotePath))
+              .then(() => startChunkedUpload(userToken, remotePath, strategy))
               .then(u2 => {
                 if (settled) return
                 uploader = u2  // 就地替换，所有 handler 引用同一个变量
@@ -613,65 +647,28 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
           })
 
           resp.on('error', (err: Error) => {
-            if (retryCount < MAX_RETRIES && t.state === 'downloading') {
-              retryCount++
-              noteNetworkError()
-              const delay = Math.pow(2, retryCount) * 1000
-              const label = isDnsError(err) ? 'DNS 解析失败' : '网络错误'
-              console.warn(`[cloudpan:cdn] ${label}，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES}): ${err.message}`)
-              emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: uploader.bytesReceived, total: t.total, message: `${label}，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES})` })
-              const retryTimer = setTimeout(() => {
-                t.retryTimers.delete(retryTimer)
-                if (t.state !== 'downloading') return
-                doFetch()
-              }, delay)
-              t.retryTimers.add(retryTimer)
-            } else {
-              fail(err)
-            }
+            if (retryScheduled || settled) return
+            const label = isDnsError(err) ? `DNS 解析失败: ${err.message}` : `网络错误: ${err.message}`
+            scheduleFetchRetry(label)
           })
         },
         onRequest: (req) => {
           activeReq = req
           t.req = req
           req.setTimeout(60_000, () => {
+            if (retryScheduled || settled) return
             if (retryCount < MAX_RETRIES && t.state === 'downloading') {
-              timedOut = true
-              retryCount++
-              noteNetworkError()
-              const delay = Math.pow(2, retryCount) * 1000
-              console.warn(`[cloudpan:cdn] 请求超时，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES})`)
-              emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: uploader.bytesReceived, total: t.total, message: `请求超时，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES})` })
-              try { req.destroy() } catch { /* ignore */ }
-              const retryTimer = setTimeout(() => {
-                t.retryTimers.delete(retryTimer)
-                if (settled || t.state !== 'downloading') return
-                doFetch()
-              }, delay)
-              t.retryTimers.add(retryTimer)
+              scheduleFetchRetry('请求超时', () => {
+                try { req.destroy() } catch { /* ignore */ }
+              })
             } else {
               req.destroy(new Error('请求超时（60s）'))
             }
           })
           req.on('error', (err: Error) => {
-            // timeout handler 已处理重试，跳过
-            if (timedOut) return
-            if (!settled && retryCount < MAX_RETRIES && t.state === 'downloading') {
-              retryCount++
-              noteNetworkError()
-              const delay = Math.pow(2, retryCount) * 1000
-              const label = isDnsError(err) ? 'DNS 解析失败' : '连接错误'
-              console.warn(`[cloudpan:cdn] ${label}，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES})`)
-              emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: uploader.bytesReceived, total: t.total, message: `${label}，${delay / 1000}s 后重试 (${retryCount}/${MAX_RETRIES})` })
-              const retryTimer = setTimeout(() => {
-                t.retryTimers.delete(retryTimer)
-                if (settled || t.state !== 'downloading') return
-                doFetch()
-              }, delay)
-              t.retryTimers.add(retryTimer)
-            } else if (!settled) {
-              fail(err)
-            }
+            if (retryScheduled || settled) return
+            const label = isDnsError(err) ? `DNS 解析失败: ${err.message}` : `连接错误: ${err.message}`
+            scheduleFetchRetry(label)
           })
         },
         onRespAttached: (resp) => {
@@ -686,10 +683,10 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
 
     // 初始化 uploader，然后开始下载；若持久化的 COS 会话已过期则自动安全回退重传
     const startFresh = () =>
-      ensureFolderPath(userToken, ...cloudFolderSegments(t.spec)).then(() => startChunkedUpload(userToken, remotePath))
+      ensureFolderPath(userToken, ...cloudFolderSegments(t.spec)).then(() => startChunkedUpload(userToken, remotePath, strategy))
 
     const uploaderPromise = t.uploaderState
-      ? resumeChunkedUpload(userToken, t.uploaderState).catch(err => {
+      ? resumeChunkedUpload(userToken, t.uploaderState, strategy).catch(err => {
           const msg = err instanceof Error ? err.message : String(err)
           if (/HTTP 400|HTTP 404|已过期|NoSuchUpload|InvalidArgument/i.test(msg)) {
             t.uploaderState = undefined

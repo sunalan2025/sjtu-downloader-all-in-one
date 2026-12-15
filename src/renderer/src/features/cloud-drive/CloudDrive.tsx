@@ -3,7 +3,7 @@ import type { CloudConflict, CloudEntry, CloudOperationKind } from '@shared/clou
 import { formatBytes, isAuthSessionError, sanitizeLocalDestRootPreference } from '@shared/utils'
 import { useAppStore } from '../../store/app'
 import { Button, EmptyState, Page, Toolbar } from '../../components/ui'
-import { NetdiskViewModeSwitch, SearchInput } from '../../components/DownloadUI'
+import { NetdiskViewModeSwitch, TriCheckbox, triStateFromCount } from '../../components/DownloadUI'
 import { Toast } from '../../components/Toast'
 import { FloatingDock } from '../../components/FloatingDock'
 import { IconArrowLeft, IconArrowRight, IconArrowUp, IconFolderPlus } from '../../components/Icons'
@@ -43,6 +43,12 @@ export function CloudDrive() {
 function CloudDriveContent() {
   const localDestRoot = useAppStore(state => state.localDestRoot)
   const space = useAppStore(state => state.cloudSpaceInfo)
+  const activeTab = useAppStore(state => state.activeTab)
+  const globalSearchQuery = useAppStore(state => state.globalSearchQuery)
+  const setGlobalSearchQuery = useAppStore(state => state.setGlobalSearchQuery)
+  const pendingJumpTarget = useAppStore(state => state.pendingJumpTarget)
+  const setPendingJumpTarget = useAppStore(state => state.setPendingJumpTarget)
+  const setCloudSearchDirectory = useAppStore(state => state.setCloudSearchDirectory)
   const [path, setPath] = useState<string[]>([])
   const [revision, setRevision] = useState(0)
   const [mode, setMode] = useState<'list' | 'grid' | 'column'>(() => {
@@ -55,7 +61,7 @@ function CloudDriveContent() {
   })
   const [sort, setSort] = useState<SortKey>('name')
   const [descending, setDescending] = useState(false)
-  const [query, setQuery] = useState('')
+  const query = activeTab === 'cloudpan' ? globalSearchQuery : ''
   const [kind, setKind] = useState<FileKind>('all')
   const [properties, setProperties] = useState<FileInfo[] | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -91,6 +97,18 @@ function CloudDriveContent() {
   const { toast, showToast, hideToast } = useToast(4000)
   const lock = useRef(false)
   const directory = useDirectory(path, revision)
+  useEffect(() => {
+    const dirStr = path.length > 0 ? `/${path.join('/')}` : '/'
+    setCloudSearchDirectory({
+      path: dirStr,
+      items: directory.items.map(it => ({
+        name: it.name,
+        path: [...path, it.name].join('/'),
+        type: it.type,
+        size: it.size
+      }))
+    })
+  }, [path, directory.items, setCloudSearchDirectory])
   const refresh = useCallback(() => {
     setRevision(value => value + 1)
     setSelected(new Set())
@@ -141,13 +159,32 @@ function CloudDriveContent() {
   }, [revision])
   const navigate = (next: string[]) => {
     setMenu(null)
-    setQuery('')
+    if (!useAppStore.getState().pendingJumpTarget) {
+      setGlobalSearchQuery('')
+    }
     setKind('all')
     setPath(next)
     setSelected(new Set())
     setSelectionContext(null)
     setPreview(null)
   }
+  useEffect(() => {
+    if (pendingJumpTarget?.tab !== 'cloudpan') return
+    if (pendingJumpTarget.cloudPath !== undefined) {
+      const nextParts = pendingJumpTarget.cloudPath.split('/').filter(Boolean)
+      setMenu(null)
+      setKind('all')
+      setSelected(new Set())
+      setSelectionContext(null)
+      setPreview(null)
+      setPath(nextParts)
+      setGlobalSearchQuery(pendingJumpTarget.query || '')
+      setPendingJumpTarget(null)
+    } else if (pendingJumpTarget.query !== undefined) {
+      setGlobalSearchQuery(pendingJumpTarget.query)
+      setPendingJumpTarget(null)
+    }
+  }, [pendingJumpTarget, setGlobalSearchQuery, setPendingJumpTarget])
   const history = useNavigationHistory(path, navigate)
   const filterChanged = () => { setSelected(new Set()); setSelectionContext(null); setMenu(null) }
   const fileInfo = (files: FileSelection[]): FileInfo[] => files.map(file => ({ name: file.item.name, path: `交大云盘:/${[...file.parent, file.item.name].join('/')}`, directory: file.item.type === 'dir', size: file.item.size, modified: file.item.modificationTime }))
@@ -466,17 +503,6 @@ function CloudDriveContent() {
             }}
           />
 
-          <SearchInput
-            aria-label="搜索当前目录"
-            placeholder="搜索当前目录…"
-            value={query}
-            onChange={value => {
-              filterChanged()
-              setQuery(value)
-            }}
-            className="h-8 w-36 xl:w-44"
-          />
-
           <div ref={toolbarMoreRef} className="relative">
             <button
               type="button"
@@ -694,14 +720,15 @@ function CloudDriveContent() {
         testId="cloud-selection-bar"
         surfaceClassName="relative bg-surface-1/95 backdrop-blur-xl border border-bd shadow-2xl shadow-black/20 dark:shadow-[0_20px_50px_rgba(0,0,0,0.5)] rounded-2xl px-3 py-1.5 flex flex-nowrap items-center gap-1.5 select-none whitespace-nowrap"
       >
-        <label className="flex shrink-0 items-center gap-1.5 text-xs font-semibold text-accent cursor-pointer pr-2 border-r border-bd whitespace-nowrap">
+        <label className="flex shrink-0 items-center gap-1.5 text-xs font-semibold text-accent cursor-pointer pr-2 border-r border-bd whitespace-nowrap select-none">
           <input
             type="checkbox"
-            className="h-4 w-4 rounded accent-accent cursor-pointer"
+            className="sr-only"
             checked={allSelected}
             disabled={!items.length}
             onChange={toggleAll}
           />
+          <TriCheckbox state={items.length > 0 ? triStateFromCount(entries.length, items.length) : 'none'} />
           <span>已选 {entries.length} 项</span>
         </label>
         <Button variant="primary" className="shrink-0 whitespace-nowrap" disabled={blocked || !entries.length} onClick={() => download(entries)}>

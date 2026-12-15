@@ -286,7 +286,9 @@ export function registerCnmoocHandlers(): void {
           specs.push({
             taskId: `cnmooc_${courseId}_${item.itemId}`,
             url: '', // 懒解析：下载前由 resolveDirectUrl 的 'cnmooc' 分支填入
-            courseName: `${cleanCourse}/${chapter}`,
+            courseName: cleanCourse,
+            category: chapter,
+            platform: '好大学在线',
             fileName: sanitizeFsName(item.title),
             source: 'cnmooc',
             cnmoocItemId: item.itemId,

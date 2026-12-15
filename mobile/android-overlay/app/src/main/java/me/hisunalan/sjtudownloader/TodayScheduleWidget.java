@@ -470,8 +470,12 @@ public final class TodayScheduleWidget extends AppWidgetProvider {
         view.setTextColor(R.id.widget_row_title, AppAppearance.color(context, "onSurface"));
         view.setTextColor(R.id.widget_row_place, AppAppearance.color(context, "onSurfaceVariant"));
         boolean past=WeeklyScheduleWidget.stage(item,now)<0;
-        view.setColorStateList(R.id.widget_row_surface,"setBackgroundTintList",android.content.res.ColorStateList.valueOf(
-            past?ScheduleColors.widgetPaint(context,item,now)[0]:AppAppearance.color(context,"surfaceContainerLow")));
+        int rowBgColor=past?ScheduleColors.widgetPaint(context,item,now)[0]:AppAppearance.color(context,"surfaceContainerLow");
+        if(Build.VERSION.SDK_INT>=31){
+            view.setColorStateList(R.id.widget_row_surface,"setBackgroundTintList",android.content.res.ColorStateList.valueOf(rowBgColor));
+        }else if(past){
+            view.setInt(R.id.widget_row_surface,"setBackgroundColor",rowBgColor);
+        }
         if(past){
             view.setTextColor(R.id.widget_row_title,ScheduleColors.widgetPaint(context,item,now)[1]);
         }
@@ -523,7 +527,9 @@ public final class TodayScheduleWidget extends AppWidgetProvider {
                     R.layout.today_schedule_widget);
                 view.setInt(R.id.widget_root, "setBackgroundResource", AppAppearance.isDark(context)
                     ? R.drawable.material_widget_surface_dark : R.drawable.material_widget_surface_light);
-                view.setColorStateList(R.id.widget_root,"setBackgroundTintList",android.content.res.ColorStateList.valueOf(AppAppearance.color(context,"surfaceContainer")));
+                if (Build.VERSION.SDK_INT >= 31) {
+                    view.setColorStateList(R.id.widget_root,"setBackgroundTintList",android.content.res.ColorStateList.valueOf(AppAppearance.color(context,"surfaceContainer")));
+                }
                 view.setTextColor(R.id.widget_date, AppAppearance.color(context, "onSurface"));
                 view.setTextColor(R.id.widget_prev, AppAppearance.color(context, "primary"));
                 view.setTextColor(R.id.widget_next, AppAppearance.color(context, "primary"));

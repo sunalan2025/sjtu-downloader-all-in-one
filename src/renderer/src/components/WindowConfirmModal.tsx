@@ -231,7 +231,7 @@ export function WindowConfirmModal() {
               {isClose ? '关闭应用？' : '最小化窗口？'}
             </div>
             <p id="confirm-modal-desc" className="mt-1.5 text-xs leading-relaxed text-text-3">
-              应用有正在进行的下载/上传任务。
+              应用有正在进行的下载或转存任务。
               <br />
               {windowCloseAction === 'taskbar'
                 ? '最小化到任务栏可让任务在后台继续，取消下载并退出将中止全部任务。'

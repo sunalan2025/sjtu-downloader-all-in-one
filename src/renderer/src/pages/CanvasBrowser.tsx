@@ -7,12 +7,10 @@ import { useAppStore } from '../store/app'
 import { useShallow } from 'zustand/shallow'
 import { Spinner } from '../components/Spinner'
 import { prefetchCanvasCourses } from '../services/prefetch'
-import { useRelogin } from '../hooks/useSharedBrowserHooks'
+import { useRelogin, usePendingCourseJump } from '../hooks/useSharedBrowserHooks'
 import {
   DropdownSelect,
-  NetdiskViewModeSwitch,
   GlobalCtrlButton,
-  SearchInput,
   type TriState
 } from '../components/DownloadUI'
 import {
@@ -100,11 +98,18 @@ export function CanvasBrowser() {
     applyProgress: s.applyProgress
   })))
 
+  const activeTab = useAppStore(s => s.activeTab)
+  const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
+  const setActiveExplorerContext = useAppStore(s => s.setActiveExplorerContext)
   const selectedTerm = useAppStore(s => s.canvasSelectedTerm)
   const setSelectedTerm = useAppStore(s => s.setCanvasSelectedTerm)
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [searchQuery, setSearchQuery] = useState<string>('')
   const [navState, setNavState] = useState<NetdiskNavState>({ level: 'root' })
+  const searchQuery = activeTab === 'canvas' && navState.level === 'root' ? globalSearchQuery : ''
+
+  useEffect(() => {
+    setActiveExplorerContext('canvas', { courseId: navState.courseId, categoryId: navState.categoryId })
+  }, [navState.courseId, navState.categoryId, setActiveExplorerContext])
   const [scanningCourseIds, setScanningCourseIds] = useState<Record<number, boolean>>({})
   const [scanningVideoCourseIds, setScanningVideoCourseIds] = useState<Record<number, boolean>>({})
   const [videoScanWarnings, setVideoScanWarnings] = useState<Record<number, string>>({})
@@ -130,26 +135,28 @@ export function CanvasBrowser() {
 
   const doScanFiles = useCallback(async (courseId: number): Promise<void> => {
     if (canvasCourseData[courseId]) return
-    if (scanningFilesInFlightRef.current.has(courseId) || scannedFilesCourseIdsRef.current.has(courseId)) return
+    if (scanningFilesInFlightRef.current.has(courseId)) return
     scanningFilesInFlightRef.current.add(courseId)
     setScanningCourseIds(prev => ({ ...prev, [courseId]: true }))
     try {
       const r = await window.api.canvas.scanCourse(courseId)
       if (r.ok && r.files) {
         setCanvasCourseData(courseId, buildCourseData(r))
+        scannedFilesCourseIdsRef.current.add(courseId)
       }
     } catch { /* ignore */ }
     finally {
       scanningFilesInFlightRef.current.delete(courseId)
-      scannedFilesCourseIdsRef.current.add(courseId)
       setScanningCourseIds(prev => ({ ...prev, [courseId]: false }))
     }
   }, [canvasCourseData, setCanvasCourseData])
 
   const doClassVideoScan = useCallback(async (courseId: number, force = false): Promise<void> => {
     // Persisted empty/partial results are display caches, not proof that every
-    // source succeeded. Revalidate once when this course enters the scan queue.
-    if (scanningVideoInFlightRef.current.has(courseId) || (!force && scannedVideoCourseIdsRef.current.has(courseId))) return
+    // source succeeded. Revalidate once when this course enters the scan queue,
+    // and never lock out rescanning if lectures were cleared from store.
+    const hasLectures = canvasLectures[courseId] !== undefined
+    if (scanningVideoInFlightRef.current.has(courseId) || (!force && hasLectures && scannedVideoCourseIdsRef.current.has(courseId))) return
     scanningVideoInFlightRef.current.add(courseId)
     setScanningVideoCourseIds(prev => ({ ...prev, [courseId]: true }))
     try {
@@ -161,6 +168,7 @@ export function CanvasBrowser() {
         if (r.token && r.canvasCourseId) setCanvasLtiToken(courseId, { token: r.token, canvasCourseId: r.canvasCourseId })
         const allTeachers = (r.teachers ?? []).filter(t => t.selected).map(t => t.teacher)
         if (allTeachers.length > 0) setCanvasSelectedTeachers(courseId, allTeachers)
+        scannedVideoCourseIdsRef.current.add(courseId)
       }
       const mv = await window.api.canvas.moduleVideoScan(courseId)
       if (mv.ok) {
@@ -170,10 +178,9 @@ export function CanvasBrowser() {
       setVideoScanWarnings(prev => ({ ...prev, [courseId]: '课堂视频扫描失败，请刷新重试' }))
     } finally {
       scanningVideoInFlightRef.current.delete(courseId)
-      scannedVideoCourseIdsRef.current.add(courseId)
       setScanningVideoCourseIds(prev => ({ ...prev, [courseId]: false }))
     }
-  }, [setCanvasLectures, setCanvasTeachers, setCanvasLtiToken, setCanvasSelectedTeachers, setCanvasModuleVideos])
+  }, [canvasLectures, setCanvasLectures, setCanvasTeachers, setCanvasLtiToken, setCanvasSelectedTeachers, setCanvasModuleVideos])
 
   const retryVideoScans = (): void => {
     const ids = navState.level === 'root'
@@ -225,11 +232,11 @@ export function CanvasBrowser() {
       list = list.filter(c => (c.term || '未分学期') === selectedTerm)
     }
     if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase()
-      list = list.filter(c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.courseCode && c.courseCode.toLowerCase().includes(q))
-      )
+      const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+      list = list.filter(c => {
+        const hay = `${c.name} ${c.courseCode || ''} ${c.term || ''} ${(c.teachers || []).join(' ')}`.toLowerCase()
+        return terms.every(term => hay.includes(term))
+      })
     }
     return list
   }, [canvasCourses, selectedTerm, searchQuery])
@@ -273,7 +280,7 @@ export function CanvasBrowser() {
         : p.phase === 'remuxing' ? '转换 mp4…'
         : p.phase === 'downloading' ? `下载切片 ${p.segmentsDone}/${p.segmentsTotal}`
         : p.phase === 'transcoding' ? (p.message || '重编码中…')
-        : p.phase === 'uploading' ? (p.message || '上传中…')
+        : p.phase === 'uploading' ? (p.message || '转存中…')
         : p.phase
       const postDownload = p.phase === 'remuxing' || p.phase === 'transcoding' || p.phase === 'uploading'
       applyProgressRef.current({
@@ -291,11 +298,10 @@ export function CanvasBrowser() {
   // ── PPT 课件进度订阅 ──
   useEffect(() => {
     const unsub = window.api.ppt.onProgress(p => {
-      if (!p.taskId) return
-      const isFinished = p.total > 0 && p.current >= p.total
+      if (!p.taskId || p.taskId.startsWith('audited_ppt_')) return
       applyProgressRef.current({
         taskId: p.taskId,
-        state: isFinished ? 'done' : 'downloading',
+        state: 'downloading',
         received: p.current,
         total: p.total,
         fileName: p.lectureName ? `${p.lectureName} · PPT课件` : undefined,
@@ -309,10 +315,9 @@ export function CanvasBrowser() {
   useEffect(() => {
     const unsub = window.api.canvas.onAssignmentProgress(p => {
       if (!p.taskId) return
-      const isFinished = p.total > 0 && p.current >= p.total
       applyProgressRef.current({
         taskId: p.taskId,
-        state: isFinished ? 'done' : 'downloading',
+        state: 'downloading',
         received: p.current,
         total: p.total,
         fileName: p.assignmentName || undefined,
@@ -326,10 +331,9 @@ export function CanvasBrowser() {
   useEffect(() => {
     const unsub = window.api.canvas.onTranscriptProgress?.(p => {
       if (!p.taskId) return
-      const isFinished = p.total > 0 && p.current >= p.total
       applyProgressRef.current({
         taskId: p.taskId,
-        state: isFinished ? 'done' : 'downloading',
+        state: 'downloading',
         received: p.current,
         total: p.total,
         message: p.phase
@@ -384,7 +388,10 @@ export function CanvasBrowser() {
         assignments.push(assignmentTaskId(courseId, a.id))
       }
     }
-    const pptPdf = (lec ?? []).filter(l => l.teacher && !isLegacyCanvasVideo(l.teacher)).map(l => pptPdfTaskId(courseId, l.lectureNum))
+    const showPptPdf = !isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')
+    const pptPdf = showPptPdf
+      ? (lec ?? []).filter(l => l.teacher && !isLegacyCanvasVideo(l.teacher)).map(l => pptPdfTaskId(courseId, l.lectureNum))
+      : []
     return { files, teacher, ppt, moduleVideo, assignments, pptPdf, all: [...files, ...teacher, ...ppt, ...moduleVideo, ...assignments, ...pptPdf] }
   }, [canvasCourseData, canvasLectures, canvasModuleVideos, videoQualityOption, videoPerspectivePreference])
 
@@ -492,7 +499,9 @@ export function CanvasBrowser() {
     const st = courseStates(courseId)
     const { all } = courseTaskIds(courseId)
     if (st.course === 'none') {
-      setCanvasCourseCategorySelection(courseId, { files: true, teacher: true, ppt: true, moduleVideo: true, pptPdf: true, assignments: true })
+      const isAudioOnly = videoQualityOption === 'audio_only' || videoPerspectivePreference === 'audio'
+      const showPptPdf = !isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')
+      setCanvasCourseCategorySelection(courseId, { files: true, teacher: true, ppt: true, moduleVideo: true, pptPdf: showPptPdf, assignments: true })
       setSelected(prev => {
         const next = new Set(prev)
         for (const id of all) next.add(id)
@@ -506,7 +515,7 @@ export function CanvasBrowser() {
         return next
       })
     }
-  }, [courseStates, courseTaskIds, setCanvasCourseCategorySelection])
+  }, [courseStates, courseTaskIds, setCanvasCourseCategorySelection, videoQualityOption, videoPerspectivePreference])
 
   // ── 批量下载主触发 ──
   const cancelRequestedRef = useRef(false)
@@ -545,11 +554,16 @@ export function CanvasBrowser() {
     setNavState(next)
   }, [courseTaskIds, setCanvasCourseCategorySelection])
 
+  const jumpToCourse = useCallback((courseId: number | string) => {
+    handleNavigate({ level: 'course', courseId: Number(courseId) })
+  }, [handleNavigate])
+  usePendingCourseJump('canvas', jumpToCourse)
+
   // ── 进入分类目录时自动触发静默扫描（杜绝出现“点击扫描…”按钮） ──
   useEffect(() => {
     if (navState.level === 'category' && navState.courseId) {
       const cId = Number(navState.courseId)
-      if (navState.categoryId === 'videos' && !canvasLectures[cId] && !scanningVideoCourseIds[cId]) {
+      if ((navState.categoryId === 'videos' || navState.categoryId === 'pptPdf') && !canvasLectures[cId] && !scanningVideoCourseIds[cId]) {
         void doClassVideoScan(cId)
       } else if (navState.categoryId === 'files' && !canvasCourseData[cId] && !scanningCourseIds[cId]) {
         void doScanFiles(cId)
@@ -604,71 +618,7 @@ export function CanvasBrowser() {
 
   return (
     <div className="ui-page">
-      {/* 顶部粘性操作栏：仅在根目录展示全局学期筛选、课程搜索与平铺/分组切换 */}
-      {navState.level === 'root' && (
-        <div className="ui-toolbar justify-between sticky top-0 z-30 no-drag">
-          {/* 左侧：学期选择胶囊 + 搜索框 */}
-          <div className="flex min-w-0 flex-wrap items-center gap-3">
-            <DropdownSelect
-              value={selectedTerm}
-              options={termOptions}
-              onChange={term => {
-                setSelectedTerm(term)
-                setNavState({ level: 'root' })
-                setSelected(new Set())
-                for (const courseId of Object.keys(canvasCourseCategorySelections)) {
-                  setCanvasCourseCategorySelection(Number(courseId), { files: false, teacher: false, ppt: false, moduleVideo: false, assignments: false, pptPdf: false })
-                }
-              }}
-              icon="📅"
-            />
-
-            <SearchInput
-              value={searchQuery}
-              onChange={setSearchQuery}
-              placeholder="搜索课程/代码..."
-              className="h-9 w-44"
-            />
-
-            <button
-              type="button"
-              onClick={() => setCanvasGroupByTerm(!canvasGroupByTerm)}
-              title={canvasGroupByTerm ? '当前为按学期分组展示，点击切换为平铺' : '当前为平铺展示，点击切换为按学期分组'}
-              className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-all shadow-2xs cursor-pointer select-none ${
-                canvasGroupByTerm
-                  ? 'border-accent/40 bg-accent/10 text-accent font-semibold'
-                  : 'border-bd bg-surface-2 text-text-3 hover:border-bd-strong hover:bg-surface-1 hover:text-text-1'
-              }`}
-            >
-              <span>{canvasGroupByTerm ? '按学期分组' : '平铺展示'}</span>
-            </button>
-
-            {canvasScanState === 'scanning' && (
-              <span className="inline-flex items-center gap-1.5 text-xs text-text-2">
-                <Spinner size={12} /> {canvasScanMessage}
-              </span>
-            )}
-          </div>
-
-          {/* 右侧：下载控制 + 视图切换 */}
-          <div className="flex min-w-0 flex-wrap items-center gap-3">
-            {downloading && (
-              <div className="flex items-center gap-1 rounded-xl bg-surface-2 p-1">
-                <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部" />
-                <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部" />
-                <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部" />
-              </div>
-            )}
-
-            <NetdiskViewModeSwitch
-              mode={courseViewMode}
-              onChange={setCourseViewMode}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* 课程列表：网盘资源浏览器 */}
+      {/* 课程视频异常提示条 */}
       {shouldShowWarningBanner && (
         <div role="status" className="mx-4 my-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-warning-bg px-4 py-2 text-sm text-warning">
           <span>{currentCourseWarning}</span>
@@ -679,7 +629,7 @@ export function CanvasBrowser() {
           </button>
         </div>
       )}
-      <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 min-h-0 overflow-hidden">
         {canvasScanState === 'scanning' && canvasCourses.length === 0 && (
           <div className="relative mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
             <div className="pointer-events-none absolute inset-0 -z-10 bg-hero-radial opacity-70 blur-2xl" />
@@ -687,7 +637,7 @@ export function CanvasBrowser() {
             <div className="mt-5 text-base font-medium text-text-1">{canvasScanMessage || '正在扫描…'}</div>
           </div>
         )}
-        {canvasScanState === 'error' && (
+        {canvasScanState === 'error' && canvasCourses.length === 0 && (
           <div className="relative mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
             <div className="pointer-events-none absolute inset-0 -z-10 bg-hero-radial opacity-60 blur-2xl" />
             <svg className="h-12 w-12 text-warning/80" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -702,13 +652,7 @@ export function CanvasBrowser() {
             </div>
           </div>
         )}
-        {canvasScanState === 'done' && canvasCourses.length > 0 && filteredCourses.length === 0 && (
-          <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
-            <div className="text-base font-medium text-text-1">没有匹配的课程</div>
-            <div className="mt-2 text-sm text-text-3">请尝试更改搜索关键词或学期</div>
-          </div>
-        )}
-        {filteredCourses.length > 0 && (
+        {canvasCourses.length > 0 && (
           <NetdiskCourseExplorer
             courses={netdiskCourses}
             viewMode={courseViewMode}
@@ -717,8 +661,75 @@ export function CanvasBrowser() {
             onNavigate={handleNavigate}
             groupByTerm={canvasGroupByTerm}
             onDownloadSingle={handleDownloadSingle}
+            onDownloadEntries={files => void executeCanvasDownload(new Set(files.map(f => f.id)), cancelRequestedRef, { explicitEntriesOnly: true })}
             onDownloadCourse={() => void onDownload()}
             onStartDownload={() => void onDownload()}
+            emptySearchPlaceholder={
+              <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
+                <div className="text-base font-medium text-text-1">没有匹配的课程</div>
+                <div className="mt-2 text-sm text-text-3">请尝试更改搜索关键词或学期</div>
+              </div>
+            }
+            toolbarLeading={
+              navState.level === 'root' ? (
+                <DropdownSelect
+                  value={selectedTerm}
+                  options={termOptions}
+                  onChange={term => {
+                    setSelectedTerm(term)
+                    setNavState({ level: 'root' })
+                    setSelected(new Set())
+                    for (const courseId of Object.keys(canvasCourseCategorySelections)) {
+                      setCanvasCourseCategorySelection(Number(courseId), { files: false, teacher: false, ppt: false, moduleVideo: false, assignments: false, pptPdf: false })
+                    }
+                  }}
+                  size="sm"
+                  buttonClassName="h-8 rounded-lg text-xs"
+                />
+              ) : undefined
+            }
+            toolbarStatus={
+              canvasScanState === 'scanning' ? (
+                <span className="inline-flex items-center gap-1.5 text-xs text-text-3 whitespace-nowrap">
+                  <Spinner size={12} /> {canvasScanMessage}
+                </span>
+              ) : undefined
+            }
+            toolbarControls={
+              downloading ? (
+                <div className="flex items-center gap-1 rounded-lg bg-surface-2 p-0.5">
+                  <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部" />
+                  <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部" />
+                  <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部" />
+                </div>
+              ) : undefined
+            }
+            moreMenuExtra={closeMenu => (
+              <>
+                <div className="px-2 py-1 text-2xs font-medium text-text-4">课程展示</div>
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={canvasGroupByTerm}
+                  onClick={() => setCanvasGroupByTerm(!canvasGroupByTerm)}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-text-1 transition-colors hover:bg-surface-2 cursor-pointer"
+                >
+                  <span>按学期分组</span>
+                  {canvasGroupByTerm && <span className="text-accent font-semibold">✓</span>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu()
+                    void loadCourses()
+                  }}
+                  className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-text-1 transition-colors hover:bg-surface-2 cursor-pointer"
+                >
+                  刷新课程列表
+                </button>
+              </>
+            )}
           />
         )}
       </div>

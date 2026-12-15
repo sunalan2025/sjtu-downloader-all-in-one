@@ -1,5 +1,235 @@
+import * as electronMod from 'electron'
 import type Electron from 'electron'
 import { calculateBackoffMs } from '../download-engine/domain-guard'
+
+function getElectronNet(): typeof Electron.net | undefined {
+  try {
+    if (!('net' in electronMod)) return undefined
+    return (electronMod as unknown as { net?: typeof Electron.net }).net
+  } catch {
+    return undefined
+  }
+}
+
+function isRealElectronSession(ses: Electron.Session | null | undefined): boolean {
+  if (!ses || typeof (ses as unknown as { getUserAgent?: unknown }).getUserAgent !== 'function') {
+    return false
+  }
+  const netApi = getElectronNet()
+  return Boolean(netApi && typeof netApi.request === 'function')
+}
+
+function normalizeNetHeaders(raw: Record<string, string | string[]> | undefined): Headers {
+  const headers = new Headers()
+  if (!raw) return headers
+  for (const [k, v] of Object.entries(raw)) {
+    if (Array.isArray(v)) {
+      for (const item of v) headers.append(k, item)
+    } else if (typeof v === 'string') {
+      headers.set(k, v)
+    }
+  }
+  return headers
+}
+
+/**
+ * 使用 Electron 原生 net.request 发起绑定 session 的 HTTP 请求（优先避免 Electron 39 net.fetch 在
+ * `redirect: 'manual'` / `AbortController` 场景构造 status=0 Response 触发 uncaught RangeError）；
+ * 在单元测试等非真实 Electron Session 环境下自动回退到 `ses.fetch`。
+ */
+export async function sessionRequest(
+  ses: Electron.Session,
+  url: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const netApi = isRealElectronSession(ses) ? getElectronNet() : undefined
+  if (!netApi) {
+    const controller = new AbortController()
+    const onCallerAbort = (): void => controller.abort(init?.signal?.reason)
+    if (init?.signal) {
+      if (init.signal.aborted) controller.abort(init.signal.reason)
+      else init.signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            controller.abort(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s): ${sanitizeForLog(url)}`))
+          }, timeoutMs)
+        : undefined
+    try {
+      return await ses.fetch(url, { ...init, signal: controller.signal })
+    } catch (err) {
+      throw wrapDnsError(url, err) ?? err
+    } finally {
+      if (timer) clearTimeout(timer)
+      init?.signal?.removeEventListener('abort', onCallerAbort)
+    }
+  }
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+
+    const redirectMode: 'follow' | 'error' | 'manual' =
+      init?.redirect === 'manual' || init?.redirect === 'error' ? init.redirect : 'follow'
+
+    const req = netApi.request({
+      url,
+      method: (init?.method || 'GET').toUpperCase(),
+      session: ses,
+      credentials: init?.credentials === 'omit' ? 'omit' : 'include',
+      useSessionCookies: init?.credentials !== 'omit',
+      redirect: redirectMode
+    })
+
+    const cleanup = (): void => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      init?.signal?.removeEventListener('abort', onCallerAbort)
+    }
+
+    const settleResolve = (resp: Response): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(resp)
+    }
+
+    const settleReject = (err: unknown): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(wrapDnsError(url, err) ?? err)
+    }
+
+    const onCallerAbort = (): void => {
+      const reason = init?.signal?.reason ?? new Error('This operation was aborted')
+      settleReject(reason)
+      try {
+        req.abort()
+      } catch {
+        /* ignore */
+      }
+    }
+
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        onCallerAbort()
+        return
+      }
+      init.signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        const timeoutErr = new Error(
+          `请求超时 (${Math.round(timeoutMs / 1000)}s): ${sanitizeForLog(url)}`
+        )
+        settleReject(timeoutErr)
+        try {
+          req.abort()
+        } catch {
+          /* ignore */
+        }
+      }, timeoutMs)
+    }
+
+    if (init?.headers) {
+      const hdrs = new Headers(init.headers)
+      hdrs.forEach((value, key) => {
+        req.setHeader(key, value)
+      })
+    }
+
+    if (redirectMode === 'manual') {
+      req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
+        const headers = normalizeNetHeaders(responseHeaders)
+        if (redirectUrl && !headers.has('location')) {
+          headers.set('location', redirectUrl)
+        }
+        const redirectResp = {
+          ok: false,
+          status: statusCode,
+          statusText: '',
+          url,
+          redirected: false,
+          headers,
+          text: async () => '',
+          json: async () => null,
+          arrayBuffer: async () => new ArrayBuffer(0)
+        } as unknown as Response
+        settleResolve(redirectResp)
+        try {
+          req.abort()
+        } catch {
+          /* ignore */
+        }
+      })
+    } else if (redirectMode === 'error') {
+      req.on('redirect', () => {
+        settleReject(new Error(`Unexpected redirect for ${sanitizeForLog(url)}`))
+        try {
+          req.abort()
+        } catch {
+          /* ignore */
+        }
+      })
+    }
+
+    req.on('response', response => {
+      const status = response.statusCode || 0
+      const headers = normalizeNetHeaders(response.headers)
+      const chunks: Buffer[] = []
+      response.on('data', chunk => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      })
+      response.on('end', () => {
+        const buf = Buffer.concat(chunks)
+        const textVal = buf.toString('utf8')
+        const resolvedUrl =
+          typeof (response as unknown as { url?: unknown }).url === 'string' &&
+          (response as unknown as { url: string }).url
+            ? (response as unknown as { url: string }).url
+            : url
+        const resObj = {
+          ok: status >= 200 && status < 300,
+          status,
+          statusText: response.statusMessage || '',
+          url: resolvedUrl,
+          redirected: resolvedUrl !== url,
+          headers,
+          text: async () => textVal,
+          json: async () => JSON.parse(textVal) as unknown,
+          arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+        } as unknown as Response
+        settleResolve(resObj)
+      })
+      response.on('error', err => {
+        settleReject(err)
+      })
+    })
+
+    req.on('error', err => {
+      settleReject(err)
+    })
+
+    if (typeof init?.body === 'string') {
+      req.write(init.body)
+    } else if (init?.body instanceof URLSearchParams) {
+      const hdrs = init.headers ? new Headers(init.headers) : new Headers()
+      if (!hdrs.has('content-type')) {
+        req.setHeader('Content-Type', 'application/x-www-form-urlencoded;charset=UTF-8')
+      }
+      req.write(init.body.toString())
+    } else if (init?.body instanceof Uint8Array || Buffer.isBuffer(init?.body)) {
+      req.write(Buffer.from(init.body))
+    }
+    req.end()
+  })
+}
 
 /** 清洗用于日志的字符串：剥离 CR/LF 与其他 C0 控制字符（防 CRLF 日志注入），并截断超长内容。
  *  CodeQL js/log-injection：把用户提供的值（URL、错误消息、文件名）拼进 console.warn/log 前，
@@ -53,12 +283,16 @@ export async function safeFetch(
     }
 
     try {
-      let fetchPromise: Promise<Response>
-      try {
-        fetchPromise = ses.fetch(url, { ...init, signal: controller.signal })
-      } catch (callErr) {
-        throw wrapDnsError(url, callErr) ?? callErr
-      }
+      // 真实 Electron 会话一律走原生 net.request，彻底规避 Electron net.fetch 在 AbortController/重定向上抛 status=0 RangeError
+      if (isRealElectronSession(ses)) {
+        resp = await sessionRequest(ses, url, init, timeoutMs)
+      } else {
+        let fetchPromise: Promise<Response>
+        try {
+          fetchPromise = ses.fetch(url, { ...init, signal: controller.signal })
+        } catch (callErr) {
+          throw wrapDnsError(url, callErr) ?? callErr
+        }
 
       if (timeoutMs > 0) {
         let timer: NodeJS.Timeout | undefined
@@ -96,6 +330,7 @@ export async function safeFetch(
         }
       } else {
         resp = await fetchPromise
+      }
       }
     } catch (err) {
       throw wrapDnsError(url, err) ?? err

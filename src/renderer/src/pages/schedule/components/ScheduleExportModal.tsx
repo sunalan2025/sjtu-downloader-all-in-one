@@ -1,4 +1,4 @@
-import { DropdownSelect } from '../../../components/widgets'
+import { DropdownSelect, TriCheckbox } from '../../../components/widgets'
 import { usePresenceTransition } from '../../../components/FloatingDock'
 interface ScheduleExportModalProps {
   isOpen: boolean
@@ -81,57 +81,77 @@ export function ScheduleExportModal({
           导出的 RFC 5545 iCalendar 文件原生支持 Apple Calendar、Outlook、Google 日历及 Android 手机日历同步。
         </p>
 
-        <div className="space-y-3 rounded-2xl bg-surface-2/60 p-4 border border-bd text-xs">
-          <label className="flex items-center gap-2.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={includeCourses}
-              onChange={e => setIncludeCourses(e.target.checked)}
-              className="rounded accent-accent"
-            />
-            <span className="font-medium text-text-1">
+        <div className="space-y-2 rounded-2xl bg-surface-2/60 p-3 border border-bd text-xs">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={includeCourses}
+            onClick={() => setIncludeCourses(!includeCourses)}
+            className={`w-full flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+              includeCourses
+                ? 'border-accent/40 bg-accent/5 text-text-1'
+                : 'border-transparent bg-transparent text-text-2 hover:bg-surface-2'
+            }`}
+          >
+            <TriCheckbox state={includeCourses ? 'all' : 'none'} />
+            <span className="font-medium">
               包含教务排课 ({courseEventsCount} 节)
             </span>
-          </label>
+          </button>
 
-          <label className="flex items-center gap-2.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={includeActivities}
-              onChange={e => setIncludeActivities(e.target.checked)}
-              className="rounded accent-accent"
-            />
-            <span className="font-medium text-text-1">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={includeActivities}
+            onClick={() => setIncludeActivities(!includeActivities)}
+            className={`w-full flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+              includeActivities
+                ? 'border-accent/40 bg-accent/5 text-text-1'
+                : 'border-transparent bg-transparent text-text-2 hover:bg-surface-2'
+            }`}
+          >
+            <TriCheckbox state={includeActivities ? 'all' : 'none'} />
+            <span className="font-medium">
               包含学术讲座与校园活动 ({activityEventsCount} 场)
             </span>
-          </label>
+          </button>
 
-          <label className="flex items-center gap-2.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={includeDdl}
-              onChange={e => setIncludeDdl(e.target.checked)}
-              className="rounded accent-accent"
-            />
-            <span className="font-medium text-text-1">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={includeDdl}
+            onClick={() => setIncludeDdl(!includeDdl)}
+            className={`w-full flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+              includeDdl
+                ? 'border-accent/40 bg-accent/5 text-text-1'
+                : 'border-transparent bg-transparent text-text-2 hover:bg-surface-2'
+            }`}
+          >
+            <TriCheckbox state={includeDdl ? 'all' : 'none'} />
+            <span className="font-medium">
               包含 Canvas 作业截止时间 ({ddlEventsCount} 项)
             </span>
-          </label>
+          </button>
 
-          <label className="flex items-center gap-2.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={includeExams}
-              onChange={e => setIncludeExams(e.target.checked)}
-              className="rounded accent-rose-500"
-            />
-            <span className="font-medium text-text-1 flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={includeExams}
+            onClick={() => setIncludeExams(!includeExams)}
+            className={`w-full flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+              includeExams
+                ? 'border-accent/40 bg-accent/5 text-text-1'
+                : 'border-transparent bg-transparent text-text-2 hover:bg-surface-2'
+            }`}
+          >
+            <TriCheckbox state={includeExams ? 'all' : 'none'} />
+            <span className="font-medium flex items-center gap-1.5 flex-wrap">
               <span>包含考试日程 ({examEventsCount} 场)</span>
               <span className="rounded bg-rose-500/15 px-1.5 py-0.2 text-3xs font-semibold text-rose-600 dark:text-rose-400">
                 考前 24h & 2h 提醒
               </span>
             </span>
-          </label>
+          </button>
         </div>
 
         <div className="grid grid-cols-2 gap-3 text-xs">

@@ -12,9 +12,10 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PDFDocument, type PDFImage } from 'pdf-lib'
 import type { PptSlice, PptDownloadOpts, PrivateWorkerConfig } from '../../shared/types'
-import { VSJTU_CANVAS_BASE } from '../../shared/types'
+import { V_SJTU_API, VSJTU_CANVAS_BASE } from '../../shared/types'
 import { safeFetch } from './safe-fetch'
-import { sanitizeFsName } from '../../shared/utils'
+import { vsjtuFetch } from '../auth'
+import { sanitizeFsName, resolveArchiveFolderSegments } from '../../shared/utils'
 import { wrapWorkerProxyUrl } from '../private-worker'
 
 const VSJTU_REFERER = 'https://v.sjtu.edu.cn/'
@@ -73,14 +74,23 @@ export function buildPptSliceDirName(lectureName: string): string {
   return `${base}-切片`
 }
 
-/** 构建课堂视频同目录路径：{destRoot}/Canvas课程/{term}/{courseName}/videos/课堂视频/
- *  destRoot 为空（cloud-only）时落到系统临时目录，PDF 仅作上传中间产物。 */
-function canvasVideoDir(destRoot: string, courseName: string, term?: string): string {
+/** 构建 PPT 本地输出目录路径：统一遵循归档模板与本地根目录，不强插平台目录。
+ *  destRoot 为空（cloud-only）时落到系统临时目录，PDF 仅作转存中间产物。 */
+function pptOutputDir(
+  destRoot: string,
+  courseName: string,
+  term?: string,
+  source: 'canvas' | 'vsjtu' = 'canvas',
+  namingTemplate?: string
+): string {
   const base = destRoot || tmpdir()
-  const parts = [base, 'Canvas课程']
-  if (term) parts.push(sanitizeFsName(term))
-  parts.push(sanitizeFsName(courseName), 'videos', '课堂视频')
-  return join(...parts)
+  const folderSegs = resolveArchiveFolderSegments(namingTemplate, {
+    term,
+    course: courseName,
+    category: 'PPT课件',
+    platform: source === 'vsjtu' ? '旁听课程' : 'Canvas课程'
+  })
+  return join(base, ...folderSegs)
 }
 
 /** 构建与课堂视频一致的 PPT 文件名：{时间戳}-{教师}-{教室}-PPT课件.pdf */
@@ -165,9 +175,21 @@ export async function fetchPptSliceList(
   return slices as unknown as PptSlice[]
 }
 
+/** 获取旁听课程单讲视频的 PPT 幻灯片列表（GET /jy-application-resmgr/vod-analysis/query-ppt-slice-es?vodId=refId） */
+export async function fetchVsjtuPptSliceList(refId: number): Promise<PptSlice[]> {
+  const data = (await vsjtuFetch(
+    `${V_SJTU_API.pptSliceList}?vodId=${encodeURIComponent(String(refId))}`
+  )) as { code?: string | number; data?: PptSlice[]; message?: string }
+  if (String(data?.code) !== '0') {
+    throw new Error(`query-ppt-slice-es code=${data?.code}: ${data?.message || ''}`)
+  }
+  const { slices } = processPptSlices(data?.data || [])
+  return slices as unknown as PptSlice[]
+}
+
 // ─── 下载单张图片 ─────────────────────────────────────────────
 
-/** 通过 ses.fetch 下载单张 PPT 图片到本地（S3 预签名 URL，无需 cookie） */
+/** 通过 ses.fetch 下载单张 PPT 图片到本地（S3 预签名 URL，带 30s 超时与瞬态网络重试） */
 async function downloadPptImage(
   ses: Electron.Session,
   url: string,
@@ -180,12 +202,36 @@ async function downloadPptImage(
     headers['Authorization'] = `Bearer ${privateWorker.authToken.trim()}`
   }
   const fetchFn = (ses && typeof ses.fetch === 'function') ? ses.fetch.bind(ses) : fetch
-  const resp = await fetchFn(targetUrl, { headers })
-  if (!resp.ok) {
-    throw new Error(`下载 PPT 图片失败: HTTP ${resp.status}`)
+  const MAX_ATTEMPTS = 3
+  let lastErr: unknown
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30_000)
+    try {
+      const resp = await fetchFn(targetUrl, { headers, signal: controller.signal })
+      if (!resp.ok) {
+        const status = resp.status
+        const err = new Error(`下载 PPT 图片失败: HTTP ${status}`)
+        if (status >= 400 && status < 500 && status !== 429 && status !== 408) {
+          throw err
+        }
+        throw err
+      }
+      const arrayBuffer = await resp.arrayBuffer()
+      await writeFile(destPath, Buffer.from(arrayBuffer))
+      return
+    } catch (err) {
+      lastErr = err
+      if (attempt < MAX_ATTEMPTS) {
+        const msg = err instanceof Error ? err.message : ''
+        if (/HTTP 4\d\d/.test(msg) && !/HTTP 429|HTTP 408/.test(msg)) break
+        await new Promise(r => setTimeout(r, 400 * attempt))
+      }
+    } finally {
+      clearTimeout(timer)
+    }
   }
-  const arrayBuffer = await resp.arrayBuffer()
-  await writeFile(destPath, Buffer.from(arrayBuffer))
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || '下载 PPT 图片失败'))
 }
 
 // ─── 图片合并为 PDF ───────────────────────────────────────────
@@ -286,23 +332,25 @@ export async function downloadPptAsPdf(
   opts: PptDownloadOpts,
   onProgress?: PptProgressCallback
 ): Promise<{ ok: boolean; skipped?: boolean; path?: string; fileName?: string; imageFolder?: string; error?: string }> {
-  const { ivsVideoId, courseName, lectureName, destRoot, term, videoSession, conflictStrategy } = opts
+  const { ivsVideoId, courseName, lectureName, destRoot, term, videoSession, conflictStrategy, source = 'canvas', refId, namingTemplate } = opts
   let tmpDir: string | null = null
 
   try {
     // 1. 获取 PPT 图片列表
     onProgress?.(0, 0, '获取PPT列表...')
-    const slices = await fetchPptSliceList(ses, token, ivsVideoId)
+    const slices = source === 'vsjtu'
+      ? await fetchVsjtuPptSliceList(refId ?? ivsVideoId)
+      : await fetchPptSliceList(ses, token, ivsVideoId)
     if (slices.length === 0) {
-      // 无 PPT 切片：跳过而非失败（部分课程"课堂视频new"下没有 PPT 课件）
+      // 无 PPT 切片：跳过而非失败（部分课程下没有 PPT 课件）
       console.log('[ppt] 该讲没有 PPT 课件，跳过')
       return { ok: true, skipped: true }
     }
     console.log(`[ppt] 获取到 ${slices.length} 张 PPT 图片`)
 
     // 2. 算落盘路径；local/both（destRoot 非空）+ skip 模式下本地已存在则跳过下载图片
-    //    （与常规文件下载一致；cloud-only destRoot 空 → 不检查本地，PDF 仅作上传中间产物）
-    const outDir = canvasVideoDir(destRoot, courseName, term)
+    //    （与常规文件下载一致；cloud-only destRoot 空 → 不检查本地，PDF 仅作转存中间产物）
+    const outDir = pptOutputDir(destRoot, courseName, term, source, namingTemplate)
     mkdirSync(outDir, { recursive: true })
     const fileName = buildPptFileNameForLecture(lectureName, videoSession)
     const outputPath = join(outDir, fileName)

@@ -12,7 +12,7 @@ import { isLikelyStudentId, pickDisplayName } from '../shared/utils'
 import { sjtuSession } from './session'
 import { setCachedUserToken } from './cloudpan'
 import { calculateBackoffMs } from './download-engine/domain-guard'
-import { sanitizeForLog } from './canvas/safe-fetch'
+import { sanitizeForLog, sessionRequest } from './canvas/safe-fetch'
 import { encryptSecret, decryptSecret } from './credentials'
 
 export interface PersistedSessionCookie {
@@ -186,6 +186,8 @@ let _authCache: { result: AuthInfo; ts: number } | null = null
 let _refreshPromise: Promise<boolean> | null = null
 let _hydratePromise: Promise<AuthInfo> | null = null
 let _enrichPromise: Promise<void> | null = null
+let authEpoch = 0
+let activeRefreshWindow: BrowserWindow | null = null
 
 function emitAuthUpdated(): void {
   if (typeof BrowserWindow?.getAllWindows !== 'function') return
@@ -252,7 +254,7 @@ export async function enrichAccountNameFromPlatforms(): Promise<void> {
       // 1. 尝试从 Canvas 个人资料获取真实姓名
       for (const endpoint of ['https://oc.sjtu.edu.cn/api/v1/users/self/profile', 'https://oc.sjtu.edu.cn/api/v1/users/self']) {
         try {
-          const resp = await ses.fetch(endpoint, { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } })
+          const resp = await sessionRequest(ses, endpoint, { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } }, 5000)
           if (resp.ok) {
             const json = (await resp.json()) as Record<string, unknown>
             const loginId = typeof json.login_id === 'string' ? json.login_id : typeof json.sis_user_id === 'string' ? json.sis_user_id : undefined
@@ -270,7 +272,7 @@ export async function enrichAccountNameFromPlatforms(): Promise<void> {
       }
       // 2. 尝试从 vshare 个人资料获取真实姓名
       try {
-        const resp = await ses.fetch('https://vshare.sjtu.edu.cn/api/user/me/profile', { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } })
+        const resp = await sessionRequest(ses, 'https://vshare.sjtu.edu.cn/api/user/me/profile', { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } }, 5000)
         if (resp.ok) {
           const json = (await resp.json()) as { data?: Record<string, unknown>; user?: Record<string, unknown> }
           const d = (json?.data || json?.user || json) as Record<string, unknown>
@@ -297,18 +299,27 @@ export async function enrichAccountNameFromPlatforms(): Promise<void> {
  * 通过 OAuth2 授权回调所携带的 code，直接向交大视频后台换取最新的有效 JWT Token。
  * 此端点为官方单页应用换取 Token 的真实底层接口，耗时 < 100ms，无需等待繁重的 SPA 页面加载与 JS 执行。
  */
-export async function exchangeVsjtuJwtByCode(code: string): Promise<string | null> {
+export async function exchangeVsjtuJwtByCode(code: string, expectedEpoch = authEpoch): Promise<string | null> {
   if (!code) return null
   try {
     const url = `${V_SJTU_API_BASE}/sso/login?code=${encodeURIComponent(code)}`
-    const resp = await sjtuSession().fetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        Origin: V_SJTU_ORIGIN,
-        Referer: `${V_SJTU_ORIGIN}/jy-application-resmgr-ui/`
-      }
-    })
+    const resp = await sessionRequest(
+      sjtuSession(),
+      url,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          Origin: V_SJTU_ORIGIN,
+          Referer: `${V_SJTU_ORIGIN}/jy-application-resmgr-ui/`
+        }
+      },
+      15_000
+    )
+    if (authEpoch !== expectedEpoch) {
+      console.log('[auth] 登录态已切换或已注销，丢弃过时的 OAuth Code JWT')
+      return null
+    }
     if (!resp.ok) return null
     const text = await resp.text()
     const json = JSON.parse(text) as { code?: string; data?: { jwt_token?: string } }
@@ -330,10 +341,12 @@ export async function exchangeVsjtuJwtByCode(code: string): Promise<string | nul
  */
 export async function refreshJwtToken(): Promise<boolean> {
   if (_refreshPromise) return _refreshPromise
+  const myEpoch = authEpoch
   _refreshPromise = (async () => {
     try {
       const ses = sjtuSession()
       const jaCookies = await ses.cookies.get({ domain: 'jaccount.sjtu.edu.cn' })
+      if (authEpoch !== myEpoch) return false
       if (jaCookies.length === 0) {
         console.log('[auth] 无 jAccount cookie，无法静默刷新')
         return false
@@ -354,6 +367,7 @@ export async function refreshJwtToken(): Promise<boolean> {
           backgroundThrottling: false
         }
       })
+      activeRefreshWindow = win
 
       const JACCOUNT_AUTH_URL =
         'https://jaccount.sjtu.edu.cn/oauth2/authorize?response_type=code&scope=openid&client_id=pmZTZ9QZEAwXGLGheU99&redirect_uri=https%3A%2F%2Fv.sjtu.edu.cn%2F%23%2Flogin'
@@ -379,9 +393,11 @@ export async function refreshJwtToken(): Promise<boolean> {
           const currentUrl = win.isDestroyed() ? '' : win.webContents.getURL()
           tryExtractCode(currentUrl)
 
+          if (authEpoch !== myEpoch) return false
           if (codeExtracted) {
             console.log('[auth] 拦截到 OAuth2 授权 Code，直接调用 SSO 接口秒换 Token…')
-            const token = await exchangeVsjtuJwtByCode(codeExtracted)
+            const token = await exchangeVsjtuJwtByCode(codeExtracted, myEpoch)
+            if (authEpoch !== myEpoch) return false
             if (token) return true
           }
 
@@ -402,6 +418,7 @@ export async function refreshJwtToken(): Promise<boolean> {
               const currExp = jwtToken ? extractJwtExpiry(jwtToken) : undefined
               const currExpired = !currExp || currExp <= Date.now()
 
+              if (authEpoch !== myEpoch) return false
               if (isFresh && (token !== jwtToken || currExpired)) {
                 console.log('[auth] 自动刷新 JWT 成功')
                 setJwtToken(token)
@@ -411,10 +428,11 @@ export async function refreshJwtToken(): Promise<boolean> {
           }
 
           await new Promise(r => setTimeout(r, 400))
-          if (win.isDestroyed()) return false
+          if (win.isDestroyed() || authEpoch !== myEpoch) return false
         }
         return false
       } finally {
+        if (activeRefreshWindow === win) activeRefreshWindow = null
         if (!win.isDestroyed()) win.destroy()
       }
     } catch (err) {
@@ -513,20 +531,30 @@ export async function getAuthInfo(force = false): Promise<AuthInfo> {
   const url = `${V_SJTU_ORIGIN}/cloud-rbac/authority/me`
   for (let attempt = 0; attempt <= AUTH_429_MAX_RETRIES; attempt++) {
     try {
-      let resp = await sjtuSession().fetch(url, {
-        method: 'GET',
-        headers: vsjtuHeaders()
-      })
+      let resp = await sessionRequest(
+        sjtuSession(),
+        url,
+        {
+          method: 'GET',
+          headers: vsjtuHeaders()
+        },
+        15_000
+      )
 
       // 401: 凭据失效，尝试自动刷新
       if (resp.status === 401) {
         console.log('[auth] /authority/me 返回 401，尝试刷新凭据…')
         const ok = await refreshJwtToken()
         if (ok) {
-          resp = await sjtuSession().fetch(url, {
-            method: 'GET',
-            headers: vsjtuHeaders()
-          })
+          resp = await sessionRequest(
+            sjtuSession(),
+            url,
+            {
+              method: 'GET',
+              headers: vsjtuHeaders()
+            },
+            15_000
+          )
         }
       }
 
@@ -661,11 +689,16 @@ export async function vsjtuFetch(
     const headers = vsjtuHeaders()
     if (init?.body !== undefined) headers['Content-Type'] = 'application/json;charset=UTF-8'
     const url = `${V_SJTU_API_BASE}${path}`
-    return await sjtuSession().fetch(url, {
-      method: init?.method || 'GET',
-      headers,
-      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined
-    })
+    return await sessionRequest(
+      sjtuSession(),
+      url,
+      {
+        method: init?.method || 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined
+      },
+      20_000
+    )
   }
 
   for (let attempt = 0; attempt <= VSJTU_FETCH_MAX_RETRIES; attempt++) {
@@ -827,11 +860,23 @@ export function getStudentId(): string | null {
 
 /** 重置所有内存态认证状态并删除持久化 session.json */
 export function clearAuthState(): void {
+  authEpoch += 1
   jwtToken = null
   _authCache = null
   accountName = null
   studentId = null
   _isSessionExpired = false
+  _refreshPromise = null
+  _hydratePromise = null
+  _enrichPromise = null
+  if (activeRefreshWindow && !activeRefreshWindow.isDestroyed()) {
+    try {
+      activeRefreshWindow.destroy()
+    } catch {
+      /* ignore */
+    }
+  }
+  activeRefreshWindow = null
   clearSessionStore()
 }
 
@@ -973,24 +1018,29 @@ function isJAccountLoginRedirect(url: string): boolean {
 }
 
 /**
- * 启动轻量验活（默认 3 秒超时，绝不弹窗）：
+ * 启动轻量验活（默认 6 秒总预算，绝不弹窗）：
  * 区分服务端明确失效 ('expired')、服务端认可 ('valid') 与纯断网/超时 ('network_error')。
  */
 export async function probeJAccountSessionValidity(
   sessionOverride?: Electron.Session,
-  timeoutMs = 3000
+  timeoutMs = 6000
 ): Promise<SessionProbeStatus> {
   const ses = sessionOverride ?? sjtuSession()
-  if (!ses || typeof ses.fetch !== 'function') return 'network_error'
+  if (!ses) return 'network_error'
 
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const deadline = Date.now() + timeoutMs
+  const remainingMs = (): number => Math.max(500, deadline - Date.now())
+
   try {
-    const resp1 = await ses.fetch('https://oc.sjtu.edu.cn/login/openid_connect', {
-      method: 'GET',
-      redirect: 'manual',
-      signal: controller.signal
-    })
+    const resp1 = await sessionRequest(
+      ses,
+      'https://oc.sjtu.edu.cn/login/openid_connect',
+      {
+        method: 'GET',
+        redirect: 'manual'
+      },
+      remainingMs()
+    )
     const loc1 = resp1.headers?.get('location') || ''
     const resolved1 = loc1 ? new URL(loc1, 'https://oc.sjtu.edu.cn/login/openid_connect').toString() : ''
     const lower1 = resolved1.toLowerCase()
@@ -1000,11 +1050,15 @@ export async function probeJAccountSessionValidity(
     }
 
     if (lower1.includes('jaccount.sjtu.edu.cn/oauth2/authorize')) {
-      const resp2 = await ses.fetch(resolved1, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal
-      })
+      const resp2 = await sessionRequest(
+        ses,
+        resolved1,
+        {
+          method: 'GET',
+          redirect: 'manual'
+        },
+        remainingMs()
+      )
       const loc2 = resp2.headers?.get('location') || ''
       const resolved2 = loc2 ? new URL(loc2, resolved1).toString() : ''
       const lower2 = resolved2.toLowerCase()
@@ -1034,20 +1088,22 @@ export async function probeJAccountSessionValidity(
       return 'valid'
     }
     if (resp1.status === 200) {
-      const selfResp = await ses.fetch('https://oc.sjtu.edu.cn/api/v1/users/self', {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: { Accept: 'application/json' }
-      })
+      const selfResp = await sessionRequest(
+        ses,
+        'https://oc.sjtu.edu.cn/api/v1/users/self',
+        {
+          method: 'GET',
+          redirect: 'manual',
+          headers: { Accept: 'application/json' }
+        },
+        remainingMs()
+      )
       if (selfResp.ok) return 'valid'
       if (selfResp.status === 401 || selfResp.status === 403) return 'expired'
     }
     return 'network_error'
   } catch {
     return 'network_error'
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -1088,7 +1144,7 @@ export async function hydrateSjtuSession(deps?: HydrateSessionDeps): Promise<Aut
   if (!saved || !saved.jwtToken) {
     // 无本地 JWT 时，若仍有有效 jAccount Cookie 且服务端认可，尝试一次静默续期
     if (hasJaCookie) {
-      const status = await probe(ses, 3000)
+      const status = await probe(ses, 6000)
       if (status === 'valid') {
         const refreshed = await refreshJwtToken()
         if (refreshed) {
@@ -1109,8 +1165,8 @@ export async function hydrateSjtuSession(deps?: HydrateSessionDeps): Promise<Aut
     return { loggedIn: false, expired: true }
   }
 
-  // 3 秒轻量验活：明确被服务端踢回登录页时直接进登录页；断网/超时允许离线进入主页
-  const probeStatus = await probe(ses, 3000)
+  // 6 秒轻量验活：明确被服务端踢回登录页时直接进登录页；断网/超时允许离线进入主页
+  const probeStatus = await probe(ses, 6000)
   if (probeStatus === 'expired') {
     console.log('[auth] 服务端 jAccount 会话已过期，引导至登录页续期')
     jwtToken = null

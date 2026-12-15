@@ -17,8 +17,17 @@ export function fileKind(file: Pick<FileInfo, 'name' | 'directory' | 'type'>): E
   if (/^(zip|rar|7z|tar|gz)$/.test(ext)) return 'archive'
   return 'other'
 }
-export function matchesFile(file: Pick<FileInfo, 'name' | 'directory' | 'type'>, query: string, kind: FileKind): boolean {
-  return file.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()) && (kind === 'all' || fileKind(file) === kind)
+export function matchesFile(
+  file: Pick<FileInfo, 'name' | 'directory' | 'type' | 'modified'>,
+  query: string,
+  kind: FileKind,
+  extraSearchText?: string
+): boolean {
+  if (kind !== 'all' && fileKind(file) !== kind) return false
+  const q = query.trim().toLocaleLowerCase()
+  if (!q) return true
+  const hay = `${file.name} ${file.modified ?? ''} ${extraSearchText ?? ''}`.toLocaleLowerCase()
+  return q.split(/\s+/).filter(Boolean).every(term => hay.includes(term))
 }
 export function fileSummary(files: FileInfo[]) {
   const regular = files.filter(file => !file.directory)

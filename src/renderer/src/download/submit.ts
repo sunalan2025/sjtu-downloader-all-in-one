@@ -62,7 +62,8 @@ export async function submitDownloadBatch(
   const taskIds = specs.map(s => s.taskId)
   store.addBatchTaskIds(taskIds)
   for (const spec of specs) {
-    if (!store.progress[spec.taskId]) {
+    const existingState = store.progress[spec.taskId]?.state
+    if (!existingState || existingState === 'error' || existingState === 'cancelled') {
       store.applyProgress({ taskId: spec.taskId, state: 'pending', received: 0, total: 0, message: '等待解析直链…' })
     }
   }

@@ -1,6 +1,6 @@
 import type Electron from 'electron'
 import type { CloudPanSpaceCred, CloudPanSpaceInfo } from '../../shared/types'
-import { wrapDnsError, sanitizeForLog } from '../canvas/safe-fetch'
+import { wrapDnsError, sanitizeForLog, sessionRequest } from '../canvas/safe-fetch'
 export const PAN_BASE = 'https://pan.sjtu.edu.cn'
 // ─── Electron session ──────────────────────────────────────────
 
@@ -69,7 +69,7 @@ export async function requestJson<T>(url: string, opts?: { method?: string; body
   }
   let resp: Response
   try {
-    resp = await ses().fetch(url, { method, headers, body, signal: AbortSignal.timeout(60_000) })
+    resp = await sessionRequest(ses(), url, { method, headers, body }, 60_000)
   } catch (err) {
     const error = wrapDnsError(url, err) ?? err
     throw new Error(safeMessage(error))

@@ -94,7 +94,7 @@ export function aggregateTaskState(local?: DownloadProgress, cloud?: DownloadPro
       received: cloud?.received ?? 0,
       total: cloud?.total ?? 0,
       phase: 'uploading',
-      message: cloud?.message ?? '本地完成 · 云端上传中',
+      message: cloud?.message ?? '本地完成 · 云端转存中',
       localState: ls,
       cloudState: cs
     }
@@ -150,11 +150,14 @@ export function computeBatchStats(
   let downloading = 0
   let uploading = 0
 
+  // 计算有效活跃计数与批量统计：当存在已链接 _cloud 镜像时始终按双端聚合，不依赖设置面板当前 downloadMode
+  const effectiveIsBoth = isBoth || Object.keys(cloudLinkedIds).some(id => taskIds.includes(id))
   for (const id of taskIds) {
     const local = progress[id]
     const ls = local?.state
-    if (isBoth) {
-      const cloudId = cloudLinkedIds[id]
+    const cloudId = cloudLinkedIds[id]
+    const usePair = effectiveIsBoth && Boolean(cloudId)
+    if (effectiveIsBoth || usePair) {
       const cloud = cloudId ? progress[cloudId] : undefined
       const cs = cloud?.state
       const localDone = !!ls && DONE_STATES.has(ls)
@@ -226,7 +229,8 @@ export function restoreDownloadSnapshot(snapshot: DownloadProgress[]): {
     return { activeIds: [], cloudLinks: {} }
   }
   const store = useAppStore.getState()
-  const activeIds: string[] = []
+  const activeIdSet = new Set<string>()
+  const activeCloudBaseIdSet = new Set<string>()
   const cloudLinks: Record<string, string> = { ...store.cloudLinkedIds }
 
   // 先把快照条目全部 applyProgress 进 store；同时叠加快照构建剪枝用的有效进度表
@@ -236,13 +240,16 @@ export function restoreDownloadSnapshot(snapshot: DownloadProgress[]): {
   for (const p of snapshot) {
     store.applyProgress(p)
     effectiveProgress[p.taskId] = p
+    const isActive = p.state === 'downloading' || p.state === 'pending' || p.state === 'paused'
     if (p.taskId.endsWith('_cloud')) {
       const baseId = p.taskId.slice(0, -'_cloud'.length)
       cloudLinks[baseId] = p.taskId
-    } else if (p.state === 'downloading' || p.state === 'pending' || p.state === 'paused') {
-      activeIds.push(p.taskId)
+      if (isActive) activeCloudBaseIdSet.add(baseId)
+    } else if (isActive) {
+      activeIdSet.add(p.taskId)
     }
   }
+  const activeIds = Array.from(activeIdSet)
   // 剪枝：两侧均无活跃条目的映射无保留价值（重载前残留的终态对在这里清掉）
   const pruned = pruneSettledLinks(cloudLinks, effectiveProgress)
   if (Object.keys(pruned).length > 0) {
@@ -250,8 +257,9 @@ export function restoreDownloadSnapshot(snapshot: DownloadProgress[]): {
   } else if (Object.keys(cloudLinks).length > 0) {
     store.setCloudLinkedIds({})
   }
-  if (activeIds.length > 0) {
-    store.addBatchTaskIds(activeIds)
+  const trackedBatchIds = Array.from(new Set([...activeIds, ...activeCloudBaseIdSet]))
+  if (trackedBatchIds.length > 0) {
+    store.addBatchTaskIds(trackedBatchIds)
     // [Bug Fix] 重载时主进程仍在传 → 恢复 downloading 标志。否则岛的进度环消失
     // （NetdiskCourseExplorer 的 batchProgress selector 以 s.downloading 为门槛）、
     // Enter 提交守卫失效、完成通知也不会弹出。收尾由 useGlobalDownloadCompletion

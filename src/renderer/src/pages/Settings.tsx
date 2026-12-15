@@ -8,6 +8,7 @@ import type { MaskedCredential } from '@shared/types'
 import { GeneralSection } from './settings/sections/GeneralSection'
 import { StorageSection } from './settings/sections/StorageSection'
 import { MediaSection } from './settings/sections/MediaSection'
+import { AiSection } from './settings/sections/AiSection'
 import { NetworkSection } from './settings/sections/NetworkSection'
 import { AccountSection } from './settings/sections/AccountSection'
 import { AboutSection } from './settings/sections/AboutSection'
@@ -29,6 +30,14 @@ export function Settings({
 
   // --- 导航状态 ---
   const [activeNav, setActiveNav] = useState(initialNav)
+  const pendingJumpTarget = useAppStore(s => s.pendingJumpTarget)
+  const setPendingJumpTarget = useAppStore(s => s.setPendingJumpTarget)
+  useEffect(() => {
+    if (pendingJumpTarget?.tab === 'settings' && pendingJumpTarget.settingsNav) {
+      setActiveNav(pendingJumpTarget.settingsNav)
+      setPendingJumpTarget(null)
+    }
+  }, [pendingJumpTarget, setPendingJumpTarget])
 
   // --- 存储相关 ---
   const localDestRoot = useAppStore(s => s.localDestRoot)
@@ -82,8 +91,19 @@ export function Settings({
 
   const handleCloudToggle = async (): Promise<void> => {
     if (cloudUserToken) {
+      try {
+        const res = await window.api?.cloudpan?.logout?.()
+        if (res && !res.ok) {
+          showToast('断开交大云盘失败，请重试', 'error', 4000)
+          return
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '断开交大云盘失败，请重试', 'error', 4000)
+        return
+      }
       useAppStore.getState().setCloudUserToken(null)
       useAppStore.getState().setCloudSpaceInfo(null)
+      useAppStore.getState().setCloudConnStatus('idle')
     } else {
       await prefetchCloudConnection()
     }
@@ -198,6 +218,7 @@ export function Settings({
             { id: 'general', label: '⚙️ 常规偏好' },
             { id: 'storage', label: '📦 存储与下载' },
             { id: 'media', label: '🎬 课件与多媒体' },
+            { id: 'ai', label: '✨ AI 服务' },
             { id: 'network', label: '⚡ 传输与网络' },
             { id: 'account', label: '🔐 账号与云盘' },
             { id: 'about', label: 'ℹ️ 关于与更新' }
@@ -236,14 +257,14 @@ export function Settings({
 
             {activeNav === 'media' && (
               <MediaSection
-                videoQualityOption={videoQualityOption}
-                setVideoQualityOption={setVideoQualityOption}
                 videoPerspectivePreference={videoPerspectivePreference}
                 setVideoPerspectivePreference={setVideoPerspectivePreference}
                 isAudioOnly={isAudioOnly}
                 handleToggleAudioOnly={handleToggleAudioOnly}
               />
             )}
+
+            {activeNav === 'ai' && <AiSection />}
 
             {activeNav === 'network' && <NetworkSection />}
 

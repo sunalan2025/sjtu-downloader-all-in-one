@@ -26,11 +26,7 @@ import {
   pausedCloudIds,
   conflictStrategyByTask,
   workerConfigByTask,
-  CLOUD_ROOT_FOLDER,
-  CNMOOC_LOCAL_DIR,
-  effectiveCourseName,
-  isCanvasSpec,
-  isCnmoocSpec
+  effectiveCourseName
 } from '../download-engine/shared'
 import {
   scheduleNext,
@@ -59,9 +55,18 @@ import {
   cancelAllWorkerTasks,
   isWorkerTask
 } from '../download-engine/worker-dispatch'
-import { globalSpeedLimiter, formatPathFromTemplate } from '../../shared/utils'
+import {
+  globalSpeedLimiter,
+  formatPathFromTemplate,
+  resolveSpecArchiveVars,
+  DEFAULT_NAMING_TEMPLATE
+} from '../../shared/utils'
 import type { DownloadOptions } from '../../shared/backup'
 import { persistDownloadBatch, tryRecoverBackupTask, updateBackupUploadSession } from '../backup/runtime'
+import {
+  setCanvasProgressSink
+} from '../canvas/events'
+import { cancelHlsDownloadTask, cancelAllHlsDownloads } from '../canvas/orchestrator'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 import { resolveLocalRootPath } from '../utils/paths'
 
@@ -126,6 +131,7 @@ function handoffLocalFileToCloudUpload(localSpec: DownloadTaskSpec, localFilePat
     deferredCloudUpload: undefined,
     cloudUserToken: cloudToken,
     cloudDestRoot: cfg.cloudDestRoot ?? localSpec.cloudDestRoot,
+    namingTemplate: cfg.namingTemplate ?? localSpec.namingTemplate,
     resourceSize: fingerprint?.size ?? localSpec.resourceSize
   }
 
@@ -196,18 +202,14 @@ export async function startDownloadBatch(
         }
         const useTwoStageBoth = mode === 'both' && !isWorkerDelegated('cloud', options?.privateWorker)
 
-        // ─── 本地下载 ───
+        const effectiveTemplate = options?.namingTemplate || DEFAULT_NAMING_TEMPLATE
+
+        // ─── 本地下载（严格按 本地根目录 + 归档模板 组织，不强插多余平台目录） ───
         if (mode === 'local' || mode === 'both') {
           const root = resolveLocalRootPath(options?.localDestRoot || destRoot)
+          mkdirSync(root, { recursive: true })
 
-          const isCanvas = specs.some(s => isCanvasSpec(s))
-          const isCnmooc = specs.some(s => isCnmoocSpec(s))
-          const localBase = isCnmooc ? join(root, CNMOOC_LOCAL_DIR)
-            : isCanvas ? join(root, 'Canvas课程')
-            : join(root, CLOUD_ROOT_FOLDER)
-          mkdirSync(localBase, { recursive: true })
-
-          const readmePath = join(localBase, '下载说明.txt')
+          const readmePath = join(root, '下载说明.txt')
           try {
             writeFileSync(readmePath, [
               '下载说明',
@@ -236,24 +238,23 @@ export async function startDownloadBatch(
             if (pausedLocalIds.has(spec.taskId)) continue
             if (seen.has(spec.taskId)) continue
             seen.add(spec.taskId)
-            const relPath = formatPathFromTemplate(options?.namingTemplate || '', {
-              term: spec.term,
-              course: effectiveCourseName(spec),
-              fileName: spec.fileName
-            })
-            const filePath = join(localBase, ...relPath.split('/'))
+            const specTpl = spec.namingTemplate ?? effectiveTemplate
+            const relPath = formatPathFromTemplate(specTpl, resolveSpecArchiveVars(spec))
+            const filePath = join(root, ...relPath.split('/'))
             const partPath = filePath + '.part'
             const localSpec: DownloadTaskSpec = useTwoStageBoth
               ? {
                   ...spec,
+                  namingTemplate: specTpl,
                   cloudUserToken: undefined,
                   deferredCloudUpload: {
                     cloudDestRoot: options?.cloudDestRoot ?? spec.cloudDestRoot,
+                    namingTemplate: specTpl,
                     conflictStrategy: options?.conflictStrategy,
                     expectedTokenHash: cloudToken ? hashCloudToken(cloudToken) : undefined
                   }
                 }
-              : { ...spec, cloudUserToken: undefined }
+              : { ...spec, namingTemplate: specTpl, cloudUserToken: undefined }
             admissions.push({ spec: localSpec, filePath, partPath })
           }
           persistDownloadBatch(admissions.map(({ spec, filePath, partPath }) => ({ spec, backend: 'local', options: { ...options, localDestRoot: root, mode: 'local' }, paths: { filePath, partPath } })))
@@ -291,7 +292,7 @@ export async function startDownloadBatch(
                 transferKind: 'cloud-stream',
                 canPause: true,
                 resumeMode: 'cos-multipart',
-                message: '等待本地下载完成后自动上传云盘…'
+                message: '等待本地下载完成后自动转存到云盘…'
               })
             }
           }
@@ -305,12 +306,14 @@ export async function startDownloadBatch(
                 ...s,
                 taskId: s.taskId + '_cloud',
                 cloudUserToken: cloudToken || undefined,
-                cloudDestRoot: options?.cloudDestRoot ?? s.cloudDestRoot
+                cloudDestRoot: options?.cloudDestRoot ?? s.cloudDestRoot,
+                namingTemplate: options?.namingTemplate ?? s.namingTemplate ?? effectiveTemplate
               }))
             : specs.map(s => ({
                 ...s,
                 cloudUserToken: cloudToken || undefined,
-                cloudDestRoot: options?.cloudDestRoot ?? s.cloudDestRoot
+                cloudDestRoot: options?.cloudDestRoot ?? s.cloudDestRoot,
+                namingTemplate: options?.namingTemplate ?? s.namingTemplate ?? effectiveTemplate
               }))
 
           if (isWorkerDelegated('cloud', options?.privateWorker)) {
@@ -356,6 +359,7 @@ export async function startDownloadBatch(
 }
 
 export function registerDownloadHandlers(): void {
+  setCanvasProgressSink(emitProgress)
   const handle: typeof ipcMain.handle = (channel, listener) =>
     ipcMain.handle(channel, (event, ...args) => {
       if (!validateIpcSender(event)) {
@@ -381,6 +385,9 @@ export function registerDownloadHandlers(): void {
   handle('download:cancel', (_e, id: string) => {
     cancelTask(id)
     cloudCancelTask(id)
+    if (cancelHlsDownloadTask(id)) {
+      emitProgress({ taskId: id, state: 'cancelled', received: 0, total: 0, message: '已取消' })
+    }
     const workerActive = isWorkerTask(id)
     cancelWorkerTask(id)
     if (workerActive) {
@@ -431,6 +438,7 @@ export function registerDownloadHandlers(): void {
     cancelAll()
     cloudCancelAll()
     cancelAllWorkerTasks()
+    cancelAllHlsDownloads()
     return { ok: true }
   })
 

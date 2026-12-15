@@ -26,7 +26,9 @@ export const V_SJTU_API = {
   /** POST: 旁听课程的资源详情（课程基本信息 + videos 列表）  body: { resourceId } */
   auditCourseDetail: '/resmgr-resource/detail/auditCourse',
   /** GET: 用一节视频的 refId（=ivs 系统里的 courseId）取直链  query: courseId */
-  vodInfoByCourseId: '/resmgr-ivs-res/vod-info-by-course-id'
+  vodInfoByCourseId: '/resmgr-ivs-res/vod-info-by-course-id',
+  /** GET: 旁听课程单讲 PPT 切片列表  query: vodId (=refId) */
+  pptSliceList: '/vod-analysis/query-ppt-slice-es'
 } as const
 
 // ─────────────────────────────────────────────────────────────
@@ -281,8 +283,16 @@ export interface DownloadTaskSpec {
   isHls?: boolean
   /** 是否需要提取为纯音频 (.m4a) */
   extractAudio?: boolean
-  /** 资源分类（如 'files' | 'videos'） */
+  /** 资源分类（如 '课件资料' | '课堂视频' | 'PPT课件' | '课程作业'） */
   category?: string
+  /** 分类内部相对子目录（如 Canvas 课件原始子文件夹或作业子文件夹） */
+  subDir?: string
+  /** 所属平台名称（如 'Canvas课程' | '旁听课程' | '好大学在线'），用于 {platform} 占位符 */
+  platform?: string
+  /** 任课教师姓名，用于 {teacher} 占位符 */
+  teacher?: string
+  /** 归档路径模板（如 '{term}/{course}/{category}/{fileName}'） */
+  namingTemplate?: string
   /** 存储目标模式：中转服务器本地磁盘或转存至交大云盘 */
   storageMode?: PrivateWorkerStorageMode
   /** 任务来源（如 'canvas-files' | 'cloudpan' | 'cloudpan-upload' 等） */
@@ -300,6 +310,7 @@ export interface DownloadTaskSpec {
   /** 双备份「先落盘、后复传」模式下，本地下载完成后自动触发云盘上传的附加配置 */
   deferredCloudUpload?: {
     cloudDestRoot?: string
+    namingTemplate?: string
     conflictStrategy?: FileConflictStrategy
     /** 提交任务时云盘账号 token 的单向 SHA-256 指纹（用于切号防串号校验，绝不落盘明文 token） */
     expectedTokenHash?: string
@@ -417,6 +428,15 @@ export interface CloudPanItem {
   modificationTime: string
   creationTime?: string
   crc64?: string
+}
+
+/** 云盘全局跨目录搜索命中条目 */
+export interface CloudPanGlobalSearchItem {
+  name: string
+  type: 'dir' | 'file'
+  path: string[]
+  size?: number
+  modificationTime?: string
 }
 
 /** 云盘目录浏览列表 */
@@ -750,13 +770,19 @@ export interface PptDownloadOpts {
   privateWorker?: PrivateWorkerConfig
   /** 是否保留高清切片图片至同级切片文件夹（默认 false） */
   saveImages?: boolean
+  /** 来源标识：Canvas 课程或旁听课程（默认 'canvas'） */
+  source?: 'canvas' | 'vsjtu'
+  /** 旁听课程 PPT 切片接口所需的 vodId（即视频条目中的 refId） */
+  refId?: number
+  /** 归档路径模板（控制本地与云盘的多级目录结构） */
+  namingTemplate?: string
 }
 
 // ─────────────────────────────────────────────────────────────
 // 下载历史与高级配置类型
 // ─────────────────────────────────────────────────────────────
 
-export type VideoQualityOption = 'origin' | '1080p' | '720p' | 'audio_only'
+export type VideoQualityOption = 'origin' | 'audio_only'
 
 /** 视频录播镜头机位偏好：双机位 / 仅教师 / 仅PPT / 纯音频 */
 export type VideoPerspective = 'all' | 'teacher' | 'ppt' | 'audio'
@@ -813,6 +839,140 @@ export interface MaskedCredential {
 // ─────────────────────────────────────────────────────────────
 // 课表与日程管理 (calendar.sjtu.edu.cn / Canvas DDL)
 // ─────────────────────────────────────────────────────────────
+
+export type ScheduleViewMode = 'week' | 'semester' | 'todo'
+
+/** 统一待办 / DDL 条目 */
+export interface TodoItem {
+  id: string
+  title: string
+  courseName?: string
+  dueAt?: string // ISO / "YYYY-MM-DD HH:mm"
+  source: 'canvas' | 'exam' | 'manual'
+  completed: boolean
+  completedAt?: number
+  createdAt: number
+  url?: string
+  submitted?: boolean
+}
+
+/** 课堂音视频 AI 逐字稿片段 */
+export interface TranscriptSegment {
+  startTime: number // 毫秒
+  endTime: number   // 毫秒
+  text: string
+}
+
+/** Canvas 课堂实录官方时间区间（单位通常为毫秒，兼容秒） */
+export interface CanvasTimeRange {
+  start: number
+  end: number
+}
+
+/** Canvas 课堂实录官方思维导图树节点 */
+export interface CanvasMindmapNode {
+  id: string
+  label: string
+  timeRanges?: CanvasTimeRange[]
+  children?: CanvasMindmapNode[] | null
+}
+
+/** Canvas 课堂实录官方章节导航条目 */
+export interface CanvasSummaryDocumentSkim {
+  overview: string
+  content: string
+  timeRanges?: CanvasTimeRange[]
+}
+
+/** Canvas 课堂实录官方「概要与思维导图」完整结构 (/v1/course/ai/textSummary/{courseId}) */
+export interface CanvasLectureTextSummary {
+  courId: number
+  id?: string
+  mindmap?: {
+    nodes: CanvasMindmapNode[]
+  }
+  summary?: {
+    keyPoints: string[]
+    fullOverview: string
+    documentSkims: CanvasSummaryDocumentSkim[]
+  }
+}
+
+export type AiProviderPreset = 'qoder' | 'custom'
+
+export interface QoderQuotaBucket {
+  total: number
+  used: number
+  remaining: number
+  unit: string
+  available?: boolean
+}
+
+export interface QoderQuotaPool {
+  id: 'user' | 'org' | 'addon' | string
+  label: string
+  total: number
+  used: number
+  remaining: number
+  uncapped?: boolean
+  available: boolean
+  unit: string
+}
+
+export interface QoderQuotaSnapshot {
+  ok: boolean
+  pendingSync?: boolean
+  plan?: string
+  orgName?: string | null
+  quotaExceeded?: boolean
+  userQuota?: QoderQuotaBucket
+  addOnQuota?: QoderQuotaBucket
+  orgResourcePackage?: QoderQuotaBucket
+  combinedQuota?: QoderQuotaBucket
+  pools?: QoderQuotaPool[]
+  nextResetAt?: string | null
+  nextResetMmdd?: string | null
+  nextResetLabel?: string | null
+  nextResetDays?: number | null
+  error?: string
+}
+
+export interface QoderServiceStatus {
+  enabled: boolean
+  binaryAvailable: boolean
+  running: boolean
+  authorized: boolean
+  authorizing: boolean
+  baseUrl: string
+  apiBaseUrl: string
+  port: number | null
+  apiKey: string
+  lastError?: string | null
+}
+
+export interface QoderAuthorizeResult {
+  ok: boolean
+  canceled?: boolean
+  manualRequired?: boolean
+  message?: string
+  error?: string
+  status?: QoderServiceStatus
+  quota?: QoderQuotaSnapshot
+  models?: string[]
+}
+
+/** 全局搜索跨页跳转定位目标 */
+export interface PendingJumpTarget {
+  tab: ActiveTab
+  courseId?: number | string
+  categoryId?: string
+  cloudPath?: string
+  query?: string
+  settingsNav?: string
+  scheduleViewMode?: ScheduleViewMode
+  scheduleOverviewTab?: 'courses' | 'activities' | 'assignments'
+  ts: number
+}
 
 /** 课表/日程事件 */
 export interface ScheduleEvent {
@@ -913,6 +1073,7 @@ export interface IcsExportResult {
   ok: boolean
   path?: string
   count?: number
+  skippedCount?: number
   error?: string
   cancelled?: boolean
 }

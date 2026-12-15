@@ -1,8 +1,13 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {pathToFileURL} from 'node:url'
 import {describe,it,expect} from 'vitest'
 import metadata from '../src/data/release-metadata.json'
 import {detectClientOS} from '../src/utils/osDetector'
 import {resolveDownloadLink} from '../src/utils/releaseInfo'
 import {channelForRelease,newerVersion,normalizeRelease,parseChecksums} from '../src/utils/release-model.mjs'
+import {syncReleaseMetadata} from '../scripts/fetch-release-metadata.mjs'
 
 describe('platform download recommendations',()=>{
  it('gives Android browsers the independently versioned APK, even when their UA says Linux',()=>{
@@ -56,6 +61,45 @@ describe('release metadata integrity',()=>{
   for(const channel of [metadata.desktop,metadata.android]){
    expect(channel.assets.length).toBeGreaterThan(0)
    for(const asset of channel.assets){expect(asset.sha256).toMatch(/^[a-f0-9]{64}$/);expect(asset.url).toContain('/'+channel.tagName+'/')}
+  }
+ })
+})
+
+describe('release metadata sync strictness',()=>{
+ it('keeps existing metadata when offline in non-strict mode, but throws in strict mode',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sjtu-sync-test-'))
+  const target=pathToFileURL(path.join(dir,'release-metadata.json'))
+  try{
+   await fs.writeFile(target,JSON.stringify(metadata,null,2))
+   const kept=await syncReleaseMetadata({target,strict:false,request:async()=>{throw new Error('offline')}})
+   expect(kept).toEqual(metadata)
+   await expect(syncReleaseMetadata({target,strict:true,request:async()=>{throw new Error('offline')}})).rejects.toThrow(/strict mode/i)
+  }finally{
+   await fs.rm(dir,{recursive:true,force:true})
+  }
+ })
+ it('throws in strict mode when a release channel is missing or checksum download fails',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sjtu-sync-test-'))
+  const target=pathToFileURL(path.join(dir,'release-metadata.json'))
+  try{
+   await fs.writeFile(target,JSON.stringify(metadata,null,2))
+   await expect(syncReleaseMetadata({
+    target,
+    strict:true,
+    request:async()=>[{tag_name:'v2.5.4',published_at:'2026-12-13T14:56:40Z',assets:[{name:'sjtu-course-downloader-2.5.4-win-x64.exe',browser_download_url:'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/sjtu-course-downloader-2.5.4-win-x64.exe',size:123}]}]
+   })).rejects.toThrow(/No stable android release/i)
+   await expect(syncReleaseMetadata({
+    target,
+    strict:true,
+    request:async(url)=>{
+     if(url.endsWith('SHA256SUMS.txt'))throw new Error('HTTP 502')
+     return [
+      {tag_name:'v2.5.4',published_at:'2026-12-13T14:56:40Z',assets:[{name:'SHA256SUMS.txt',browser_download_url:'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/SHA256SUMS.txt',size:10},{name:'sjtu-course-downloader-2.5.4-win-x64.exe',browser_download_url:'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/sjtu-course-downloader-2.5.4-win-x64.exe',size:123}]}
+     ]
+    }
+   })).rejects.toThrow(/Failed to sync desktop release/i)
+  }finally{
+   await fs.rm(dir,{recursive:true,force:true})
   }
  })
 })

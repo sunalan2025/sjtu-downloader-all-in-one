@@ -48,9 +48,9 @@ export function GeneralSection() {
                   {/* 行 2：Canvas 课程默认分组方式 */}
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
                     <div className="space-y-1 max-w-sm">
-                      <div className="text-sm font-medium text-text-1">Canvas 课程默认展示方式</div>
+                      <div className="text-sm font-medium text-text-1">Canvas 默认展示方式</div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        进入 Canvas 课程中心时默认的分组方式（在课程列表右上角也可随时一键切换）。
+                        进入 Canvas 时默认的分组方式（在课程列表右上角也可随时一键切换）。
                       </div>
                     </div>
                     <div className="shrink-0">

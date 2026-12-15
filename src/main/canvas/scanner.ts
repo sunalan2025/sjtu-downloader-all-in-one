@@ -35,15 +35,31 @@ import {
   fetchLegacyVodVideoList
 } from './legacy-video'
 
-/** 获取缓存的 LTI token（由 classVideoScan 流程写入） */
-let _cachedLtiToken: string | null = null
+/** 按课程隔离缓存的 LTI token（由 classVideoScan 流程写入，防止跨课程串用凭据） */
+const _cachedLtiTokensByCourse = new Map<string, string>()
 
-export function setCachedLtiToken(token: string | null): void {
-  _cachedLtiToken = token
+export function setCachedLtiToken(token: string | null, courseId?: string | number | null): void {
+  const key = courseId !== undefined && courseId !== null ? String(courseId).trim() : ''
+  if (token === null && !key) {
+    _cachedLtiTokensByCourse.clear()
+    return
+  }
+  if (!key) return
+  if (token && token.trim()) {
+    _cachedLtiTokensByCourse.set(key, token.trim())
+  } else {
+    _cachedLtiTokensByCourse.delete(key)
+  }
 }
 
-export function getCachedToken(): string | null {
-  return _cachedLtiToken
+export function clearLtiTokenCache(): void {
+  _cachedLtiTokensByCourse.clear()
+}
+
+export function getCachedToken(courseId?: string | number | null): string | null {
+  const key = courseId !== undefined && courseId !== null ? String(courseId).trim() : ''
+  if (!key) return null
+  return _cachedLtiTokensByCourse.get(key) || null
 }
 
 /** 批量取文件 meta（并发 5），把补漏 fileId 列表转成完整 CanvasFileItem[] */
@@ -244,7 +260,10 @@ export async function scanCanvasClassVideos(courseId: number): Promise<{
       try {
         tokenData = await extractLtiToken(session, newTab.htmlUrl)
         if (!tokenData) throw new Error('新版课堂视频登录失败')
-        setCachedLtiToken(tokenData.token)
+        setCachedLtiToken(tokenData.token, courseId)
+        if (tokenData.canvasCourseId) {
+          setCachedLtiToken(tokenData.token, tokenData.canvasCourseId)
+        }
         newSessions = await fetchVodVideoList(session, tokenData.token, tokenData.canvasCourseId)
         successfulSources++
         console.log('[canvas] 新版课堂视频列表:', newSessions.length, '条记录')

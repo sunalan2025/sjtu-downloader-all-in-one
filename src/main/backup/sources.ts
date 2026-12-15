@@ -84,9 +84,11 @@ export async function scanBackupCourse(
           rawFileId: file.fileId,
           canvasCourseId: courseId,
           courseId,
-          category: 'files',
+          category: '课件资料',
+          subDir: dir || undefined,
+          platform: 'Canvas课程',
           term: course.term,
-          courseName: `${courseName}/files${dir ? '/' + dir : ''}`,
+          courseName,
           canvasRelPath: dir,
           fileName: sanitizeFsName(file.displayName)
         }
@@ -109,9 +111,10 @@ export async function scanBackupCourse(
             canvasVideoId: session.videoId,
             canvasVideoToken: result.token,
             canvasStreamIdx: stream,
-            category: 'videos',
+            category: '课堂视频',
+            platform: 'Canvas课程',
             term: course.term,
-            courseName: `${courseName}/videos/课堂视频`,
+            courseName,
             fileName: `${sanitizeFsName(session.videoName || session.beginTime || session.videoId)}-${label}.mp4`,
             isHls: false // The actual channel URL determines MP4 versus HLS at dispatch.
           }
@@ -133,7 +136,9 @@ export async function scanBackupCourse(
           cnmoocItemType: item.itemType,
           cnmoocChapter: sanitizeFsName(chapter.chapter),
           cnmoocResourceFilter: selection.files && selection.videos ? 'all' : selection.videos ? 'video' : 'document',
-          courseName: `${courseName}/${sanitizeFsName(chapter.chapter)}`,
+          courseName,
+          category: sanitizeFsName(chapter.chapter),
+          platform: '好大学在线',
           fileName: sanitizeFsName(item.title)
         }
         items.push(candidate(course, spec, [item.itemId, item.title, item.itemType]))
@@ -162,7 +167,8 @@ export async function scanBackupCourse(
         courseId: Number(course.id),
         courseName,
         term: course.term,
-        category: 'videos',
+        category: angle === 3 ? '课堂PPT实录' : '教师实录',
+        platform: '旁听课程',
         fileName: `${sanitizeFsName(video.videoName || String(video.refId))}-${angle === 3 ? 'PPT' : '教师'}.mp4`
       }
       items.push(candidate(course, spec, [video.refId, angle, video.videoName, video.courEndTime]))

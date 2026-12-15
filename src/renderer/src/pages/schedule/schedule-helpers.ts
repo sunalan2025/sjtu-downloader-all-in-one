@@ -507,3 +507,88 @@ export function getEventDisplayTime(item: ScheduleEvent): string {
 
   return item.startTime
 }
+
+/** 提取时间串的中文日期与星期别名（如 12月20日 / 12-20 / 星期日），方便日期与星期检索 */
+export function buildDateSearchAliases(rawTime?: string): string {
+  if (!rawTime) return ''
+  const trimmed = rawTime.trim()
+  if (!trimmed) return ''
+  const parts: string[] = [trimmed]
+  const m = trimmed.match(/(\d{4})-(\d{1,2})-(\d{1,2})/)
+  if (m) {
+    const monthNum = Number(m[2])
+    const dayNum = Number(m[3])
+    const monthPad = String(monthNum).padStart(2, '0')
+    const dayPad = String(dayNum).padStart(2, '0')
+    parts.push(
+      `${monthPad}-${dayPad}`,
+      `${monthPad}/${dayPad}`,
+      `${monthNum}月${dayNum}日`,
+      `${monthPad}月${dayPad}日`
+    )
+    const d = new Date(Number(m[1]), monthNum - 1, dayNum)
+    if (!Number.isNaN(d.getTime())) {
+      const weekdays = [
+        '星期日 周日',
+        '星期一 周一',
+        '星期二 周二',
+        '星期三 周三',
+        '星期四 周四',
+        '星期五 周五',
+        '星期六 周六'
+      ]
+      parts.push(weekdays[d.getDay()])
+    }
+  }
+  return parts.join(' ')
+}
+
+/** 构造统一日程事件全字段检索文本（课程、教师、教室、日期、星期、周次、教学班、状态与详情） */
+export function buildScheduleEventSearchText(ev: ScheduleEvent): string {
+  const statusMap: Record<NonNullable<ScheduleEvent['submissionStatus']>, string> = {
+    submitted: '已提交',
+    unsubmitted: '未提交 待提交',
+    graded: '已评分 已批改',
+    missing: '未提交 逾期 缺交'
+  }
+  const typeAlias =
+    ev.type === 'assignment_ddl'
+      ? '作业 ddl 截止'
+      : ev.type === 'exam'
+        ? '考试 考场'
+        : ev.type === 'activity'
+          ? '校园活动 讲座'
+          : '课程 排课'
+  return [
+    ev.title,
+    ev.titleEn,
+    ev.courseName,
+    ev.teacher,
+    ev.location,
+    ev.weekInfo,
+    ev.description,
+    ev.calendarName,
+    ev.jxbmc,
+    ev.xf,
+    ev.badge,
+    ev.courseType,
+    ev.examType,
+    ev.conflictCourseTitle,
+    buildDateSearchAliases(ev.startTime),
+    buildDateSearchAliases(ev.endTime),
+    ev.submissionStatus ? statusMap[ev.submissionStatus] : '',
+    typeAlias
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+}
+
+/** 空格分词 AND 匹配检索文本 */
+export function matchesMultiTermQuery(haystack: string, query: string): boolean {
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+  const hay = haystack.toLowerCase()
+  const terms = q.split(/\s+/).filter(Boolean)
+  return terms.every(t => hay.includes(t))
+}

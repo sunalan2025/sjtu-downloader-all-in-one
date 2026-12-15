@@ -1,11 +1,13 @@
+import { useState } from 'react'
 import { useAppStore } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
 import { IconCloud, IconFolder } from '../../../components/Icons'
 import type { DownloadMode } from '@shared/types'
 import {
-  formatPathFromTemplate,
+  DEFAULT_NAMING_TEMPLATE,
   CLOUD_DEST_PRESETS,
-  formatCloudBreadcrumb,
+  formatCloudArchivePreview,
+  formatLocalArchivePreview,
   normalizeCloudPath
 } from '../../../../../shared/utils'
 
@@ -43,6 +45,12 @@ export function StorageSection({
   const namingTemplate = snapshot?.namingTemplate ?? storeNamingTemplate
   const cloudDestRoot = snapshot?.cloudDestRoot ?? storeCloudDestRoot
 
+  const showLocal = downloadMode !== 'cloud'
+  const showCloud = downloadMode !== 'local'
+  const normalizedCloudRoot = cloudDestRoot || '/SJTU课程备份'
+  const isPresetCloudPath = CLOUD_DEST_PRESETS.some(p => p.value === normalizedCloudRoot)
+  const [isCustomCloudPath, setIsCustomCloudPath] = useState(!isPresetCloudPath)
+
   return (
               <section className="space-y-6">
                 <div>
@@ -57,8 +65,8 @@ export function StorageSection({
                       <div className="text-sm font-medium text-text-1">存储目标模式</div>
                       <div className="text-xs text-text-3 leading-relaxed">
                         {downloadMode === 'local' && '仅存放在本地磁盘指定目录中'}
-                        {downloadMode === 'cloud' && '经本机网络流式上传至交大云盘，不占用本地硬盘（配置校内节点后可免本机流量）'}
-                        {downloadMode === 'both' && '先下载至本地，完成后自动上传备份至交大云盘（不重复耗费下载流量）'}
+                        {downloadMode === 'cloud' && '不落本地硬盘，直接转存到交大云盘（配置校内节点后可免本机流量）'}
+                        {downloadMode === 'both' && '先下载至本地，完成后自动转存备份到交大云盘（不重复耗费下载流量）'}
                       </div>
                     </div>
                     <div className="shrink-0">
@@ -75,7 +83,8 @@ export function StorageSection({
                     </div>
                   </div>
 
-                  {/* 行 2：本地保存目录 */}
+                  {/* 行 2：本地保存目录（仅本地保存或双备份时展示） */}
+                  {showLocal && (
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
                     <div className="space-y-1 min-w-0 flex-1 pr-4">
                       <div className="flex items-center gap-2">
@@ -123,8 +132,10 @@ export function StorageSection({
                       </button>
                     </div>
                   </div>
+                  )}
 
-                  {/* 行：交大云盘保存目录 */}
+                  {/* 行：交大云盘保存目录（仅云盘直传或双备份时展示） */}
+                  {showCloud && (
                   <div className="py-5 space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                       <div className="space-y-1 max-w-sm">
@@ -137,18 +148,21 @@ export function StorageSection({
                           )}
                         </div>
                         <div className="text-xs text-text-3 leading-relaxed">
-                          云盘直传或双备份模式下，教学资源在交大云盘个人空间中归档存放的顶层目录
+                          教学资源在交大云盘个人空间中的顶层目录
                         </div>
                       </div>
                       {/* 快捷切换胶囊 */}
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                         {CLOUD_DEST_PRESETS.map(preset => {
-                          const isSelected = (cloudDestRoot || '/SJTU课程备份') === preset.value
+                          const isSelected = !isCustomCloudPath && normalizedCloudRoot === preset.value
                           return (
                             <button
                               key={preset.value}
                               type="button"
-                              onClick={() => setCloudDestRoot(preset.value)}
+                              onClick={() => {
+                                setCloudDestRoot(preset.value)
+                                setIsCustomCloudPath(false)
+                              }}
                               className={`rounded-full px-2.5 py-1 text-xs font-medium transition-all cursor-pointer ${
                                 isSelected
                                   ? 'bg-accent text-white shadow-2xs font-semibold'
@@ -159,42 +173,50 @@ export function StorageSection({
                             </button>
                           )
                         })}
+                        <button
+                          type="button"
+                          onClick={() => setIsCustomCloudPath(true)}
+                          className={`rounded-full px-2.5 py-1 text-xs font-medium transition-all cursor-pointer ${
+                            isCustomCloudPath || !isPresetCloudPath
+                              ? 'bg-accent text-white shadow-2xs font-semibold'
+                              : 'bg-surface-2 border border-bd text-text-3 hover:text-text-1 hover:border-bd-strong hover:bg-surface-3'
+                          }`}
+                        >
+                          自定义…
+                        </button>
                       </div>
                     </div>
 
-                    {/* 自定义路径输入与动态路径层级面包屑预览 */}
-                    <div className="rounded-xl border border-bd bg-surface-2/50 p-3 space-y-2.5">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs text-text-3 shrink-0">自定义路径：</span>
-                        <input
-                          type="text"
-                          value={cloudDestRoot}
-                          onChange={e => setCloudDestRoot(e.target.value)}
-                          onBlur={() => setCloudDestRoot(normalizeCloudPath(cloudDestRoot))}
-                          placeholder="/SJTU课程备份"
-                          className="flex-1 rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-mono text-text-1 placeholder:text-text-4 outline-none focus:border-accent focus:ring-2 focus:ring-accent/15 transition-all"
-                        />
-                        {cloudDestRoot !== '/SJTU课程备份' && (
-                          <button
-                            type="button"
-                            onClick={() => setCloudDestRoot('/SJTU课程备份')}
-                            className="text-2xs text-text-3 hover:text-accent cursor-pointer"
-                          >
-                            恢复默认
-                          </button>
-                        )}
+                    {/* 自定义路径输入（仅选择自定义或非预设路径时展开，避免与下方目录预览重复） */}
+                    {(isCustomCloudPath || !isPresetCloudPath) && (
+                      <div className="rounded-xl border border-bd bg-surface-2/50 p-3">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs text-text-3 shrink-0">自定义路径：</span>
+                          <input
+                            type="text"
+                            value={cloudDestRoot}
+                            onChange={e => setCloudDestRoot(e.target.value)}
+                            onBlur={() => setCloudDestRoot(normalizeCloudPath(cloudDestRoot))}
+                            placeholder="/SJTU课程备份"
+                            className="h-9 flex-1 rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-mono text-text-1 placeholder:text-text-4 outline-none focus:border-accent focus:ring-2 focus:ring-accent/15 transition-all"
+                          />
+                          {cloudDestRoot !== '/SJTU课程备份' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCloudDestRoot('/SJTU课程备份')
+                                setIsCustomCloudPath(false)
+                              }}
+                              className="text-2xs text-text-3 hover:text-accent cursor-pointer shrink-0"
+                            >
+                              恢复默认
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="text-2xs text-text-3 flex items-center gap-1.5 font-mono">
-                        <span className="inline-flex items-center gap-1 text-accent select-none font-sans font-medium">
-                          <IconCloud size={12} />
-                          <span>路径层级实时预览：</span>
-                        </span>
-                        <span className="truncate text-text-2 font-mono" title={formatCloudBreadcrumb(cloudDestRoot)}>
-                          {formatCloudBreadcrumb(cloudDestRoot)}
-                        </span>
-                      </div>
-                    </div>
+                    )}
                   </div>
+                  )}
 
                   {/* 行 3：文件归档路径模板 */}
                   <div className="py-5 space-y-3">
@@ -254,12 +276,12 @@ export function StorageSection({
                               value={namingTemplate}
                               onChange={e => setNamingTemplate(e.target.value)}
                               placeholder="{term}/{course}/{category}/{fileName}"
-                              className="flex-1 rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-mono text-text-1 placeholder:text-text-4 outline-none focus:border-accent focus:ring-2 focus:ring-accent/15 transition-all"
+                              className="h-9 flex-1 rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-mono text-text-1 placeholder:text-text-4 outline-none focus:border-accent focus:ring-2 focus:ring-accent/15 transition-all"
                             />
                             <button
                               type="button"
                               onClick={() => {
-                                setNamingTemplate('{term}/{course}/{category}/{fileName}')
+                                setNamingTemplate(DEFAULT_NAMING_TEMPLATE)
                                 setIsCustomTemplate(false)
                               }}
                               className="text-2xs text-text-3 hover:text-accent cursor-pointer"
@@ -269,7 +291,7 @@ export function StorageSection({
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 text-2xs text-text-4">
                             <span>可用占位符：</span>
-                            {['{term}', '{course}', '{category}', '{fileName}'].map(tag => (
+                            {['{platform}', '{term}', '{course}', '{category}', '{fileName}'].map(tag => (
                               <button
                                 key={tag}
                                 type="button"
@@ -286,19 +308,29 @@ export function StorageSection({
                           </div>
                         </div>
                       )}
-                      <div className="text-2xs text-text-3 flex items-center gap-1.5 font-mono">
-                        <span className="inline-flex items-center gap-1 text-accent select-none font-sans font-medium">
-                          <IconFolder size={12} />
-                          <span>路径效果预览：</span>
-                        </span>
-                        <span className="truncate text-text-2">
-                          {formatPathFromTemplate(namingTemplate || '{term}/{course}/{category}/{fileName}', {
-                            term: '2025-2026-1',
-                            course: '程序设计思想与方法',
-                            category: '课件资料',
-                            fileName: '第1章_程序设计导论.pdf'
-                          })}
-                        </span>
+                      <div className="space-y-1.5 text-2xs text-text-3 font-mono">
+                        {showLocal && (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="inline-flex items-center gap-1 text-accent select-none font-sans font-medium shrink-0">
+                              <IconFolder size={12} />
+                              <span>本机保存示例：</span>
+                            </span>
+                            <span className="truncate text-text-2" title={formatLocalArchivePreview(resolvedLocalPath, namingTemplate)}>
+                              {formatLocalArchivePreview(resolvedLocalPath, namingTemplate)}
+                            </span>
+                          </div>
+                        )}
+                        {showCloud && (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="inline-flex items-center gap-1 text-accent select-none font-sans font-medium shrink-0">
+                              <IconCloud size={12} />
+                              <span>云盘保存示例：</span>
+                            </span>
+                            <span className="truncate text-text-2" title={formatCloudArchivePreview(cloudDestRoot, namingTemplate)}>
+                              {formatCloudArchivePreview(cloudDestRoot, namingTemplate)}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>

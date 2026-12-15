@@ -4,8 +4,10 @@ import { useShallow } from 'zustand/shallow'
 import { createDeduplicatedStorage } from './dedup-storage'
 import type {
   CanvasAssignmentExportOptions,
-  DownloadProgress
+  DownloadProgress,
+  VideoQualityOption
 } from '@shared/types'
+import { APP_DEFAULTS } from '@shared/config/defaults'
 import { sanitizeLocalDestRootPreference } from '@shared/utils'
 import { aggregateTaskState } from '../download/progress'
 
@@ -88,8 +90,8 @@ export function useDownloadStats(
       let active = 0
       for (const id of taskIds) {
         const st = s.progress[id]?.state
-        if (isBothMode) {
-          const cloudId = s.cloudLinkedIds[id]
+        const cloudId = s.cloudLinkedIds[id]
+        if (isBothMode || cloudId) {
           const cloudSt = cloudId ? s.progress[cloudId]?.state : undefined
           const localFinal = st === 'done' || st === 'skipped' || st === 'error' || st === 'cancelled'
           const cloudFinal = !cloudId || cloudSt === 'done' || cloudSt === 'skipped' || cloudSt === 'error' || cloudSt === 'cancelled'
@@ -124,7 +126,7 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'sjtu-course-downloader',
-      version: 4,
+      version: 5,
       migrate: (persistedState: unknown, version: number) => {
         const state = (persistedState ?? {}) as Record<string, unknown>
         if (version < 3 && state) {
@@ -135,6 +137,18 @@ export const useAppStore = create<AppState>()(
           if (state.namingTemplate === '{course}/{category}/{title}.{ext}') {
             state.namingTemplate = '{course}/{category}/{fileName}'
           }
+        }
+        if (version < 5 && state) {
+          if (
+            state.namingTemplate === '{course}/{category}/{fileName}' ||
+            state.namingTemplate === '{course}/{category}/{title}.{ext}'
+          ) {
+            state.namingTemplate = APP_DEFAULTS.defaultNamingTemplate
+          }
+          if (state.videoQualityOption === '1080p' || state.videoQualityOption === '720p') {
+            state.videoQualityOption = APP_DEFAULTS.videoQualityOption
+          }
+          delete state.hlsTranscodeMaxHeight
         }
         if (state && (state.activeTab === 'settings' || state.activeTab === 'transfer' || state.activeTab === 'cloudpan' || state.activeTab === 'library')) {
           state.activeTab = (state.lastCourseTab as string) || 'canvas'
@@ -161,10 +175,28 @@ export const useAppStore = create<AppState>()(
           ...(persisted.canvasAssignmentOptions ?? {})
         }
         const localDestRoot = sanitizeLocalDestRootPreference(persisted.localDestRoot ?? currentState.localDestRoot)
+        const rawQuality = persisted.videoQualityOption as string | undefined
+        const videoQualityOption: VideoQualityOption = rawQuality === 'audio_only'
+          ? 'audio_only'
+          : APP_DEFAULTS.videoQualityOption
+        const rawAiPreset = persisted.aiProviderPreset as string | undefined
+        const aiProviderPreset = rawAiPreset === 'custom' ? 'custom' : 'qoder'
+        const aiModel =
+          rawAiPreset && rawAiPreset !== 'qoder' && rawAiPreset !== 'custom'
+            ? ''
+            : (persisted.aiModel ?? currentState.aiModel)
+        const aiEndpointUrl =
+          rawAiPreset === 'custom'
+            ? (persisted.aiEndpointUrl ?? '')
+            : (rawAiPreset === 'qoder' ? (persisted.aiEndpointUrl ?? '') : '')
         return {
           ...currentState,
           ...persisted,
           localDestRoot,
+          videoQualityOption,
+          aiProviderPreset,
+          aiEndpointUrl,
+          aiModel,
           cloudDestRoot: persisted.cloudDestRoot ?? currentState.cloudDestRoot,
           canvasExportSrt,
           canvasExportMarkdown,
@@ -222,6 +254,11 @@ export const useAppStore = create<AppState>()(
         scheduleViewMode: state.scheduleViewMode,
         scheduleLayerFilter: state.scheduleLayerFilter,
         scheduleExpandNoonSlot: state.scheduleExpandNoonSlot,
+        todoCompletedIds: state.todoCompletedIds,
+        manualTodos: state.manualTodos,
+        ddlReminderEnabled: state.ddlReminderEnabled,
+        ddlReminderHoursBefore: state.ddlReminderHoursBefore,
+        notifiedTodoKeys: state.notifiedTodoKeys,
         lastCourseTab: state.lastCourseTab,
         windowCloseAction: state.windowCloseAction,
         exitWhenDownloading: state.exitWhenDownloading,
@@ -231,6 +268,10 @@ export const useAppStore = create<AppState>()(
         canvasExportAiTranscript: state.canvasExportAiTranscript,
         canvasExportSrt: state.canvasExportSrt,
         canvasExportMarkdown: state.canvasExportMarkdown,
+        aiProviderPreset: state.aiProviderPreset,
+        aiEndpointUrl: state.aiEndpointUrl,
+        aiModel: state.aiModel,
+        aiAppendSummaryToNotes: state.aiAppendSummaryToNotes,
         canvasAssignmentOptions: state.canvasAssignmentOptions,
         privateWorkerConfig: state.privateWorkerConfig
           ? { ...state.privateWorkerConfig, authToken: '' }

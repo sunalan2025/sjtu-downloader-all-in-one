@@ -7,7 +7,11 @@ import pkg from '../../../package.json'
 import { Welcome } from './pages/Welcome'
 import { Login } from './pages/Login'
 import { CanvasBrowser } from './pages/CanvasBrowser'
-import { useDownloadProgressSubscription, useGlobalDownloadCompletion } from './hooks/useSharedBrowserHooks'
+import {
+  useDownloadProgressSubscription,
+  useGlobalDownloadCompletion,
+  useTodoDeadlineNotifier
+} from './hooks/useSharedBrowserHooks'
 import { prefetchCanvasCourses, prefetchCnmoocCourses, prefetchCloudConnection } from './services/prefetch'
 import type { ActiveTab } from '@shared/types'
 
@@ -62,12 +66,17 @@ export default function App() {
   useDownloadProgressSubscription()
   // [Bug Fix / 重载语义] 接管快照恢复批次的收尾（页面级 hook 在重载后不会收尾）
   useGlobalDownloadCompletion()
+  // 临期 DDL 与考试桌面提醒调度
+  useTodoDeadlineNotifier(stage === 'browser')
 
   const handleLogout = useCallback(async () => {
     try {
       await window.api.auth.logout()
       setAuth({ loggedIn: false })
       resetScanResults()
+      useAppStore.getState().setCloudUserToken(null)
+      useAppStore.getState().setCloudSpaceInfo(null)
+      useAppStore.getState().setCloudConnStatus('idle')
       setStage('welcome')
     } catch { /* ignore */ }
   }, [setAuth, setStage, resetScanResults])

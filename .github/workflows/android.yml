@@ -132,6 +132,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -165,3 +166,8 @@ jobs:
             gh release create "$TAG" "$APK" SHA256SUMS.txt --repo "$REPO" --verify-tag --latest=false \
               --title "SJTU Downloader Android $VERSION" --notes-file "$NOTES"
           fi
+
+      - name: Trigger website deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run website-deploy.yml --ref master --repo "${{ github.repository }}"

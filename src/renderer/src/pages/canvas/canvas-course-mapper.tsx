@@ -156,43 +156,67 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
     if (lec) {
       for (const l of lec) {
         if (l.teacher) {
+          const buildPreview = (fileName: string, isAudioItem: boolean) => ({
+            platform: 'canvas' as const,
+            courseName: c.name,
+            term: c.term,
+            categoryName: isAudioItem ? '课堂原声音频' : '课堂视频',
+            taskId: lectureStreamTaskId(c.courseId, l.lectureNum, isAudioItem ? 'teacher' : 'teacher'),
+            isAudio: isAudioItem,
+            videoCourseId: l.teacher?.courId || c.courseId,
+            candidateFileNames: [fileName]
+          })
           if (isAudioOnly) {
             const tTid = lectureStreamTaskId(c.courseId, l.lectureNum, 'teacher')
+            const itemName = `${c.name} - 第${l.lectureNum}讲 原声音频`
             videoItems.push({
               id: tTid,
-              name: `${c.name} - 第${l.lectureNum}讲 原声音频`,
+              name: itemName,
               date: l.date,
               type: 'M4A',
               selected: selected.has(tTid),
               onToggle: () => toggleSelect(tTid),
               onDownloadSingle: () => void handleDownloadSingleVideo(c.courseId, l.lectureNum, 'teacher'),
-              renderExtra: <VideoRowProgress tid={tTid} controllable={true} />
+              renderExtra: <VideoRowProgress tid={tTid} controllable={true} />,
+              lecturePreview: buildPreview(`${itemName}.m4a`, true)
             })
           } else {
             if (videoPerspectivePreference === 'teacher' || videoPerspectivePreference === 'all') {
               const tTid = lectureStreamTaskId(c.courseId, l.lectureNum, 'teacher')
+              const itemName = `${c.name} - 第${l.lectureNum}讲 教师视角`
               videoItems.push({
                 id: tTid,
-                name: `${c.name} - 第${l.lectureNum}讲 教师视角`,
+                name: itemName,
                 date: l.date,
                 type: 'MP4',
                 selected: selected.has(tTid),
                 onToggle: () => toggleSelect(tTid),
                 onDownloadSingle: () => void handleDownloadSingleVideo(c.courseId, l.lectureNum, 'teacher'),
-                renderExtra: <VideoRowProgress tid={tTid} controllable={true} />
+                renderExtra: <VideoRowProgress tid={tTid} controllable={true} />,
+                lecturePreview: {
+                  ...buildPreview(`${itemName} (MP4).mp4`, false),
+                  taskId: tTid,
+                  candidateFileNames: [`${itemName} (MP4).mp4`, `${itemName}.mp4`]
+                }
               })
             }
             if (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all') {
               const pTid = lectureStreamTaskId(c.courseId, l.lectureNum, 'ppt')
+              const itemName = `${c.name} - 第${l.lectureNum}讲 PPT投影视角`
               videoItems.push({
                 id: pTid,
-                name: `${c.name} - 第${l.lectureNum}讲 PPT投影视角`,
+                name: itemName,
                 date: l.date,
                 type: 'MP4',
                 selected: selected.has(pTid),
                 onToggle: () => toggleSelect(pTid),
                 onDownloadSingle: () => void handleDownloadSingleVideo(c.courseId, l.lectureNum, 'ppt'),
-                renderExtra: <VideoRowProgress tid={pTid} controllable={true} />
+                renderExtra: <VideoRowProgress tid={pTid} controllable={true} />,
+                lecturePreview: {
+                  ...buildPreview(`${itemName} (MP4).mp4`, false),
+                  taskId: pTid,
+                  candidateFileNames: [`${itemName} (MP4).mp4`, `${itemName}.mp4`]
+                }
               })
             }
           }
@@ -331,7 +355,7 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
       {
         id: 'assignments',
         chipKey: 'assignments',
-        name: '📝 课程作业与提交',
+        name: '课程作业与提交',
         icon: 'assignment',
         itemUnit: '项作业',
         badge: cd?.assignments?.length ? `${cd.assignments.length}` : undefined,
@@ -360,7 +384,7 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
       {
         id: 'videos',
         chipKey: 'videos',
-        name: isAudioOnly ? '🎵 课堂原声音频' : '🎬 课堂视频',
+        name: isAudioOnly ? '课堂原声音频' : '课堂视频',
         icon: isAudioOnly ? 'audio' : 'video',
         state: (() => {
           const activeStates: TriState[] = []
@@ -419,19 +443,21 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
           />
         )
       },
-      {
-        id: 'pptPdf',
-        chipKey: 'pptPdf',
-        name: '📑 PPT课件',
-        icon: 'presentation',
-        state: cStates.pptPdf,
-        onToggle: () => toggleCourseCategory(c.courseId, 'pptPdf', cStates.pptPdf !== 'all'),
-        items: pptPdfItems,
-        emptyMessage: !catSel?.pptPdf
-          ? '点击勾选本分类，可在下载时自动提取课堂视频演示画面并合并导出为高清 PDF 讲义'
-          : '已勾选：点击「开始下载」将自动提取板书与幻灯片并导出为 PDF 讲义',
-        renderExtra: <PptPdfProgressRow courseId={c.courseId} />
-      }
+      ...( !isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')
+        ? [{
+            id: 'pptPdf',
+            chipKey: 'pptPdf' as const,
+            name: 'PPT课件',
+            icon: 'presentation' as const,
+            state: cStates.pptPdf,
+            onToggle: () => toggleCourseCategory(c.courseId, 'pptPdf', cStates.pptPdf !== 'all'),
+            items: pptPdfItems,
+            emptyMessage: !catSel?.pptPdf
+              ? '点击勾选本分类，可在下载时自动提取课堂视频演示画面并合并导出为高清 PDF 讲义'
+              : '已勾选：点击「开始下载」将自动提取板书与幻灯片并导出为 PDF 讲义',
+            renderExtra: <PptPdfProgressRow courseId={c.courseId} />
+          }]
+        : [] )
     ]
 
     return {

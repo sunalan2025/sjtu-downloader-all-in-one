@@ -80,12 +80,16 @@ async function fetchCanvasUpcomingEventsFallback(
 
     const now = Date.now()
     return items
-      .filter(item => item.end_at || item.start_at || item.due_at || item.lock_at || item.assignment?.due_at || item.assignment?.lock_at)
+      .filter(item => {
+        const isPureEvent = (item as { type?: string }).type === 'event' && !item.assignment && !item.due_at && !item.lock_at
+        if (isPureEvent) return false
+        return Boolean(item.end_at || item.start_at || item.due_at || item.lock_at || item.assignment?.due_at || item.assignment?.lock_at)
+      })
       .map(item => {
         const assignment = item.assignment
-        const dueTime = item.due_at || assignment?.due_at || item.end_at || item.start_at || ''
+        const dueTime = item.due_at || assignment?.due_at || ''
         const lockTime = item.lock_at || assignment?.lock_at || ''
-        const rawTime = dueTime || lockTime
+        const rawTime = dueTime || lockTime || item.end_at || item.start_at || ''
         const isLockAtDeadline = !dueTime && Boolean(lockTime)
         const localTime = rawTime ? formatToLocalDateTime(rawTime) : ''
         const normalizedUrl = normalizeCanvasUrl(item.html_url)

@@ -41,7 +41,8 @@ import {
   extractErrorMessage,
   sharedActiveCount,
   isHlsStreamTask,
-  workerConfigByTask
+  workerConfigByTask,
+  shouldClearResolvedUrl
 } from './shared'
 import { cdnFetchOnce, type CdnFetchContext, type CdnFetchCallbacks } from './cdn-fetch'
 import { downloadHlsVideo, extractAudioFromVideo } from '../canvas/hls-download'
@@ -176,7 +177,23 @@ async function runTask(t: TaskRuntime): Promise<void> {
   }
 
   // 按需解析直链（lazy resolution，与 cloudRunTask 共用；含 cancel 竞态守卫）
-  if (!await resolveDirectUrl(t, false)) return
+  if (!await resolveDirectUrl(t, false)) {
+    if (t.spec.deferredCloudUpload && !t.spec.taskId.endsWith('_cloud')) {
+      const mirrorState = (t.state as DownloadState) === 'skipped'
+        ? 'skipped'
+        : (t.state as DownloadState) === 'cancelled'
+          ? 'cancelled'
+          : 'error'
+      emitProgress({
+        taskId: t.spec.taskId + '_cloud',
+        state: mirrorState,
+        received: 0,
+        total: 0,
+        message: mirrorState === 'skipped' ? '已跳过' : mirrorState === 'cancelled' ? '已取消' : '本地解析直链失败，未转存云盘'
+      })
+    }
+    return
+  }
   updateBackupRuntimeSpec(t.spec, t.filePath, t.partPath)
 
   t.state = 'downloading'
@@ -287,13 +304,29 @@ async function runTask(t: TaskRuntime): Promise<void> {
     if (isAudioOnly) {
       const m4aPath = t.filePath.endsWith('.m4a') ? t.filePath : t.filePath.replace(/\.mp4$/, '.m4a')
       emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: t.received, total: t.total, message: '正在提取纯音频 (AAC .m4a)…' })
-      const ok = await extractAudioFromVideo(t.partPath, m4aPath)
+      const ffmpegAbort = new AbortController()
+      const prevCancel = t.cancel
+      t.cancel = () => {
+        ffmpegAbort.abort()
+        prevCancel?.()
+      }
+      const ok = await extractAudioFromVideo(t.partPath, m4aPath, undefined, ffmpegAbort.signal)
+      if ((t.state as string) === 'cancelled' || (t.state as string) === 'paused' || ffmpegAbort.signal.aborted) {
+        if ((t.state as string) === 'cancelled') {
+          try { unlinkSync(t.partPath) } catch { /* ignore */ }
+          try { unlinkSync(m4aPath) } catch { /* ignore */ }
+        }
+        return
+      }
       if (ok) {
         t.filePath = m4aPath
       } else {
-        renameSync(t.partPath, t.filePath)
+        throw new Error('音频提取失败，未能生成纯音频文件（已保留缓存便于重试）')
       }
     } else {
+      if ((t.state as string) === 'cancelled' || (t.state as string) === 'paused') {
+        return
+      }
       renameSync(t.partPath, t.filePath)
     }
     t.state = 'done'
@@ -355,6 +388,15 @@ async function runTask(t: TaskRuntime): Promise<void> {
       total: t.total,
       message: msg.slice(0, 240)
     })
+    if (t.spec.deferredCloudUpload && !t.spec.taskId.endsWith('_cloud')) {
+      emitProgress({
+        taskId: t.spec.taskId + '_cloud',
+        state: 'error',
+        received: 0,
+        total: 0,
+        message: '本地下载失败，无法转存至交大云盘'
+      })
+    }
   }
 }
 
@@ -542,19 +584,8 @@ function downloadStream(t: TaskRuntime): Promise<void> {
 /** 把一个 paused 的本地 spec 重新入待处理队列（resume 用） */
 export function reEnqueueLocal(p: PendingSpec): void {
   p.spec.resumeFromPartial = true
-  // [Bug Fix] 清掉已解析的直链，强制 resolveDirectUrl 重新解析。
-  // Canvas 签名 URL / vod 流直链都有 TTL，任务暂停数小时或出错后恢复时，
-  // 旧 url 往往已 403；若不清空，resolveDirectUrl 见 t.spec.url 非空直接 return，
-  // 导致恢复后立即再次失败、永久卡在 error。
-  const src = (p.spec as any).source
-  if (
-    src === 'canvas-files' ||
-    src === 'canvas-video' ||
-    src === 'canvas-class-video' ||
-    src === 'canvas-exttool-video' ||
-    src === 'canvas-exturl-video' ||
-    (src === 'cloudpan' && (p.spec as any).cloudRemotePath)
-  ) {
+  // [Bug Fix] 统一清空需要懒解析或带 TTL 的直链（含 Canvas / CNMOOC / 旁听 / 云盘）
+  if (shouldClearResolvedUrl(p.spec)) {
     p.spec.url = ''
   }
   pendingLocal.push(p)

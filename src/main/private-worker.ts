@@ -194,10 +194,20 @@ export async function startEmbeddedDevWorker(startPort = 6880, maxPort = 6889): 
             try {
               const parsed = JSON.parse(rawBody || '{}') as { taskIds?: string[] }
               const taskIds = Array.isArray(parsed.taskIds) ? parsed.taskIds : []
-              const found: Record<string, PrivateWorkerTaskRecord> = {}
+              const found = Object.create(null) as Record<string, PrivateWorkerTaskRecord>
               for (const id of taskIds) {
+                if (typeof id !== 'string' || id === '__proto__' || id === 'constructor' || id === 'prototype') {
+                  continue
+                }
                 const rec = devTasks.get(id)
-                if (rec) found[id] = rec
+                if (rec) {
+                  Object.defineProperty(found, id, {
+                    value: rec,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true
+                  })
+                }
               }
               const body = JSON.stringify({ ok: true, tasks: found })
               res.writeHead(200, {

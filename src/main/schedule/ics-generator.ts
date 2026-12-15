@@ -78,12 +78,27 @@ export function buildVTimezoneShanghai(): string[] {
   ]
 }
 
-/** 为事件构建单个 VEVENT 条目 */
+/** 校验日程时间字符串或 Date 是否可解析，避免无效时间退化为当前时刻 */
+export function isValidIcsDateValue(dateInput: Date | string | undefined | null): boolean {
+  if (!dateInput) return false
+  if (dateInput instanceof Date) return !Number.isNaN(dateInput.getTime())
+  const raw = String(dateInput).trim()
+  if (!raw) return false
+  if (/^\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?$/.test(raw)) {
+    const normalized = raw.includes(':') ? raw.replace(' ', 'T') : raw
+    return !Number.isNaN(new Date(normalized).getTime())
+  }
+  return !Number.isNaN(new Date(raw).getTime())
+}
+
+/** 为事件构建单个 VEVENT 条目（若缺少有效 startTime 返回空数组） */
 export function buildVEvent(
   event: ScheduleEvent,
   options: IcsExportOptions,
   nowFormatted: string
 ): string[] {
+  if (!isValidIcsDateValue(event.startTime)) return []
+
   const lines: string[] = []
   lines.push('BEGIN:VEVENT')
 
@@ -93,7 +108,7 @@ export function buildVEvent(
   lines.push(`DTSTAMP:${nowFormatted}Z`)
 
   const startFormatted = formatIcsDateTime(event.startTime)
-  const endFormatted = formatIcsDateTime(event.endTime)
+  const endFormatted = isValidIcsDateValue(event.endTime) ? formatIcsDateTime(event.endTime) : startFormatted
 
   if (event.allDay) {
     // 全天事件使用 VALUE=DATE:YYYYMMDD
@@ -169,21 +184,23 @@ export function buildVEvent(
   return lines
 }
 
+const DEFAULT_ICS_EXPORT_OPTIONS: IcsExportOptions = {
+  includeCourses: true,
+  includeDdl: true,
+  includeExams: true,
+  alarmMinutesBefore: 20,
+  alarmDdlHoursBefore: 24,
+  alarmExamHoursBefore: 24,
+  alarmExamMinutesBefore: 120
+}
+
 /**
- * 将事件列表按选项编译为完整的 RFC 5545 iCalendar 文本
+ * 将事件列表按选项编译为完整的 RFC 5545 iCalendar 文本及跳过统计
  */
-export function generateIcsContent(
+export function generateIcsWithStats(
   events: ScheduleEvent[],
-  options: IcsExportOptions = {
-    includeCourses: true,
-    includeDdl: true,
-    includeExams: true,
-    alarmMinutesBefore: 20,
-    alarmDdlHoursBefore: 24,
-    alarmExamHoursBefore: 24,
-    alarmExamMinutesBefore: 120
-  }
-): string {
+  options: IcsExportOptions = DEFAULT_ICS_EXPORT_OPTIONS
+): { content: string; count: number; skippedCount: number } {
   const filtered = events.filter(e => {
     if (e.type === 'course') return options.includeCourses !== false
     if (e.type === 'activity') return options.includeActivities !== false
@@ -212,11 +229,32 @@ export function generateIcsContent(
     ...buildVTimezoneShanghai()
   ]
 
+  let count = 0
+  let skippedCount = 0
   for (const ev of filtered) {
     const vEventLines = buildVEvent(ev, options, nowFormatted)
+    if (vEventLines.length === 0) {
+      skippedCount++
+      continue
+    }
+    count++
     lines.push(...vEventLines)
   }
 
   lines.push('END:VCALENDAR')
-  return lines.join(CRLF) + CRLF
+  return {
+    content: lines.join(CRLF) + CRLF,
+    count,
+    skippedCount
+  }
+}
+
+/**
+ * 将事件列表按选项编译为完整的 RFC 5545 iCalendar 文本
+ */
+export function generateIcsContent(
+  events: ScheduleEvent[],
+  options: IcsExportOptions = DEFAULT_ICS_EXPORT_OPTIONS
+): string {
+  return generateIcsWithStats(events, options).content
 }

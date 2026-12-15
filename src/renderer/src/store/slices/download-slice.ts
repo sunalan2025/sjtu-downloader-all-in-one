@@ -154,9 +154,14 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
             const prev = next[tid]
             // 防御性终态保护：若先前任务已处于终态 (done / skipped / error / cancelled)，
             // 且新到的进度事件是普通非终态 (downloading / pending)，严禁回退状态，防止异步乱序覆盖！
-            const isPrevTerminal = prev?.state === 'done' || prev?.state === 'skipped' || prev?.state === 'error' || prev?.state === 'cancelled'
+            const isPrevSuccess = prev?.state === 'done' || prev?.state === 'skipped'
+            const isPrevAborted = prev?.state === 'error' || prev?.state === 'cancelled'
             const isNewTerminal = prog.state === 'done' || prog.state === 'skipped' || prog.state === 'error' || prog.state === 'cancelled'
-            const targetState = (isPrevTerminal && !isNewTerminal) ? prev.state : (prog.state || prev?.state)
+            // done/skipped 不被普通进度回退；error/cancelled 允许通过 pending 重新入队重试，但不被迟到 downloading 包覆盖
+            const blockStale =
+              (isPrevSuccess && !isNewTerminal && prog.state !== 'pending') ||
+              (isPrevAborted && prog.state === 'downloading')
+            const targetState = blockStale ? prev.state : (prog.state || prev?.state)
 
             next[tid] = {
               ...prev,

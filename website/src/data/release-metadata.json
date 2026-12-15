@@ -1,10 +1,10 @@
 {
   "desktop": {
-    "version": "2.5.3",
-    "tagName": "v2.5.3",
-    "publishedAt": "2026-10-31T06:41:38Z",
-    "releaseUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.3",
-    "checksumsUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.3/SHA256SUMS.txt",
+    "version": "2.5.4",
+    "tagName": "v2.5.4",
+    "publishedAt": "2026-12-13T14:56:40Z",
+    "releaseUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.4",
+    "checksumsUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/SHA256SUMS.txt",
     "assets": [
       {
         "id": "linux-x64-appimage",
@@ -12,10 +12,10 @@
         "arch": "x64",
         "format": "AppImage",
         "label": "Linux · x86_64",
-        "filename": "sjtu-course-downloader-2.5.3-linux-x86_64.AppImage",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.3/sjtu-course-downloader-2.5.3-linux-x86_64.AppImage",
-        "bytes": 154765811,
-        "sha256": "acf5a02d9cce1d7f45f506d77e0e07d4b63d21a6cbef26b6ca7831d837598c74"
+        "filename": "sjtu-course-downloader-2.5.4-linux-x86_64.AppImage",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/sjtu-course-downloader-2.5.4-linux-x86_64.AppImage",
+        "bytes": 154807316,
+        "sha256": "fcb8a04f1dd7976870e8231a82997424ba40fe8ccef2838a111b753aaa2d7230"
       },
       {
         "id": "mac-arm64-dmg",
@@ -23,10 +23,10 @@
         "arch": "arm64",
         "format": "DMG",
         "label": "macOS · Apple Silicon",
-        "filename": "sjtu-course-downloader-2.5.3-mac-arm64.dmg",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.3/sjtu-course-downloader-2.5.3-mac-arm64.dmg",
-        "bytes": 142470456,
-        "sha256": "8d8e22a17c7638cafa698e19a21131dfd948e8db5760f4cbd382b498fc6fb6d9"
+        "filename": "sjtu-course-downloader-2.5.4-mac-arm64.dmg",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/sjtu-course-downloader-2.5.4-mac-arm64.dmg",
+        "bytes": 142498099,
+        "sha256": "d4d93fe34eafd33cecabf260957d427572944892e144a37218780912e0df5345"
       },
       {
         "id": "mac-arm64-zip",
@@ -34,10 +34,10 @@
         "arch": "arm64",
         "format": "ZIP",
         "label": "macOS · Apple Silicon",
-        "filename": "sjtu-course-downloader-2.5.3-mac-arm64.zip",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.3/sjtu-course-downloader-2.5.3-mac-arm64.zip",
-        "bytes": 137005317,
-        "sha256": "8f5dff3c559f9ff244082e242c5d9b4f532cd35f56569de128f59e98a7a5034b"
+        "filename": "sjtu-course-downloader-2.5.4-mac-arm64.zip",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/sjtu-course-downloader-2.5.4-mac-arm64.zip",
+        "bytes": 137043202,
+        "sha256": "51032ec3689a4b1575b18ac829f634b803937c453262449ea1bf9f4219ca19f1"
       },
       {
         "id": "windows-x64-exe",
@@ -45,10 +45,10 @@
         "arch": "x64",
         "format": "EXE",
         "label": "Windows · x64",
-        "filename": "sjtu-course-downloader-2.5.3-win-x64.exe",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.3/sjtu-course-downloader-2.5.3-win-x64.exe",
-        "bytes": 132127783,
-        "sha256": "2c34b1eee443541efd1bdd1358790eb08c40f5807484e2ed50ac7b9182ca01db"
+        "filename": "sjtu-course-downloader-2.5.4-win-x64.exe",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/sjtu-course-downloader-2.5.4-win-x64.exe",
+        "bytes": 132158574,
+        "sha256": "bf86fdc2337b10e556da51c1f81fbc558dd671f1040e4f00621bf8ea8a23a009"
       },
       {
         "id": "windows-x64-msi",
@@ -56,19 +56,19 @@
         "arch": "x64",
         "format": "MSI",
         "label": "Windows · x64",
-        "filename": "sjtu-course-downloader-2.5.3-win-x64.msi",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.3/sjtu-course-downloader-2.5.3-win-x64.msi",
-        "bytes": 139853824,
-        "sha256": "85e173cb2e6ee07556246a94bfaa51aa612d0b82515620b7a89b6fdc434bd6a9"
+        "filename": "sjtu-course-downloader-2.5.4-win-x64.msi",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.4/sjtu-course-downloader-2.5.4-win-x64.msi",
+        "bytes": 139882496,
+        "sha256": "8fdb4770f4587a70ad6051363e41c591a249df2885be2e812985bb027711ba0c"
       }
     ]
   },
   "android": {
-    "version": "1.0.0",
-    "tagName": "android-v1.0.0",
-    "publishedAt": "2026-11-07T08:25:24Z",
-    "releaseUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.0",
-    "checksumsUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.0/SHA256SUMS.txt",
+    "version": "1.0.1",
+    "tagName": "android-v1.0.1",
+    "publishedAt": "2026-12-13T16:01:42Z",
+    "releaseUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.1",
+    "checksumsUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.1/SHA256SUMS.txt",
     "assets": [
       {
         "id": "android-universal-apk",
@@ -76,10 +76,10 @@
         "arch": "universal",
         "format": "APK",
         "label": "Android · 手机与平板",
-        "filename": "SJTU-Downloader-Android-v1.0.0.apk",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.0/SJTU-Downloader-Android-v1.0.0.apk",
-        "bytes": 3738291,
-        "sha256": "83a9991911c8749cfc36851af6d818e0be40ec5851c132be736a072c365f0447"
+        "filename": "SJTU-Downloader-Android-v1.0.1.apk",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.1/SJTU-Downloader-Android-v1.0.1.apk",
+        "bytes": 3749415,
+        "sha256": "204264862b698512843eb26b484f234fe5fc609299a90cfa6fa23171109b7b3c"
       }
     ]
   }

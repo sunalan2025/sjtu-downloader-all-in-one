@@ -369,9 +369,15 @@ export default function App() {
     catch { /* Storage unavailability must not prevent editing in this session. */ }
   },[personalEvents])
   function savePersonalSchedule(value:PersonalEvent) {
+    const exists=personalEvents.some(item=>item.id===value.id)
+    if(!exists&&personalEvents.length>=500){
+      setNotice('个人待办已达 500 条上限，请清理已完成事项后再添加')
+      return
+    }
     setPersonalEvents(old=>{
-      const exists=old.some(item=>item.id===value.id)
-      return exists?old.map(item=>item.id===value.id?value:item):[...old,value]
+      const already=old.some(item=>item.id===value.id)
+      if(!already&&old.length>=500)return old
+      return already?old.map(item=>item.id===value.id?value:item):[...old,value]
     })
     setEditingSchedule(null)
   }
@@ -381,6 +387,10 @@ export default function App() {
   }
   const editorPresence=usePresence(editingSchedule)
   function addSchedule(date:string) {
+    if(personalEvents.length>=500){
+      setNotice('个人待办已达 500 条上限，请清理已完成事项后再添加')
+      return
+    }
     setEditingSchedule({current:null,date})
   }
   function editSchedule(id:string) {
@@ -703,7 +713,7 @@ export default function App() {
     try {
       const result = await native.status()
       if(request!==sessionRequest.current)return
-      const owner=result.loggedIn?(result.name||'已登录'):''
+      const owner=result.loggedIn?(result.loginId||result.name||'已登录'):''
       let savedOwner=''
       try{savedOwner=localStorage.getItem('sjtu-school-cache-owner')||''}catch{}
       if((account.current!==null&&account.current!==owner)||

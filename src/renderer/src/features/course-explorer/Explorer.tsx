@@ -2,8 +2,9 @@ import { useToast } from '../../hooks/useToast'
 import { Toast } from '../../components/Toast'
 import { memo, useMemo, useEffect, useRef, useState, useCallback } from 'react'
 import { useShallow } from 'zustand/shallow'
-import { BreadcrumbBar, type BreadcrumbItem } from '../../components/BreadcrumbBar'
-import { FolderIcon, NetdiskViewModeSwitch, DropdownSelect, type DropdownOption } from '../../components/DownloadUI'
+import { NetdiskViewModeSwitch } from '../../components/DownloadUI'
+import { Toolbar } from '../../components/ui'
+import { IconArrowLeft, IconArrowRight, IconArrowUp } from '../../components/Icons'
 import { useAppStore } from '../../store/app'
 import { estimateResourceSize, getDownloadActionLabels } from '@shared/utils'
 import { FloatingCommandIsland, type VideoPerspective, type CategorySelectionState } from '../../components/FloatingCommandIsland'
@@ -11,7 +12,6 @@ import { computeBatchStats } from '../../download/progress'
 import { NetdiskCourseExplorerProps, resolveCategoryChipKey, type NetdiskFileItem } from './model'
 import { FileDetailInspector } from './Inspectors'
 import { Dialog } from '../../components/ui'
-import { CategoryIcon } from './shared'
 import { ColumnView } from './ColumnView'
 import { ListView } from './ListView'
 import { GridView } from './GridView'
@@ -19,11 +19,12 @@ import { useVisibleCourses } from './useVisibleCourses'
 import { CourseMenuContext, type CourseMenuEntry } from './Selection'
 import type { MenuAction } from '../file-manager/ContextMenu'
 import { copyFileText, matchesFile, type FileInfo, type FileKind } from '../file-manager/files'
-import { DirectoryFilter } from '../file-manager/DirectoryFilter'
+import { fileKindOptions } from '../file-manager/DirectoryFilter'
 import { PropertiesDialog } from '../file-manager/PropertiesDialog'
 import { useNavigationHistory } from '../file-manager/useNavigationHistory'
+import { useClickOutside } from '../../hooks/useClickOutside'
 
-const sortOptions: DropdownOption<string>[] = [
+const sortOptions: Array<{ value: 'name' | 'size' | 'modified'; label: string }> = [
   { value: 'name', label: '按名称' },
   { value: 'size', label: '按大小' },
   { value: 'modified', label: '按日期' }
@@ -41,6 +42,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   emptyPlaceholder,
   groupByTerm = true,
   onDownloadSingle,
+  onDownloadEntries,
   onDownloadCourse,
   onStartDownload,
   perspective,
@@ -49,25 +51,93 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   onTogglePptPdf,
   downloadMode: _downloadMode,
   onViewModeChange,
-  hideCategoryChips
+  hideCategoryChips,
+  emptySearchPlaceholder,
+  toolbarLeading,
+  toolbarStatus,
+  toolbarControls,
+  moreMenuExtra,
+  hasActiveExtraFilter = false
 }: NetdiskCourseExplorerProps) {
   const [detailFile, setDetailFile] = useState<NetdiskFileItem | null>(null)
-  const [query, setQuery] = useState('')
+  const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
+  const setGlobalSearchQuery = useAppStore(s => s.setGlobalSearchQuery)
+  const activeSearchInSubdir =
+    viewMode === 'column' ? Boolean(navState.courseId) : navState.level !== 'root'
+  const query = activeSearchInSubdir ? globalSearchQuery : ''
   const [kind, setKind] = useState<FileKind>('all')
-  const [sort, setSort] = useState('name')
+  const [sort, setSort] = useState<'name' | 'size' | 'modified'>('name')
   const [descending, setDescending] = useState(false)
   const [properties, setProperties] = useState<FileInfo[] | null>(null)
-  const courses = useMemo(() => sourceCourses.map(course => ({ ...course, categories: course.categories.map(category => {
-    if (String(course.id) !== String(navState.courseId) || category.id !== navState.categoryId) return category
-    return { ...category, items: category.items.filter(item => matchesFile(item, query, kind)).sort((a, b) => {
-      const difference = sort === 'size' ? (a.size ?? 0) - (b.size ?? 0) : sort === 'modified' ? (Date.parse(a.date ?? '') || 0) - (Date.parse(b.date ?? '') || 0) : a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
-      return (difference || a.name.localeCompare(b.name, 'zh-CN', { numeric: true })) * (descending ? -1 : 1)
-    }) }
-  }) })), [sourceCourses, navState.courseId, navState.categoryId, query, kind, sort, descending])
+  const [toolbarMoreOpen, setToolbarMoreOpen] = useState(false)
+  const toolbarMoreRef = useRef<HTMLDivElement>(null)
+  useClickOutside(toolbarMoreRef, () => setToolbarMoreOpen(false), { enabled: toolbarMoreOpen })
+  useEffect(() => {
+    if (!toolbarMoreOpen) return
+    const onEsc = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setToolbarMoreOpen(false)
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [toolbarMoreOpen])
+
+  const courses = useMemo(() => sourceCourses.map(course => {
+    const isTargetCourse = String(course.id) === String(navState.courseId)
+    const normalizedCourseQuery = isTargetCourse && (viewMode === 'column' ? !navState.categoryId : navState.level === 'course')
+      ? query.trim().toLowerCase()
+      : ''
+    const fileExtraText = (item: NetdiskFileItem): string =>
+      [item.details, item.assignmentMeta?.dueAt].filter(Boolean).join(' ')
+    const nextCategories = course.categories
+      .filter(category => {
+        if (!normalizedCourseQuery) return true
+        const catMatch = normalizedCourseQuery
+          .split(/\s+/)
+          .filter(Boolean)
+          .every(term => category.name.toLowerCase().includes(term))
+        if (catMatch) return true
+        return category.items.some(item =>
+          matchesFile({ ...item, modified: item.date }, normalizedCourseQuery, 'all', fileExtraText(item))
+        )
+      })
+      .map(category => {
+        if (!isTargetCourse || category.id !== navState.categoryId) return category
+        return {
+          ...category,
+          items: category.items.filter(item => matchesFile({ ...item, modified: item.date }, query, kind, fileExtraText(item))).sort((a, b) => {
+            const difference = sort === 'size' ? (a.size ?? 0) - (b.size ?? 0) : sort === 'modified' ? (Date.parse(a.date ?? '') || 0) - (Date.parse(b.date ?? '') || 0) : a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
+            return (difference || a.name.localeCompare(b.name, 'zh-CN', { numeric: true })) * (descending ? -1 : 1)
+          })
+        }
+      })
+    return { ...course, categories: nextCategories }
+  }), [sourceCourses, viewMode, navState.level, navState.courseId, navState.categoryId, query, kind, sort, descending])
   const viewportRef = useVisibleCourses(courses, `${viewMode}:${navState.level}:${navState.courseId ?? ''}:${groupByTerm}`)
+  const pendingJumpTarget = useAppStore(s => s.pendingJumpTarget)
+  const setPendingJumpTarget = useAppStore(s => s.setPendingJumpTarget)
+  useEffect(() => {
+    if (!pendingJumpTarget?.query) return
+    if (pendingJumpTarget.courseId !== undefined && String(pendingJumpTarget.courseId) !== String(navState.courseId)) {
+      return
+    }
+    const qLower = pendingJumpTarget.query.trim().toLowerCase()
+    const matchedCourse = sourceCourses.find(c => String(c.id) === String(navState.courseId))
+    if (matchedCourse && qLower && ((viewMode !== 'column' && navState.level === 'course') || (viewMode === 'column' && !navState.categoryId))) {
+      const matchedCat = matchedCourse.categories.find(cat =>
+        cat.items.some(it => it.name.toLowerCase().includes(qLower))
+      )
+      if (matchedCat) {
+        navigateTo({ level: 'category', courseId: matchedCourse.id, categoryId: matchedCat.id })
+      }
+    }
+    setGlobalSearchQuery(pendingJumpTarget.query)
+    setPendingJumpTarget(null)
+  }, [pendingJumpTarget, navState.courseId, navState.level, navState.categoryId, sourceCourses, viewMode, navigateTo, setGlobalSearchQuery, setPendingJumpTarget])
   const onNavigate: NetdiskCourseExplorerProps['onNavigate'] = next => {
     setDetailFile(null)
-    setQuery('')
+    if (!useAppStore.getState().pendingJumpTarget) {
+      setGlobalSearchQuery('')
+    }
     setKind('all')
     navigateTo(next)
   }
@@ -118,75 +188,28 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
     }
   }, [viewMode, columnActiveCourse])
 
-  // 构造面包屑项目
-  const breadcrumbItems = useMemo<BreadcrumbItem[]>(() => {
-    const items: BreadcrumbItem[] = [
-      {
-        id: 'root',
-        label: '全部课程',
-        icon: (
-          <svg className="h-3.5 w-3.5 text-accent" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H8V4h12v12z" />
-          </svg>
-        )
+  // 导航路径上下文（用于与交大云盘完全一致的 Finder 单行面包屑与「上一级」按钮）
+  const targetCourseForBar = viewMode === 'column' ? columnActiveCourse : currentCourse
+  const targetCategoryForBar = viewMode === 'column' ? columnActiveCategory : currentCategory
+  const canNavigateUp = viewMode === 'column'
+    ? Boolean(columnActiveCategory || columnActiveCourse)
+    : navState.level !== 'root'
+
+  const handleNavigateUp = () => {
+    if (viewMode === 'column') {
+      if (columnActiveCategory && columnActiveCourse) {
+        onNavigate({ level: 'course', courseId: columnActiveCourse.id })
+      } else if (columnActiveCourse) {
+        onNavigate({ level: 'root' })
       }
-    ]
-
-    const targetCourse = viewMode === 'column' ? columnActiveCourse : currentCourse
-    const targetCategory = viewMode === 'column' ? columnActiveCategory : currentCategory
-
-    if (targetCourse) {
-      items.push({
-        id: 'course',
-        label: targetCourse.name,
-        icon: <FolderIcon className="h-3.5 w-3.5 text-amber-500" />
-      })
+      return
     }
-
-    if (targetCategory && (viewMode === 'column' || navState.level === 'category')) {
-      items.push({
-        id: 'category',
-        label: targetCategory.name,
-        icon: (
-          <span className="scale-75 origin-center inline-block">
-            <CategoryIcon icon={targetCategory.icon} />
-          </span>
-        )
-      })
-    }
-
-    return items
-  }, [viewMode, columnActiveCourse, currentCourse, columnActiveCategory, currentCategory, navState.level])
-
-  const handleBreadcrumbNavigate = (id: string) => {
-    if (id === 'root') {
+    if (navState.level === 'category' && currentCourse) {
+      onNavigate({ level: 'course', courseId: currentCourse.id })
+    } else if (navState.level !== 'root') {
       onNavigate({ level: 'root' })
-    } else if (id === 'course') {
-      const courseId = (viewMode === 'column' ? columnActiveCourse?.id : currentCourse?.id) ?? navState.courseId
-      onNavigate({ level: 'course', courseId })
     }
   }
-
-  // 统计信息文本
-  const statsLabel = useMemo(() => {
-    if (viewMode === 'column') {
-      if (!columnActiveCourse) return `共 ${courses.length} 门课程`
-      if (!columnActiveCategory) return `${columnActiveCourse.categories.length} 个分类`
-      const unit = columnActiveCategory.itemUnit || (columnActiveCategory.chipKey === 'videos' ? '讲视频' : columnActiveCategory.chipKey === 'assignments' ? '项作业' : '个文件')
-      return `${columnActiveCategory.items.length} ${unit}`
-    }
-    if (navState.level === 'root') {
-      return `共 ${courses.length} 门课程`
-    }
-    if (navState.level === 'course' && currentCourse) {
-      return `${currentCourse.categories.length} 个分类${!currentCourse.isLoading && currentCourse.itemCount > 0 ? ` · ${currentCourse.itemCount} 项资源` : ''}`
-    }
-    if (navState.level === 'category' && currentCategory) {
-      const unit = currentCategory.itemUnit || (currentCategory.chipKey === 'videos' ? '讲视频' : currentCategory.chipKey === 'assignments' ? '项作业' : '个文件')
-      return `共 ${currentCategory.items.length} ${unit}`
-    }
-    return ''
-  }, [viewMode, columnActiveCourse, columnActiveCategory, courses.length, navState.level, currentCourse, currentCategory])
 
   // 全局 Toast 提示状态（统一收口至 useToast）
   const { toast, showToast, hideToast } = useToast(2500)
@@ -392,7 +415,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
     }
   }, [onStartDownload, isSingleCourse, currentCourse, onDownloadCourse, courses])
 
-  if (courses.length === 0) {
+  if (courses.length === 0 && !emptySearchPlaceholder) {
     return <div className="h-full w-full">{emptyPlaceholder}</div>
   }
 
@@ -404,7 +427,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       return { name: entry.item.name, path: `课程资源:/${[owner?.term, owner?.name, category?.name, entry.kind !== 'course' ? entry.item.name : null].filter(Boolean).join('/')}`, directory: entry.kind !== 'file', size: entry.kind === 'file' ? entry.item.size : undefined, modified: entry.kind === 'file' ? entry.item.date : undefined }
     })
     const copy = (text: string) => { void copyFileText(text).then(() => showToast('已复制')).catch(() => showToast('复制失败，请检查剪贴板权限')) }
-    return [{ id: 'download', label: `${currentDownloadMode === 'cloud' ? '转存至交大云盘' : labels.verb}${entries.length > 1 ? `（${entries.length} 项）` : ''}`, run: () => {
+    return [{ id: 'download', label: `${currentDownloadMode === 'cloud' ? '转存到云盘' : labels.verb}${entries.length > 1 ? `（${entries.length} 项）` : ''}`, run: () => {
       if (entries.length === 1 && entries[0].kind === 'file') {
         const file = entries[0].item
         const owner = courses.find(course => course.categories.some(category => category.items.some(item => item.id === file.id)))
@@ -412,67 +435,231 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
         if (file.onDownloadSingle) file.onDownloadSingle()
         else if (file.onDownload) file.onDownload()
         else onDownloadSingle?.(file, owner, category)
-      } else handleStartDownload()
+      } else {
+        const seenFileIds = new Set<string>()
+        const resolvedFiles: NetdiskFileItem[] = []
+        const pushFile = (f: NetdiskFileItem) => {
+          if (!seenFileIds.has(f.id)) {
+            seenFileIds.add(f.id)
+            resolvedFiles.push(f)
+          }
+        }
+        for (const entry of entries) {
+          if (entry.kind === 'file') pushFile(entry.item)
+          else if (entry.kind === 'category') entry.item.items.forEach(pushFile)
+          else if (entry.kind === 'course') entry.item.categories.forEach(cat => cat.items.forEach(pushFile))
+        }
+        if (onDownloadEntries && resolvedFiles.length > 0) {
+          onDownloadEntries(resolvedFiles)
+        } else {
+          handleStartDownload()
+        }
+      }
     } },
     { id: 'copy-name', label: '复制名称', divider: true, run: () => copy(info.map(file => file.name).join('\n')) },
     { id: 'copy-path', label: '复制目录路径', run: () => copy(info.map(file => file.path).join('\n')) },
     { id: 'properties', label: '属性', run: () => setProperties(info) }]
   }
 
+  const hasMoreActive = kind !== 'all' || sort !== 'name' || descending || hasActiveExtraFilter
+
   return (
     <CourseMenuContext.Provider value={menuActions}>
     <div ref={viewportRef} className="ui-page" onKeyDown={history.onKeyDown}>
-      {/* 顶部综合导航与过滤操作栏：分栏模式下常驻固定顶栏，避免点击课程/分类引起整体垂直位移 */}
-      {(viewMode === 'column' || navState.level !== 'root') && (
-        <div className="border-b border-bd bg-surface-1 px-[var(--page-gutter)] py-2.5 transition-all">
-          {/* 第一行：面包屑导航 + 资源统计 + 三栏视图模式切换 */}
-          <div className="flex items-center justify-between gap-3">
-            <BreadcrumbBar items={breadcrumbItems} onNavigate={handleBreadcrumbNavigate} />
-
-            <div className="flex items-center gap-3 shrink-0">
-              <div className="text-xs text-text-3 font-mono">{statsLabel}</div>
-              {onViewModeChange && (
-                <NetdiskViewModeSwitch mode={viewMode} onChange={onViewModeChange} />
-              )}
-            </div>
+      {/* 对齐交大云盘的单行 Finder 工具栏：导航控制 + 面包屑 + 视图切换 + 智能搜索 + 「⋯」更多菜单 */}
+      <Toolbar data-testid="course-finder-toolbar" className="flex-nowrap justify-between gap-2 px-4 py-2 sticky top-0 z-30 no-drag">
+        {/* 左侧：macOS Finder 风格导航按钮 + 路径面包屑 + 可选根目录前置控件 */}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-bd bg-surface-2 p-0.5 shadow-2xs">
+            <button
+              type="button"
+              disabled={!history.canBack}
+              onClick={history.back}
+              title="后退 (Alt+←)"
+              aria-label="后退"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-1 transition-colors hover:bg-surface-1 active:scale-95 disabled:text-text-3/65 disabled:pointer-events-none cursor-pointer"
+            >
+              <IconArrowLeft size={15} />
+            </button>
+            <button
+              type="button"
+              disabled={!history.canForward}
+              onClick={history.forward}
+              title="前进 (Alt+→)"
+              aria-label="前进"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-1 transition-colors hover:bg-surface-1 active:scale-95 disabled:text-text-3/65 disabled:pointer-events-none cursor-pointer"
+            >
+              <IconArrowRight size={15} />
+            </button>
+            <span className="mx-0.5 h-3.5 w-px bg-bd" aria-hidden="true" />
+            <button
+              type="button"
+              disabled={!canNavigateUp}
+              onClick={handleNavigateUp}
+              title="返回上一级"
+              aria-label="返回上一级"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-text-1 transition-colors hover:bg-surface-1 active:scale-95 disabled:text-text-3/65 disabled:pointer-events-none cursor-pointer"
+            >
+              <IconArrowUp size={15} />
+            </button>
           </div>
 
-          {/* 第二行：列表/网格视图下的文件搜索、类型筛选与排序（分栏模式移入第 3 栏内，杜绝顶动左侧分栏） */}
-          {viewMode !== 'column' && currentCategory && currentCategory.items.length > 0 && (
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
-              <DirectoryFilter
-                query={query}
-                kind={kind}
-                onQuery={value => { filterChanged(); setQuery(value) }}
-                onKind={value => { filterChanged(); setKind(value) }}
-              />
-              <div className="flex items-center gap-2 shrink-0">
-                <DropdownSelect<string>
-                  value={sort}
-                  options={sortOptions}
-                  onChange={setSort}
-                  title="文件排序方式"
-                  size="md"
-                  buttonClassName="h-9"
-                />
+          <nav aria-label="课程路径" className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto text-xs select-none">
+            <button
+              type="button"
+              className={`shrink-0 rounded-md px-2 py-1 transition-colors hover:bg-surface-2 cursor-pointer ${
+                !targetCourseForBar ? 'font-semibold text-text-1' : 'text-text-2'
+              }`}
+              onClick={() => onNavigate({ level: 'root' })}
+            >
+              全部课程
+            </button>
+            {targetCourseForBar && (
+              <span className="flex min-w-0 shrink-0 items-center gap-0.5">
+                <span className="text-text-4">›</span>
                 <button
                   type="button"
-                  onClick={() => setDescending(value => !value)}
-                  title={descending ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3 text-xs font-medium text-text-2 shadow-2xs transition-all hover:border-bd-strong hover:bg-surface-1 hover:text-text-1 cursor-pointer select-none"
+                  className={`max-w-44 truncate rounded-md px-2 py-1 transition-colors hover:bg-surface-2 cursor-pointer ${
+                    !targetCategoryForBar || (viewMode !== 'column' && navState.level !== 'category')
+                      ? 'font-semibold text-text-1'
+                      : 'text-text-2'
+                  }`}
+                  title={targetCourseForBar.name}
+                  onClick={() => onNavigate({ level: 'course', courseId: targetCourseForBar.id })}
                 >
-                  <span>{descending ? '降序 ↓' : '升序 ↑'}</span>
+                  {targetCourseForBar.name}
                 </button>
-              </div>
-            </div>
-          )}
+              </span>
+            )}
+            {targetCategoryForBar && (viewMode === 'column' || navState.level === 'category') && (
+              <span className="flex min-w-0 shrink-0 items-center gap-0.5">
+                <span className="text-text-4">›</span>
+                <button
+                  type="button"
+                  className="max-w-44 truncate rounded-md px-2 py-1 font-semibold text-text-1 transition-colors hover:bg-surface-2 cursor-default"
+                  title={targetCategoryForBar.name}
+                >
+                  {targetCategoryForBar.name}
+                </button>
+              </span>
+            )}
+          </nav>
+
+          {toolbarLeading && <div className="shrink-0">{toolbarLeading}</div>}
         </div>
-      )}
+
+        {/* 右侧：状态提示 + 下载控制 + 视图切换 + 「⋯」更多菜单 */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {toolbarStatus}
+          {toolbarControls}
+          {onViewModeChange && (
+            <NetdiskViewModeSwitch mode={viewMode} onChange={onViewModeChange} />
+          )}
+
+          <div ref={toolbarMoreRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setToolbarMoreOpen(v => !v)}
+              aria-label="更多操作"
+              aria-haspopup="menu"
+              aria-expanded={toolbarMoreOpen}
+              title="排序、筛选与更多操作"
+              className={`relative inline-flex h-8 w-8 items-center justify-center rounded-lg border text-sm font-semibold transition-colors cursor-pointer select-none ${
+                toolbarMoreOpen
+                  ? 'border-accent/40 bg-accent/10 text-accent'
+                  : 'border-bd bg-surface-2 text-text-2 hover:border-bd-strong hover:bg-surface-1 hover:text-text-1'
+              }`}
+            >
+              ⋯
+              {hasMoreActive && (
+                <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+              )}
+            </button>
+            {toolbarMoreOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-bd bg-surface-1/98 p-1.5 shadow-xl backdrop-blur-xl animate-fadeIn text-xs"
+              >
+                <div className="px-2 py-1 text-2xs font-medium text-text-4">排序方式</div>
+                {sortOptions.map(opt => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={sort === opt.value}
+                    onClick={() => setSort(opt.value)}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-text-1 transition-colors hover:bg-surface-2 cursor-pointer"
+                  >
+                    <span>{opt.label}</span>
+                    {sort === opt.value && <span className="text-accent font-semibold">✓</span>}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => setDescending(v => !v)}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-text-2 transition-colors hover:bg-surface-2 hover:text-text-1 cursor-pointer"
+                >
+                  <span>排序方向</span>
+                  <span className="font-medium text-text-1">{descending ? '降序 ↓' : '升序 ↑'}</span>
+                </button>
+
+                <div className="my-1 border-t border-bd" />
+                <div className="flex items-center justify-between px-2 py-1 text-2xs font-medium text-text-4">
+                  <span>文件类型</span>
+                  {kind !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        filterChanged()
+                        setKind('all')
+                      }}
+                      className="text-accent hover:underline cursor-pointer"
+                    >
+                      重置
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1 px-1 pb-1">
+                  {fileKindOptions.map(opt => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={kind === opt.value}
+                      onClick={() => {
+                        filterChanged()
+                        setKind(opt.value)
+                      }}
+                      className={`rounded-md px-2 py-1 text-left transition-colors cursor-pointer ${
+                        kind === opt.value
+                          ? 'bg-accent/12 font-semibold text-accent'
+                          : 'text-text-2 hover:bg-surface-2 hover:text-text-1'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {moreMenuExtra && (
+                  <>
+                    <div className="my-1 border-t border-bd" />
+                    {moreMenuExtra(() => setToolbarMoreOpen(false))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </Toolbar>
 
       {/* 核心视图区域：依据 viewMode 呈现（带平滑渐入微缩放过渡动效，12px 适度呼吸微留白） */}
       <div className="min-h-0 min-w-0 flex-1 overflow-hidden p-3">
         <div key={viewMode} className="h-full w-full animate-fadeIn">
-          {viewMode === 'column' ? (
+          {courses.length === 0 ? (
+            <div className="h-full w-full">{emptySearchPlaceholder ?? emptyPlaceholder}</div>
+          ) : viewMode === 'column' ? (
             <ColumnView
               courses={courses}
               activeCourse={columnActiveCourse}
@@ -505,35 +692,6 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
               onTogglePptPdf={onTogglePptPdf}
               hasSelection={selectedStats.totalItems > 0}
               downloadMode={currentDownloadMode}
-              fileFilterBar={
-                columnActiveCategory && columnActiveCategory.items.length > 0 ? (
-                  <div className="flex flex-col gap-1.5">
-                    <DirectoryFilter
-                      query={query}
-                      kind={kind}
-                      onQuery={value => { filterChanged(); setQuery(value) }}
-                      onKind={value => { filterChanged(); setKind(value) }}
-                    />
-                    <div className="flex items-center justify-between gap-1.5">
-                      <DropdownSelect<string>
-                        value={sort}
-                        options={sortOptions}
-                        onChange={setSort}
-                        title="文件排序方式"
-                        size="sm"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setDescending(value => !value)}
-                        title={descending ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'}
-                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-bd bg-surface-2 px-2 text-2xs font-medium text-text-2 shadow-2xs transition-all hover:border-bd-strong hover:bg-surface-1 hover:text-text-1 cursor-pointer select-none"
-                      >
-                        <span>{descending ? '降序 ↓' : '升序 ↑'}</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : undefined
-              }
             />
           ) : viewMode === 'list' ? (
             <ListView

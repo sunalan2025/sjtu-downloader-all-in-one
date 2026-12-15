@@ -312,7 +312,7 @@ export function NetworkSection() {
                     setConcurrency(Math.max(1, Math.min(16, val)))
                   }
                 }}
-                className="w-8 border-none bg-transparent text-center font-mono text-sm font-bold text-accent outline-none focus:ring-0"
+                className="w-8 !border-0 !bg-transparent !shadow-none !rounded-none !px-0 text-center font-mono text-sm font-bold text-accent outline-none focus:ring-0"
                 title="直接键入 1~16 并发数"
               />
               <span className="text-2xs text-text-3 select-none">并发</span>
@@ -424,7 +424,7 @@ export function NetworkSection() {
                 </span>
               </div>
               <div className="text-xs text-text-3 leading-relaxed">
-                将下载与云盘上传委托给你的校内主机（寝室 Linux、实验室服务器）执行，享受校园网高速内网通道，也可解决校外/VPN 下载旁听视频受限问题
+                将下载与云盘转存委托给你的校内主机（寝室 Linux、实验室服务器）执行，享受校园网高速内网通道，也可解决校外/VPN 下载旁听视频受限问题
               </div>
             </div>
             <button
@@ -610,7 +610,7 @@ export function NetworkSection() {
                       </span>
                     </div>
                     <p className="mt-1 text-2xs text-text-3 leading-relaxed">
-                      免本机流量，由校内主机下载后直接上传备份至你的交大云盘
+                      免本机流量，由校内主机下载后直接转存备份到你的交大云盘
                     </p>
                   </button>
 
@@ -933,7 +933,7 @@ export function NetworkSection() {
                 <p>
                   {devWorkerInfo?.isDev
                     ? '当前处于开发模式，主进程已在后台为您自动托管并启动了测试节点。直接点击上方的「测试服务连接」即可秒连验证。'
-                    : '未配置校内节点时，云盘上传与双备份默认经本机网络中转。若在校外使用 VPN 仍遇到旁听视频无法拉流，可通过上方 SSH 一键在寝室或实验室主机拉起加速节点。'}
+                    : '未配置校内节点时，云盘转存与双备份默认经本机网络中转。若在校外使用 VPN 仍遇到旁听视频无法拉流，可通过上方 SSH 一键在寝室或实验室主机拉起加速节点。'}
                 </p>
               </div>
             </div>

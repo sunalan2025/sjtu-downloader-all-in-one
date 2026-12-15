@@ -77,47 +77,154 @@ export function getParentDirDisplay(fullPath?: string): string {
   return trimmed.slice(0, lastSep)
 }
 
-/** 根据自定义模板格式化落盘路径 */
+/** 将路径字符串按 '/' 或 '\' 分拆为安全分段（保留多级子目录并逐段消毒，剔除空段及 '.' / '..'） */
+export function sanitizePathSegments(raw?: string | null): string[] {
+  if (!raw || typeof raw !== 'string') return []
+  return raw
+    .split(/[\\/]+/)
+    .map(seg => seg.trim())
+    .filter(seg => seg.length > 0 && seg !== '.' && seg !== '..')
+    .map(sanitizeFsName)
+}
+
+/** 路径模板占位符类型 */
+export interface ArchiveTemplateVars {
+  term?: string
+  course?: string
+  category?: string
+  subDir?: string
+  platform?: string
+  teacher?: string
+  fileName: string
+  title?: string
+  ext?: string
+}
+
+/** 根据自定义模板格式化落盘/云盘相对路径（单一事实来源） */
 export function formatPathFromTemplate(
   template: string,
-  vars: {
-    term?: string
-    course?: string
-    category?: string
-    teacher?: string
-    fileName: string
-    title?: string
-    ext?: string
-  }
+  vars: ArchiveTemplateVars
 ): string {
   const tpl = template.trim() || DEFAULT_NAMING_TEMPLATE
   const lastDot = vars.fileName.lastIndexOf('.')
   const derivedExt = lastDot > 0 ? vars.fileName.slice(lastDot + 1) : ''
   const derivedTitle = lastDot > 0 ? vars.fileName.slice(0, lastDot) : vars.fileName
 
-  const map: Record<string, string> = {
+  const cleanSubDirs = sanitizePathSegments(vars.subDir)
+  const cleanCategory = sanitizePathSegments(vars.category)
+  const combinedCategory = [...cleanCategory, ...cleanSubDirs].join('/')
+
+  const multiSegKeys: Record<string, string> = {
+    category: combinedCategory
+  }
+  const singleSegMap: Record<string, string> = {
     term: vars.term ? sanitizeFsName(vars.term) : '',
     course: vars.course ? sanitizeFsName(vars.course) : '未命名课程',
-    category: vars.category ? sanitizeFsName(vars.category) : '',
+    platform: vars.platform ? sanitizeFsName(vars.platform) : '',
     teacher: vars.teacher ? sanitizeFsName(vars.teacher) : '',
     fileName: sanitizeFsName(vars.fileName),
     title: sanitizeFsName(vars.title ?? derivedTitle),
     ext: sanitizeFsName(vars.ext ?? derivedExt)
   }
 
-  const parts = tpl
-    .split('/')
-    .map(seg => {
-      let s = seg
-      for (const [k, v] of Object.entries(map)) {
-        s = s.replace(new RegExp(`\\{${k}\\}`, 'gi'), v)
-      }
-      s = s.trim()
-      return s ? sanitizeFsName(s) : ''
-    })
-    .filter(Boolean)
+  const outSegments: string[] = []
+  for (const rawSeg of tpl.split('/')) {
+    const trimmedSeg = rawSeg.trim()
+    if (!trimmedSeg) continue
+    if (/^\{category\}$/i.test(trimmedSeg)) {
+      if (multiSegKeys.category) outSegments.push(...multiSegKeys.category.split('/').filter(Boolean))
+      continue
+    }
+    let s = rawSeg
+    for (const [k, v] of Object.entries({ ...singleSegMap, category: combinedCategory.replace(/\//g, '_') })) {
+      s = s.replace(new RegExp(`\\{${k}\\}`, 'gi'), v)
+    }
+    s = s.trim()
+    if (s) outSegments.push(sanitizeFsName(s))
+  }
 
-  return parts.join('/')
+  if (!/\{fileName\}|\{title\}/i.test(tpl) && vars.fileName) {
+    outSegments.push(sanitizeFsName(vars.fileName))
+  }
+
+  return outSegments.join('/')
+}
+
+/** 根据归档模板解析出目录分段（不含文件名，供本地 join(base, ...segs) 与云盘 buildCloudRemoteSegments 共用） */
+export function resolveArchiveFolderSegments(
+  template: string | undefined,
+  vars: Omit<ArchiveTemplateVars, 'fileName'>
+): string[] {
+  const formatted = formatPathFromTemplate(template || DEFAULT_NAMING_TEMPLATE, {
+    ...vars,
+    fileName: '__item__'
+  })
+  const segs = formatted.split('/').filter(Boolean)
+  return segs.length > 1 ? segs.slice(0, -1) : []
+}
+
+/** 根据任务 source 推导平台展示名 */
+export function inferPlatformLabel(source?: string): string {
+  if (!source) return ''
+  if (source.startsWith('canvas')) return 'Canvas课程'
+  if (source === 'cnmooc') return '好大学在线'
+  if (source === 'v.sjtu' || source === 'vsjtu') return '旁听课程'
+  return ''
+}
+
+/** 将新版结构化 spec 或旧版拼接了路径的 spec 统一归一化为模板字段 */
+export function resolveSpecArchiveVars(spec: {
+  courseName: string
+  term?: string
+  fileName: string
+  category?: string
+  subDir?: string
+  platform?: string
+  teacher?: string
+  source?: string
+}): ArchiveTemplateVars {
+  const platform = spec.platform ?? inferPlatformLabel(spec.source)
+  let term = spec.term?.trim() || ''
+  let course = spec.courseName.trim()
+  let category = spec.category?.trim() || ''
+  let subDir = spec.subDir?.trim() || ''
+
+  // 兼容旧版 Canvas 编码："Canvas课程/{term}/{course}/files/{rel}" 或 "Canvas课程/{term}/{course}/videos/课堂视频"
+  if (course.startsWith('Canvas课程/')) {
+    const rest = course.slice('Canvas课程/'.length).split('/').filter(Boolean)
+    if (rest.length > 0 && !term && /^\d{4}-\d{4}/.test(rest[0])) {
+      term = rest.shift() || ''
+    }
+    const filesIdx = rest.indexOf('files')
+    const videosIdx = rest.indexOf('videos')
+    if (filesIdx >= 0) {
+      course = rest.slice(0, filesIdx).join('-') || rest[0] || course
+      if (!category || category === 'files') category = '课件资料'
+      if (!subDir) subDir = rest.slice(filesIdx + 1).join('/')
+    } else if (videosIdx >= 0) {
+      course = rest.slice(0, videosIdx).join('-') || rest[0] || course
+      if (!category || category === 'videos') category = '课堂视频'
+    } else if (rest.length > 0) {
+      course = rest.join('-')
+    }
+  } else if (spec.source === 'cnmooc' && course.includes('/') && !category) {
+    const parts = course.split('/').filter(Boolean)
+    course = parts[0] || course
+    category = parts.slice(1).join('/')
+  } else {
+    if (category === 'files') category = '课件资料'
+    else if (category === 'videos') category = '课堂视频'
+  }
+
+  return {
+    term,
+    course: course || '未命名课程',
+    category,
+    subDir,
+    platform,
+    teacher: spec.teacher?.trim() || '',
+    fileName: spec.fileName
+  }
 }
 
 /** 基于令牌桶的全局带宽限速器 */
@@ -283,20 +390,52 @@ export const CLOUD_DEST_PRESETS = [
 ] as const
 
 /**
- * 格式化交大云盘目标保存路径的面包屑预览。
- * 格式：交大云盘 > [用户设定目录] > [学期] > [课程] > ...
- * 当 root 为 '/' 或空时直接省略第一级自定义目录；其他以 '/' 开头的非根目录去除首尾斜杠清晰分段展示。
+ * 格式化交大云盘顶层保存目录的面包屑预览（仅反映所选根路径本身）。
  */
-export function formatCloudBreadcrumb(
-  root: string,
-  sampleTerm = '2026-2027学年第1学期',
-  sampleCourse = '软件工程'
-): string {
-  const cleaned = (root || '').trim().replace(/^\/+/, '').replace(/\/+$/, '')
-  if (!cleaned) {
-    return `交大云盘 > ${sampleTerm} > ${sampleCourse} > ...`
+export function formatCloudBreadcrumb(root: string): string {
+  const segments = sanitizePathSegments(root)
+  if (segments.length === 0) {
+    return '交大云盘 (根目录)'
   }
-  return `交大云盘 > ${cleaned} > ${sampleTerm} > ${sampleCourse} > ...`
+  return `交大云盘 > ${segments.join(' > ')}`
+}
+
+/** 预览示例默认参数（本机与云盘预览共享同一示例课程，直观对比完整路径） */
+export const ARCHIVE_PREVIEW_SAMPLE = {
+  term: '2026-2027学年第1学期',
+  course: '程序设计思想与方法',
+  category: '课件资料',
+  platform: 'Canvas课程',
+  teacher: '张老师',
+  fileName: '第1章_程序设计导论.pdf'
+} as const
+
+/** 格式化设置页云盘完整归档路径预览（根路径 + 归档模板） */
+export function formatCloudArchivePreview(
+  cloudDestRoot: string,
+  namingTemplate: string,
+  sample: ArchiveTemplateVars = ARCHIVE_PREVIEW_SAMPLE
+): string {
+  const rootSegs = sanitizePathSegments(cloudDestRoot)
+  const relSegs = formatPathFromTemplate(namingTemplate || DEFAULT_NAMING_TEMPLATE, sample)
+    .split('/')
+    .filter(Boolean)
+  return ['交大云盘', ...rootSegs, ...relSegs].join(' > ')
+}
+
+/** 格式化设置页本地完整归档路径预览（本地保存目录 + 归档模板） */
+export function formatLocalArchivePreview(
+  localDestRoot: string,
+  namingTemplate: string,
+  sample: ArchiveTemplateVars = ARCHIVE_PREVIEW_SAMPLE
+): string {
+  const base = (localDestRoot || '系统下载目录/SJTU课程').trim().replace(/[\\/]+$/, '')
+  const sep = base.includes('\\') ? '\\' : '/'
+  const rel = formatPathFromTemplate(namingTemplate || DEFAULT_NAMING_TEMPLATE, sample)
+    .split('/')
+    .filter(Boolean)
+    .join(sep)
+  return `${base}${sep}${rel}`
 }
 
 /**
@@ -456,15 +595,15 @@ export function cleanParenthesesInTitle(title: string): string {
 }
 
 export interface DownloadActionLabels {
-  /** 动作动词：'下载' | '上传' | '备份' */
+  /** 动作动词：'下载' | '转存' | '备份' */
   verb: string
-  /** 快捷动作标签：'下载' | '上传' | '备份' */
+  /** 快捷动作标签：'下载' | '转存' | '备份' */
   quickActionText: string
-  /** 悬浮岛主执行文案前缀：'立即下载' | '立即上传' | '下载并备份至云盘' */
+  /** 悬浮岛主执行文案前缀：'立即下载' | '转存到云盘' | '下载并备份至云盘' */
   ctaPrefix: string
-  /** 详情面板单项主执行文案：'⬇ 立即下载此文件' | '☁️ 立即上传此文件' | '☁️⬇ 下载并备份此文件' */
+  /** 详情面板单项主执行文案：'⬇ 立即下载此文件' | '☁️ 转存到云盘' | '☁️⬇ 下载并备份此文件' */
   detailActionText: string
-  /** 传输进行中文案：'下载进行中…' | '上传进行中…' | '下载与备份中…' */
+  /** 传输进行中文案：'下载进行中…' | '转存进行中…' | '下载与备份中…' */
   inProgressText: string
   /** Toast 成功反馈文案生成器 */
   toastMessage: (name: string) => string
@@ -483,13 +622,13 @@ export function getDownloadActionLabels(mode?: DownloadMode): DownloadActionLabe
 
   if (currentMode === 'cloud') {
     return {
-      verb: '上传',
-      quickActionText: '上传',
-      ctaPrefix: '立即上传',
-      detailActionText: '☁️ 立即上传此文件',
-      inProgressText: '上传进行中…',
-      toastMessage: (name: string) => `已开始上传 "${name}" 至交大云盘`,
-      toastPromptMessage: (name: string) => `已勾选 "${name}"，点击「立即上传」开始传输`,
+      verb: '转存',
+      quickActionText: '转存',
+      ctaPrefix: '转存到云盘',
+      detailActionText: '☁️ 转存到云盘',
+      inProgressText: '转存进行中…',
+      toastMessage: (name: string) => `已开始将 "${name}" 转存到云盘`,
+      toastPromptMessage: (name: string) => `已勾选 "${name}"，点击「转存到云盘」开始传输`,
       iconType: 'upload'
     }
   }
@@ -596,9 +735,9 @@ export function inferTransferCapabilities(input: {
 
   const kindLabel =
     kind === 'manual-upload'
-      ? '云盘上传'
+      ? '本机上传'
       : kind === 'cloud-stream'
-        ? '云盘备份'
+        ? '云盘转存'
         : kind === 'worker-relay'
           ? '校内节点'
           : '课程下载'
@@ -613,6 +752,32 @@ export function inferTransferCapabilities(input: {
           : '安全重新传输'
 
   return { kind, kindLabel, canPause, resumeMode, resumeLabel }
+}
+
+/** 精简课程展示名：剥离末尾教师姓名后缀并在文件名已含课程前缀时去重，避免卡片信息臃肿 */
+export function simplifyCourseName(courseName?: string, fileName?: string): string | undefined {
+  if (!courseName) return undefined
+  let simplified = courseName.trim()
+  if (!simplified) return undefined
+  if (simplified === '交大云盘上传') return '交大云盘'
+
+  // 剥离 `课程名-教师1/教师2` 或 `课程名-未署名` 后缀（保留括号课程编号如 `(1)` 或 `（A类）`）
+  const dashIdx = simplified.lastIndexOf('-')
+  if (dashIdx > 0) {
+    const suffix = simplified.slice(dashIdx + 1).trim()
+    // 排除课程编号常见格式（如 `CS-101` / `1`）
+    if (suffix && !/^\d+$/.test(suffix) && !/^[A-Za-z0-9]+$/.test(suffix)) {
+      simplified = simplified.slice(0, dashIdx).trim()
+    }
+  }
+
+  if (fileName) {
+    const cleanFile = fileName.trim()
+    if (cleanFile.startsWith(simplified + ' · ') || cleanFile.startsWith(simplified + ' - ') || cleanFile === simplified) {
+      return undefined
+    }
+  }
+  return simplified || undefined
 }
 
 export interface SharedWorkerProfile {
@@ -734,4 +899,42 @@ export function isAuthSessionError(message?: string | null): boolean {
     text.includes('授权失效') ||
     text.includes('授权已过期')
   )
+}
+
+/** 格式化毫秒时间戳为 mm:ss 或 HH:mm:ss */
+export function formatTimelineMs(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(Number.isFinite(ms) ? ms : 0))
+  const hours = Math.floor(safeMs / 3_600_000)
+  const mins = Math.floor((safeMs % 3_600_000) / 60_000)
+  const secs = Math.floor((safeMs % 60_000) / 1000)
+  const mm = String(mins).padStart(2, '0')
+  const ss = String(secs).padStart(2, '0')
+  return hours > 0 ? `${String(hours).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
+export interface MindmapOutlineNode {
+  label: string
+  timeRanges?: Array<{ start: number; end: number }>
+  children?: MindmapOutlineNode[] | null
+}
+
+/** 将递归思维导图树编译为 Markdown 列表大纲 */
+export function formatMindmapOutlineMarkdown(nodes: MindmapOutlineNode[], depth = 0): string {
+  if (!Array.isArray(nodes) || nodes.length === 0) return ''
+  const lines: string[] = []
+  const indent = '  '.repeat(depth)
+  for (const node of nodes) {
+    if (!node || typeof node.label !== 'string' || !node.label.trim()) continue
+    const firstRange = node.timeRanges?.[0]
+    const timeSuffix =
+      firstRange && Number.isFinite(firstRange.start) && firstRange.start > 0
+        ? ` (${formatTimelineMs(firstRange.start)})`
+        : ''
+    lines.push(`${indent}- ${node.label.trim()}${timeSuffix}`)
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      const sub = formatMindmapOutlineMarkdown(node.children, depth + 1)
+      if (sub) lines.push(sub)
+    }
+  }
+  return lines.join('\n')
 }

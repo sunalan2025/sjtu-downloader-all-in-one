@@ -3,10 +3,12 @@ import { useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/shallow'
 import { useAppStore, type Theme } from '../store/app'
 import { Segmented, type SegmentedOption } from './Segmented'
-import { formatBytes } from './DownloadUI'
+import { formatBytes, TriCheckbox } from './DownloadUI'
 import { handleWindowAction } from './WindowConfirmModal'
 import { IconCloud, IconDownload, IconLibrary, IconSettings } from './Icons'
 import type { ActiveTab, UpdateCheckResult, UpdateProgress } from '@shared/types'
+import { buildMergedTodoItems, getUrgentTodoCount } from '../pages/schedule/todo-utils'
+import { UnifiedSearchBar } from './CommandPaletteModal'
 
 /** 应用主题：直接设置 data-theme，瞬时切换（无过渡动画）。 */
 function applyTheme(theme: Theme): void {
@@ -25,11 +27,13 @@ function applyTheme(theme: Theme): void {
 export { applyTheme }
 
 const HEADER_CAPSULE_BASE_CLS =
-  'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all shadow-2xs cursor-pointer active:scale-[0.98]'
+  'group inline-flex h-8 shrink-0 items-center justify-center rounded-xl border px-2.5 text-xs font-medium transition-colors duration-150 shadow-2xs cursor-pointer active:scale-[0.98]'
 const HEADER_CAPSULE_ACTIVE_CLS =
   'bg-accent text-white border-accent shadow-glow-sm'
 const HEADER_CAPSULE_INACTIVE_CLS =
   'border-bd bg-surface-2 text-text-2 hover:bg-surface-1 hover:border-bd-strong hover:text-text-1'
+const HEADER_EXPAND_WRAP_CLS =
+  'grid grid-cols-[0fr] opacity-0 transition-[grid-template-columns,opacity,margin] duration-200 ease-out group-hover:ml-1.5 group-hover:grid-cols-[1fr] group-hover:opacity-100 group-focus-visible:ml-1.5 group-focus-visible:grid-cols-[1fr] group-focus-visible:opacity-100'
 
 /** 独立的传输状态胶囊组件：仅订阅汇总指标与实时速率，避免进度高频更新触发整条 TitleBar 重渲染 */
 function TransferStatusCapsule({
@@ -83,6 +87,8 @@ function TransferStatusCapsule({
     <button
       type="button"
       onClick={onOpenTransfer}
+      aria-label={`传输${activeCount > 0 ? `，${activeCount} 项任务进行中` : ''}`}
+      data-testid="titlebar-transfer-btn"
       className={`${HEADER_CAPSULE_BASE_CLS} ${
         activeTab === 'transfer'
           ? HEADER_CAPSULE_ACTIVE_CLS
@@ -90,27 +96,38 @@ function TransferStatusCapsule({
             ? 'border border-accent/30 bg-accent/10 text-accent hover:bg-accent/20 hover:border-accent/50'
             : HEADER_CAPSULE_INACTIVE_CLS
       }`}
-      title={`传输中心：${recoverableCount ? `${recoverableCount} 项任务待恢复 · ` : ''}${activeCount > 0 ? `${activeCount} 项任务进行中` : '查看传输队列与历史'}`}
+      title={`传输：${recoverableCount ? `${recoverableCount} 项任务待恢复 · ` : ''}${activeCount > 0 ? `${activeCount} 项任务进行中` : '查看传输队列与历史'}`}
     >
       {activeCount > 0 ? (
         <>
-          <span className="relative flex h-2 w-2">
+          <span className="relative flex h-2 w-2 shrink-0 mr-1.5">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent opacity-75" />
             <span className="relative inline-flex rounded-full h-2 w-2 bg-accent" />
           </span>
-          <IconDownload size={13} />
-          <span className="tabular-nums">
-            传输 ({activeCount} 项{speedText}
-            {overallPct > 0 ? ` · ${overallPct}%` : ''})
+          <IconDownload size={14} />
+          <span
+            className={`ml-1.5 rounded-full px-1.5 font-mono text-[10px] leading-4 tabular-nums ${
+              activeTab === 'transfer' ? 'bg-white/20 text-white' : 'bg-accent/15 text-accent'
+            }`}
+          >
+            {activeCount}
+          </span>
+          <span className={HEADER_EXPAND_WRAP_CLS}>
+            <span className="overflow-hidden whitespace-nowrap tabular-nums">
+              传输 ({activeCount} 项{speedText}
+              {overallPct > 0 ? ` · ${overallPct}%` : ''})
+            </span>
           </span>
         </>
       ) : (
         <>
-          <IconDownload size={13} />
-          <span>传输中心</span>
+          <IconDownload size={14} />
+          <span className={HEADER_EXPAND_WRAP_CLS}>
+            <span className="overflow-hidden whitespace-nowrap">传输</span>
+          </span>
           {recoverableCount > 0 && (
             <span
-              className={`rounded-full px-1.5 font-mono text-2xs ${
+              className={`ml-1.5 rounded-full px-1.5 font-mono text-[10px] leading-4 ${
                 activeTab === 'transfer' ? 'bg-white/20 text-white' : 'bg-danger text-white'
               }`}
             >
@@ -119,7 +136,7 @@ function TransferStatusCapsule({
           )}
           {doneCount > 0 && (
             <span
-              className={`rounded-full px-1.5 py-0.2 font-mono text-2xs ${
+              className={`ml-1.5 rounded-full px-1.5 font-mono text-[10px] leading-4 ${
                 activeTab === 'transfer' ? 'bg-white/20 text-white' : 'bg-surface-3 text-text-3'
               }`}
             >
@@ -145,6 +162,13 @@ export function TitleBar({
   const setActiveTab = useAppStore(s => s.setActiveTab)
   const cloudUserToken = useAppStore(s => s.cloudUserToken)
   const cloudConnStatus = useAppStore(s => s.cloudConnStatus)
+  const urgentTodoCount = useAppStore(
+    useShallow(s => {
+      if (s.stage !== 'browser') return 0
+      const merged = buildMergedTodoItems(s.scheduleEventsCache, s.manualTodos, s.todoCompletedIds)
+      return getUrgentTodoCount(merged, 48)
+    })
+  )
 
   const [recoverableCount, setRecoverableCount] = useState(0)
   const [updateCourseCount, setUpdateCourseCount] = useState(0)
@@ -161,17 +185,17 @@ export function TitleBar({
 
   // 课程与学业日程内容源，与全局系统传输中心/设置严格解耦
   const tabOptions: SegmentedOption<string>[] = [
-    { key: 'canvas', label: 'Canvas 课程' },
-    { key: 'audited', label: '旁听课程' },
-    { key: 'cnmooc', label: '好大学在线' },
-    { key: 'schedule', label: '课表与日程' }
+    { key: 'canvas', label: 'Canvas' },
+    { key: 'audited', label: '旁听' },
+    { key: 'cnmooc', label: 'CNMOOC' },
+    { key: 'schedule', label: urgentTodoCount > 0 ? `日程 (${urgentTodoCount})` : '日程' }
   ]
 
   const isDetailView = activeTab === 'settings' || activeTab === 'transfer' || activeTab === 'cloudpan' || activeTab === 'library'
 
   return (
     <div
-      className={`drag-region flex h-14 select-none items-center border-b border-bd bg-surface-3 text-sm text-text-2 ${
+      className={`drag-region relative z-40 flex h-14 select-none items-center border-b border-bd bg-surface-3 text-sm text-text-2 ${
         isMac ? 'pl-[80px] pr-4' : 'pl-4 pr-0'
       }`}
     >
@@ -199,17 +223,17 @@ export function TitleBar({
               ) : activeTab === 'transfer' ? (
                 <>
                   <IconDownload size={13} />
-                  <span>传输中心</span>
+                  <span>传输</span>
                 </>
               ) : activeTab === 'cloudpan' ? (
                 <>
                   <IconCloud size={13} />
-                  <span>交大云盘</span>
+                  <span>云盘</span>
                 </>
               ) : (
                 <>
                   <IconSettings size={13} />
-                  <span>全局设置</span>
+                  <span>设置</span>
                 </>
               )}
             </span>
@@ -229,25 +253,32 @@ export function TitleBar({
         )
       )}
 
-      <div className="flex-1" />
-      
+      {stage === 'browser' ? (
+        <UnifiedSearchBar />
+      ) : (
+        <div className="flex-1" />
+      )}
+
       {stage === 'browser' && (
-        <div className={`no-drag flex items-center gap-3 ${!isMac ? 'mr-3' : ''}`}>
-          {/* 资源库快速入口胶囊 */}
+        <div className={`no-drag flex items-center gap-2 shrink-0 ${!isMac ? 'mr-1.5' : ''}`}>
+          {/* 资源库快速入口（默认图标，悬停动画展开文字） */}
           <button
             type="button"
             aria-label={`资源库${updateCourseCount ? `，${updateCourseCount} 门收藏课程有待下载更新` : ''}`}
-            title={activeTab === 'library' ? '点击返回课程列表' : '收藏课程与待下载更新'}
+            data-testid="titlebar-library-btn"
+            title={activeTab === 'library' ? '点击返回课程列表' : '资源库：收藏课程与待下载更新'}
             onClick={() => setActiveTab(activeTab === 'library' ? lastCourseTab || 'canvas' : 'library')}
             className={`${HEADER_CAPSULE_BASE_CLS} ${
               activeTab === 'library' ? HEADER_CAPSULE_ACTIVE_CLS : HEADER_CAPSULE_INACTIVE_CLS
             }`}
           >
-            <IconLibrary size={13} />
-            <span>资源库</span>
+            <IconLibrary size={14} />
+            <span className={HEADER_EXPAND_WRAP_CLS}>
+              <span className="overflow-hidden whitespace-nowrap">资源库</span>
+            </span>
             {updateCourseCount > 0 && (
               <span
-                className={`rounded-full px-1.5 font-mono text-2xs ${
+                className={`ml-1.5 rounded-full px-1.5 font-mono text-[10px] leading-4 ${
                   activeTab === 'library' ? 'bg-white/20 text-white' : 'bg-accent/15 text-accent'
                 }`}
               >
@@ -256,9 +287,11 @@ export function TitleBar({
             )}
           </button>
 
-          {/* 交大云盘快速入口胶囊 */}
+          {/* 交大云盘快速入口（默认图标+状态点，悬停动画展开文字） */}
           <button
             type="button"
+            aria-label={cloudConnStatus === 'connecting' ? '云盘连接中' : '云盘'}
+            data-testid="titlebar-cloudpan-btn"
             onClick={() => {
               if (!cloudUserToken) {
                 setActiveTab('settings')
@@ -285,28 +318,35 @@ export function TitleBar({
           >
             {cloudConnStatus === 'connecting' ? (
               <>
-                <span className="relative flex h-2 w-2">
+                <span className="relative flex h-2 w-2 shrink-0 mr-1.5">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-info opacity-75" />
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-info" />
                 </span>
-                <span>云盘连接中...</span>
+                <IconCloud size={14} />
+                <span className={HEADER_EXPAND_WRAP_CLS}>
+                  <span className="overflow-hidden whitespace-nowrap">云盘连接中...</span>
+                </span>
               </>
             ) : cloudUserToken ? (
               <>
-                <span className="inline-block h-2 w-2 rounded-full bg-success" />
-                <IconCloud size={13} />
-                <span>交大云盘</span>
+                <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-success mr-1.5" />
+                <IconCloud size={14} />
+                <span className={HEADER_EXPAND_WRAP_CLS}>
+                  <span className="overflow-hidden whitespace-nowrap">云盘</span>
+                </span>
               </>
             ) : (
               <>
-                <span className="inline-block h-2 w-2 rounded-full bg-surface-4" />
-                <IconCloud size={13} />
-                <span>连接云盘</span>
+                <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-surface-4 mr-1.5" />
+                <IconCloud size={14} />
+                <span className={HEADER_EXPAND_WRAP_CLS}>
+                  <span className="overflow-hidden whitespace-nowrap">云盘</span>
+                </span>
               </>
             )}
           </button>
 
-          {/* 全局传输看板胶囊入口（独立子组件隔离高频重渲染） */}
+          {/* 全局传输看板（默认图标+状态角标，悬停动画展开文字） */}
           <TransferStatusCapsule
             activeTab={activeTab}
             recoverableCount={recoverableCount}
@@ -315,19 +355,21 @@ export function TitleBar({
 
           <UpdateBadge />
 
+          {/* 全局设置（默认图标，悬停动画展开文字） */}
           <button
             type="button"
+            aria-label="设置"
+            data-testid="titlebar-settings-btn"
             onClick={onOpenSettings}
             className={`${HEADER_CAPSULE_BASE_CLS} ${
               activeTab === 'settings' ? HEADER_CAPSULE_ACTIVE_CLS : HEADER_CAPSULE_INACTIVE_CLS
             }`}
             title={activeTab === 'settings' ? '点击返回课程列表' : '全局设置与偏好'}
           >
-            <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0 2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-            <span>设置</span>
+            <IconSettings size={14} />
+            <span className={HEADER_EXPAND_WRAP_CLS}>
+              <span className="overflow-hidden whitespace-nowrap">设置</span>
+            </span>
           </button>
         </div>
       )}
@@ -353,16 +395,17 @@ function WindowsCaptionButtons() {
   }, [])
 
   return (
-    <div className="no-drag flex h-full items-stretch self-stretch">
+    <div className="no-drag mr-2.5 flex items-center gap-1" role="group" aria-label="窗口控制">
       {/* 最小化 */}
       <button
         type="button"
         title="最小化"
+        aria-label="最小化"
         onClick={() => void handleWindowAction('minimize')}
-        className="flex w-12 items-center justify-center text-text-3 hover:bg-surface-2 hover:text-text-1 active:bg-surface-4 transition-colors cursor-pointer"
+        className="flex h-8 w-9 items-center justify-center rounded-lg text-text-3 transition-all hover:bg-surface-2 hover:text-text-1 active:scale-95 active:bg-surface-4 cursor-pointer"
       >
-        <svg width="10" height="10" viewBox="0 0 10 10">
-          <path d="M1 5.5h8" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+          <path d="M2.5 6h7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
         </svg>
       </button>
 
@@ -370,17 +413,18 @@ function WindowsCaptionButtons() {
       <button
         type="button"
         title={maximized ? '向下还原' : '最大化'}
+        aria-label={maximized ? '向下还原' : '最大化'}
         onClick={() => void window.api.window.toggleMaximize()}
-        className="flex w-12 items-center justify-center text-text-3 hover:bg-surface-2 hover:text-text-1 active:bg-surface-4 transition-colors cursor-pointer"
+        className="flex h-8 w-9 items-center justify-center rounded-lg text-text-3 transition-all hover:bg-surface-2 hover:text-text-1 active:scale-95 active:bg-surface-4 cursor-pointer"
       >
         {maximized ? (
-          <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1">
-            <path d="M3 2.5V1.5H8.5V7H7.5" />
-            <rect x="1.5" y="3" width="6" height="6" />
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="2" y="3.5" width="6.5" height="6.5" rx="1.4" />
+            <path d="M4 3.5V2.8A1.3 1.3 0 0 1 5.3 1.5h3.9A1.3 1.3 0 0 1 10.5 2.8v3.9A1.3 1.3 0 0 1 9.2 8H8.5" />
           </svg>
         ) : (
-          <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1">
-            <rect x="1.5" y="1.5" width="7" height="7" />
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="2.25" y="2.25" width="7.5" height="7.5" rx="1.6" />
           </svg>
         )}
       </button>
@@ -389,12 +433,12 @@ function WindowsCaptionButtons() {
       <button
         type="button"
         title="关闭"
+        aria-label="关闭"
         onClick={() => void handleWindowAction('close')}
-        className="flex w-12 items-center justify-center text-text-3 hover:bg-[#E81123] hover:text-white active:bg-[#C42B1C] transition-colors cursor-pointer"
+        className="flex h-8 w-9 items-center justify-center rounded-lg text-text-3 transition-all hover:bg-rose-500 hover:text-white active:scale-95 active:bg-rose-600 cursor-pointer"
       >
-        <svg width="10" height="10" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round">
-          <line x1="2" y1="2" x2="8" y2="8" />
-          <line x1="8" y1="2" x2="2" y2="8" />
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+          <path d="M3 3l6 6M9 3l-6 6" />
         </svg>
       </button>
     </div>
@@ -521,7 +565,7 @@ function UpdateBadge() {
                 {hasAsset ? '立即安装' : '当前平台暂不支持自动更新'}
               </button>
               {hasAsset && (
-                <label className="mt-2 flex items-center gap-1.5 text-2xs text-text-3">
+                <label className="mt-2 flex items-center gap-2 text-2xs text-text-3 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={autoDownloadUpdate}
@@ -529,9 +573,10 @@ function UpdateBadge() {
                       setAutoDownloadUpdate(e.target.checked)
                       if (e.target.checked) startDownload()
                     }}
-                    className="accent-accent"
+                    className="sr-only"
                   />
-                  以后检测到新版自动下载
+                  <TriCheckbox state={autoDownloadUpdate ? 'all' : 'none'} />
+                  <span>以后检测到新版自动下载</span>
                 </label>
               )}
               <button

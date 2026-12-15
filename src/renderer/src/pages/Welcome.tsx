@@ -35,7 +35,7 @@ export function Welcome() {
     {
       id: 'canvas',
       targetTab: 'canvas',
-      title: 'Canvas 教学平台',
+      title: 'Canvas',
       desc: '课程课件资料、大纲附件、课堂视频与讲义 PDF',
       icon: (
         <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -48,8 +48,8 @@ export function Welcome() {
     {
       id: 'lecture',
       targetTab: 'audited',
-      title: '旁听课程',
-      desc: '旁听课程回放、教师与 PPT 双视角高清视频流',
+      title: '旁听',
+      desc: '课堂回放、教师与 PPT 双视角高清视频流',
       icon: (
         <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <rect x="2" y="4" width="20" height="16" rx="3" />
@@ -60,7 +60,7 @@ export function Welcome() {
     {
       id: 'cnmooc',
       targetTab: 'cnmooc',
-      title: '好大学在线',
+      title: 'CNMOOC',
       desc: '在线慕课课程、章节视频与配套课件文档一键同步',
       icon: (
         <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -73,7 +73,7 @@ export function Welcome() {
     {
       id: 'cloudpan',
       targetTab: 'transfer',
-      title: '交大云盘备份',
+      title: '云盘',
       desc: '单点登录高速分片直传，一份带宽本地与云端双备份',
       icon: (
         <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -182,7 +182,7 @@ export function Welcome() {
           </div>
 
           <div className="mt-7 md:mt-8 border-t border-bd pt-4 text-xs text-text-4">
-            登录后可在顶栏随时切换课程来源、查看传输中心或在「⚙️ 设置」中配置存储与并发。
+            登录后可在顶栏随时切换频道、查看传输或在「设置」中配置存储与并发。
           </div>
         </div>
       </main>

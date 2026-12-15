@@ -92,8 +92,11 @@ if (typeof setInterval === 'function') {
 }
 
 function sanitizeLog(val, maxLen = 120) {
-  if (typeof val !== 'string') return ''
-  return val.replace(/[\r\n\x00-\x1f\x7f-\x9f]/g, '_').slice(0, maxLen)
+  if (val === null || val === undefined) return ''
+  return String(val)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '_')
+    .slice(0, maxLen)
 }
 
 function expandHomeDir(p) {
@@ -669,7 +672,8 @@ async function executeTaskAsync(task, payload) {
         task.speed = 0
         const safeTaskId = sanitizeLog(task.taskId, 64)
         const safePath = sanitizeLog(task.resolvedPath, 128)
-        console.log(`[worker] PPT 任务 ${safeTaskId} (${payload.slices.length} 讲切片) 已成功${isPdf ? '编译为 PDF 并' : ''}保存至: ${safePath} (${receivedBytes} bytes)`)
+        const sliceCount = Number(payload.slices.length) || 0
+        console.log(`[worker] PPT 任务 ${safeTaskId} (${sliceCount} 讲切片) 已成功${isPdf ? '编译为 PDF 并' : ''}保存至: ${safePath} (${Number(receivedBytes) || 0} bytes)`)
       } else if (payload.url) {
         // 单文件直下落地（经由安全白名单守卫，防止重定向至私网 SSRF）
         const response = await safeWorkerFetch(payload.url, {
@@ -986,39 +990,122 @@ const server = http.createServer(async (req, res) => {
             return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
           }
 
+          let allowedBaseRoot = SERVER_DOWNLOAD_ROOT
           let baseDownloadDir = SERVER_DOWNLOAD_ROOT
-          if (payload.serverDownloadDir) {
-            const rawSub = path.resolve(SERVER_DOWNLOAD_ROOT, payload.serverDownloadDir)
-            const normRawSub = path.normalize(rawSub)
-            if (!isPathInsideRoot(SERVER_DOWNLOAD_ROOT, normRawSub)) {
+          if (payload.serverDownloadDir && typeof payload.serverDownloadDir === 'string') {
+            const rawDir = payload.serverDownloadDir.trim()
+            if (rawDir.includes('..')) {
               return sendJson(res, 400, {
                 ok: false,
                 error: '存储路径无效：禁止访问受保护的根目录以外路径'
               })
             }
-            baseDownloadDir = normRawSub
+            const isTilde = rawDir === '~' || rawDir.startsWith('~/') || rawDir.startsWith('~\\')
+            if (isTilde) {
+              const relUnderHome = rawDir === '~' ? '' : rawDir.slice(2)
+              if (relUnderHome.split(/[/\\]+/).some(seg => seg.startsWith('.'))) {
+                return sendJson(res, 400, {
+                  ok: false,
+                  error: '存储路径无效：禁止访问隐藏配置目录'
+                })
+              }
+              if (process.env.WORKER_DOWNLOAD_ROOT) {
+                const sandboxed = path.resolve(SERVER_DOWNLOAD_ROOT, relUnderHome)
+                if (!isPathInsideRoot(SERVER_DOWNLOAD_ROOT, sandboxed)) {
+                  return sendJson(res, 400, {
+                    ok: false,
+                    error: '存储路径无效：禁止访问受保护的根目录以外路径'
+                  })
+                }
+                baseDownloadDir = path.normalize(sandboxed)
+              } else {
+                const homeRoot = path.resolve(os.homedir())
+                const expanded = path.normalize(expandHomeDir(rawDir))
+                if (!isPathInsideRoot(homeRoot, expanded)) {
+                  return sendJson(res, 400, {
+                    ok: false,
+                    error: '存储路径无效：禁止访问受保护的根目录以外路径'
+                  })
+                }
+                baseDownloadDir = expanded
+                allowedBaseRoot = isPathInsideRoot(SERVER_DOWNLOAD_ROOT, expanded) ? SERVER_DOWNLOAD_ROOT : expanded
+              }
+            } else {
+              const rawSub = path.resolve(SERVER_DOWNLOAD_ROOT, rawDir)
+              const normRawSub = path.normalize(rawSub)
+              if (!isPathInsideRoot(SERVER_DOWNLOAD_ROOT, normRawSub)) {
+                return sendJson(res, 400, {
+                  ok: false,
+                  error: '存储路径无效：禁止访问受保护的根目录以外路径'
+                })
+              }
+              baseDownloadDir = normRawSub
+            }
           }
 
-          const targetDir = path.resolve(baseDownloadDir, safeCourse, safeCategory)
-          const normalizedTarget = path.normalize(targetDir)
-          if (!isPathInsideRoot(SERVER_DOWNLOAD_ROOT, normalizedTarget)) {
-            return sendJson(res, 400, {
-              ok: false,
-              error: '存储路径无效：禁止访问受保护的根目录以外路径'
-            })
-          }
+          const rawDest = typeof payload.destPath === 'string' ? payload.destPath.trim() : ''
+          if (rawDest) {
+            if (
+              rawDest.startsWith('/') ||
+              rawDest.startsWith('\\') ||
+              /^[a-zA-Z]:/.test(rawDest) ||
+              path.isAbsolute(rawDest)
+            ) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: '存储路径无效：禁止访问受保护的根目录以外路径'
+              })
+            }
+            const rawSegs = rawDest.split(/[/\\]+/).filter(Boolean)
+            if (rawSegs.length === 0 || rawSegs.some(seg => seg === '.' || seg === '..' || seg.includes('..'))) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: '存储路径无效：禁止访问受保护的根目录以外路径'
+              })
+            }
+            const safeSegs = rawSegs.map((seg, idx) =>
+              sanitizePathSegment(seg, idx === rawSegs.length - 1 ? safeFileName : '未分类')
+            )
+            const candidateTarget = path.normalize(path.resolve(baseDownloadDir, ...safeSegs))
+            if (!isPathInsideRoot(allowedBaseRoot, candidateTarget)) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: '存储路径无效：禁止访问受保护的根目录以外路径'
+              })
+            }
+            const targetDir = path.dirname(candidateTarget)
+            try {
+              fs.mkdirSync(targetDir, { recursive: true })
+            } catch (mkdirErr) {
+              return sendJson(res, 500, {
+                ok: false,
+                error: `创建存储目录失败: ${mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr)}`
+              })
+            }
+            resolvedLocalPath = candidateTarget
+            targetPath = resolvedLocalPath
+          } else {
+            const targetDir = path.resolve(baseDownloadDir, safeCourse, safeCategory)
+            const normalizedTarget = path.normalize(targetDir)
+            if (!isPathInsideRoot(allowedBaseRoot, normalizedTarget)) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: '存储路径无效：禁止访问受保护的根目录以外路径'
+              })
+            }
 
-          try {
-            fs.mkdirSync(targetDir, { recursive: true })
-          } catch (mkdirErr) {
-            return sendJson(res, 500, {
-              ok: false,
-              error: `创建存储目录失败: ${mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr)}`
-            })
-          }
+            try {
+              fs.mkdirSync(targetDir, { recursive: true })
+            } catch (mkdirErr) {
+              return sendJson(res, 500, {
+                ok: false,
+                error: `创建存储目录失败: ${mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr)}`
+              })
+            }
 
-          resolvedLocalPath = path.join(targetDir, safeFileName)
-          targetPath = resolvedLocalPath
+            resolvedLocalPath = path.join(targetDir, safeFileName)
+            targetPath = resolvedLocalPath
+          }
         }
 
         const taskRecord = {
@@ -1037,7 +1124,8 @@ const server = http.createServer(async (req, res) => {
 
         const safeTaskId = sanitizeLog(taskId, 64)
         const safeTarget = sanitizeLog(targetPath, 128)
-        console.log(`[worker] 收到中转任务派发: ${safeTaskId} -> ${safeTarget} [模式: ${payload.storageMode || 'cloudpan'}]`)
+        const safeMode = sanitizeLog(payload.storageMode || 'cloudpan', 32)
+        console.log(`[worker] 收到中转任务派发: ${safeTaskId} -> ${safeTarget} [模式: ${safeMode}]`)
 
         // 并发调度控制：未达 5 并发直接启动，否则入排队队列
         if (runningCount < MAX_CONCURRENT_TASKS) {
@@ -1079,22 +1167,27 @@ const server = http.createServer(async (req, res) => {
       try {
         const body = JSON.parse(rawBody || '{}')
         const taskIds = Array.isArray(body.taskIds) ? body.taskIds.slice(0, 200) : []
-        const result = {}
+        const result = Object.create(null)
         for (const id of taskIds) {
-          if (typeof id !== 'string') continue
+          if (typeof id !== 'string' || id === '__proto__' || id === 'constructor' || id === 'prototype') continue
           const task = tasks.get(id)
           if (!task) continue
-          result[id] = {
-            taskId: task.taskId,
-            fileName: task.fileName,
-            storageMode: task.storageMode,
-            status: task.status,
-            receivedBytes: task.receivedBytes || 0,
-            totalBytes: task.totalBytes || 0,
-            speed: task.speed || 0,
-            targetPath: task.targetPath,
-            error: task.error
-          }
+          Object.defineProperty(result, id, {
+            enumerable: true,
+            configurable: true,
+            writable: true,
+            value: {
+              taskId: task.taskId,
+              fileName: task.fileName,
+              storageMode: task.storageMode,
+              status: task.status,
+              receivedBytes: task.receivedBytes || 0,
+              totalBytes: task.totalBytes || 0,
+              speed: task.speed || 0,
+              targetPath: task.targetPath,
+              error: task.error
+            }
+          })
         }
         return sendJson(res, 200, { ok: true, tasks: result }, req)
       } catch {

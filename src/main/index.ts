@@ -1,5 +1,6 @@
-import { app, Menu, nativeTheme, shell } from 'electron'
+import { app, Menu, nativeTheme, protocol, shell } from 'electron'
 import { electronApp } from '@electron-toolkit/utils'
+import { handleMediaProtocolRequest } from './utils/media-protocol'
 import { initializeBackupService, stopBackupService } from './backup/service'
 import { checkpointBackupBeforeQuit, getBackupCatalog } from './backup/runtime'
 import { setSession } from './cloudpan'
@@ -9,7 +10,8 @@ import {
   setConcurrencyProvider,
   setHlsActiveReporter,
   registerCanvasHandlers,
-  invalidateCanvasLogin
+  invalidateCanvasLogin,
+  cancelAllHlsDownloads
 } from './canvas/orchestrator'
 import { killAllFfmpeg } from './canvas/hls-download'
 import { clearVodChannelsCache, clearExtToolTokenCache, invalidateVshareLogin } from './canvas/video-tokens'
@@ -27,6 +29,8 @@ import { sjtuSession } from './session'
 import { startStartupHydration, snapshotSjtuSessionCookies } from './auth'
 import { startEmbeddedDevWorker, stopEmbeddedDevWorker } from './private-worker'
 import { stopSshTunnel } from './ssh-tunnel'
+import { stopManagedQoderService } from './ai/qoder-service'
+import { autoBootstrapQoderOnLogin } from './ai/qoder-auth'
 import {
   getConcurrency,
   getHlsActive,
@@ -81,6 +85,10 @@ import { registerAuthHandlers } from './ipc/auth-handlers'
 import { registerCloudPanHandlers } from './ipc/cloudpan-handlers'
 import { registerDownloadHandlers } from './ipc/download-handlers'
 
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'sjtu-media', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }
+])
+
 // ─── 单实例锁：已有实例运行则唤起其窗口并退出当前进程，禁止应用多开 ───
 const gotTheLock = app.requestSingleInstanceLock()
 if (gotTheLock) {
@@ -118,6 +126,7 @@ app.whenReady().then(async () => {
   })
 
   electronApp.setAppUserModelId('edu.sjtu.course-downloader')
+  protocol.handle('sjtu-media', handleMediaProtocolRequest)
   initializeBackupService()
 
   // ─── 启动清理：清理上次异常退出的临时沙盒与中间产物 (A01) ───
@@ -165,6 +174,9 @@ app.whenReady().then(async () => {
         '[startup] 会话恢复状态:',
         hydAuth.loggedIn ? '已登录' : '未登录/需重新认证'
       )
+      if (hydAuth.loggedIn) {
+        void autoBootstrapQoderOnLogin().catch(() => undefined)
+      }
     })
     .catch(e => {
       console.error('[startup] 会话恢复失败（不阻塞启动）:', e)
@@ -252,8 +264,10 @@ function cleanupOnQuit(): void {
 
   stopEmbeddedDevWorker().catch(() => undefined)
   stopSshTunnel().catch(() => undefined)
+  stopManagedQoderService().catch(() => undefined)
   stopNetworkResumeTimer()
   cancelAllWorkerTasks()
+  cancelAllHlsDownloads()
 
   for (const [, t] of tasks) {
     if (t.state === 'downloading' || t.state === 'pending') {

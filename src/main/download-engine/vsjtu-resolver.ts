@@ -69,8 +69,8 @@ export class VsjtuVodResolver {
       }
     }
 
-    // 2. [R3-F2] Graceful single-angle fallback: when target angle is absent, fall back to available angle
-    if (videoInfos.length > 0) {
+    // 2. [R3-F2] Graceful single-angle fallback: 仅当只有单一视角时允许回退；多视角缺少目标视角时直接失败以防错下另一机位
+    if (videoInfos.length === 1) {
       const fallback = videoInfos[0]
       const rawUrl = fallback.extendPlayUrls?.[0] || fallback.playUrls?.[0] || fallback.videoUrl || ''
       const streamUrl = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl

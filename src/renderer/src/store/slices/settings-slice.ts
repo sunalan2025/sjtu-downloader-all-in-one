@@ -1,10 +1,12 @@
 import type { StateCreator } from 'zustand'
 import type {
+  AiProviderPreset,
   CanvasAssignmentExportOptions,
   VideoQualityOption,
   VideoPerspective,
   PrivateWorkerConfig,
-  PrivateWorkerTunnelConfig
+  PrivateWorkerTunnelConfig,
+  PendingJumpTarget
 } from '@shared/types'
 import { DEFAULT_NAMING_TEMPLATE } from '@shared/utils'
 import { APP_DEFAULTS } from '@shared/config/defaults'
@@ -34,7 +36,26 @@ export interface SettingsSlice {
   videoQualityOption: VideoQualityOption
   videoPerspectivePreference: VideoPerspective
   autoExportPptPdf: boolean
-  hlsTranscodeMaxHeight?: 720 | 1080
+  aiProviderPreset: AiProviderPreset
+  aiEndpointUrl: string
+  aiModel: string
+  aiAppendSummaryToNotes: boolean
+  pendingJumpTarget: PendingJumpTarget | null
+  globalSearchQuery: string
+  cloudSearchDirectory: {
+    path: string
+    items: Array<{ name: string; path: string; type: 'dir' | 'file'; size?: number }>
+  }
+  librarySearchEntries: Array<{
+    key: string
+    courseName: string
+    platform: string
+    itemCount: number
+    hasUpdates: boolean
+  }>
+  activeExplorerContext: Partial<
+    Record<'canvas' | 'audited' | 'cnmooc', { courseId?: number | string; categoryId?: string }>
+  >
 
   setTheme: (t: Theme) => void
   setCourseViewMode: (mode: CourseViewMode) => void
@@ -62,7 +83,31 @@ export interface SettingsSlice {
   setVideoQualityOption: (q: VideoQualityOption) => void
   setVideoPerspectivePreference: (p: VideoPerspective) => void
   setAutoExportPptPdf: (on: boolean) => void
-  setHlsTranscodeMaxHeight: (h?: 720 | 1080) => void
+  setAiConfig: (cfg: Partial<{
+    aiProviderPreset: AiProviderPreset
+    aiEndpointUrl: string
+    aiModel: string
+    aiAppendSummaryToNotes: boolean
+  }>) => void
+  setPendingJumpTarget: (target: PendingJumpTarget | null) => void
+  setGlobalSearchQuery: (q: string) => void
+  setCloudSearchDirectory: (dir: {
+    path: string
+    items: Array<{ name: string; path: string; type: 'dir' | 'file'; size?: number }>
+  }) => void
+  setLibrarySearchEntries: (
+    entries: Array<{
+      key: string
+      courseName: string
+      platform: string
+      itemCount: number
+      hasUpdates: boolean
+    }>
+  ) => void
+  setActiveExplorerContext: (
+    tab: 'canvas' | 'audited' | 'cnmooc',
+    ctx: { courseId?: number | string; categoryId?: string }
+  ) => void
 }
 
 export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> = set => ({
@@ -96,6 +141,15 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
   videoQualityOption: APP_DEFAULTS.videoQualityOption,
   videoPerspectivePreference: APP_DEFAULTS.videoPerspectivePreference,
   autoExportPptPdf: true,
+  aiProviderPreset: 'qoder',
+  aiEndpointUrl: '',
+  aiModel: '',
+  aiAppendSummaryToNotes: true,
+  pendingJumpTarget: null,
+  globalSearchQuery: '',
+  cloudSearchDirectory: { path: '/', items: [] },
+  librarySearchEntries: [],
+  activeExplorerContext: {},
 
   setTheme: theme => set({ theme }),
   setCourseViewMode: courseViewMode => set({ courseViewMode }),
@@ -173,5 +227,16 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
             : state.videoQualityOption
     })),
   setAutoExportPptPdf: autoExportPptPdf => set({ autoExportPptPdf }),
-  setHlsTranscodeMaxHeight: hlsTranscodeMaxHeight => set({ hlsTranscodeMaxHeight })
+  setAiConfig: cfg => set(cfg),
+  setPendingJumpTarget: pendingJumpTarget => set({ pendingJumpTarget }),
+  setGlobalSearchQuery: globalSearchQuery => set({ globalSearchQuery }),
+  setCloudSearchDirectory: cloudSearchDirectory => set({ cloudSearchDirectory }),
+  setLibrarySearchEntries: librarySearchEntries => set({ librarySearchEntries }),
+  setActiveExplorerContext: (tab, ctx) =>
+    set(state => ({
+      activeExplorerContext: {
+        ...state.activeExplorerContext,
+        [tab]: ctx
+      }
+    }))
 })

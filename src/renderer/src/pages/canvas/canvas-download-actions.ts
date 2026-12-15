@@ -132,7 +132,8 @@ export async function handleDownloadSingleVideo(
       needsLocal ? localDestRoot : '',
       st.fileConflictStrategy,
       c.term || '',
-      st.videoQualityOption
+      st.videoQualityOption,
+      st.namingTemplate
     )
     const specs = r?.specs ?? []
     if (!r?.ok || specs.length === 0) throw new Error(r?.error || '所选视角暂无可下载的视频流')
@@ -167,6 +168,7 @@ export async function handleDownloadSingleAssignment(
 
   const tid = assignmentTaskId(courseId, assignment.id)
   const courseName = buildCanvasCourseName(c)
+  const assignStorageMode = st.downloadMode === 'cloud' ? 'cloudpan' : undefined
   st.applyProgress({
     taskId: tid,
     state: 'pending',
@@ -174,6 +176,8 @@ export async function handleDownloadSingleAssignment(
     total: 1,
     fileName: assignment.name,
     courseName,
+    storageMode: assignStorageMode,
+    transferKind: st.downloadMode === 'cloud' ? 'cloud-stream' : 'course-download',
     message: '正在归档作业…'
   })
 
@@ -190,11 +194,13 @@ export async function handleDownloadSingleAssignment(
       conflictStrategy: st.fileConflictStrategy,
       options: st.canvasAssignmentOptions,
       cloudUserToken: needsCloud ? st.cloudUserToken ?? undefined : undefined,
-      cloudDestRoot: st.cloudDestRoot
+      cloudDestRoot: st.cloudDestRoot,
+      namingTemplate: st.namingTemplate
     })
 
     if (r.ok && r.results?.[0]?.ok) {
-      const outPath = r.results[0].path
+      const outPath = needsLocal ? r.results[0].path : undefined
+      const cloudPath = r.results[0].cloudPath
       st.applyProgress({
         taskId: tid,
         state: 'done',
@@ -203,6 +209,8 @@ export async function handleDownloadSingleAssignment(
         fileName: assignment.name,
         courseName,
         filePath: outPath,
+        cloudPath,
+        storageMode: assignStorageMode,
         message: '归档完成'
       })
       window.api.notify('作业归档完成', `${assignment.name} 已归档`).catch(() => undefined)
@@ -257,25 +265,53 @@ export async function handleDownloadSinglePpt(courseId: number, lectureNum: numb
   if (!course || !lecture?.teacher) return
   const taskId = canvasPptItemTaskId(courseId, lectureNum)
   if (['pending', 'downloading', 'uploading'].includes(st.progress[taskId]?.state ?? '')) return
+  const needsLocal = st.downloadMode === 'local' || st.downloadMode === 'both'
   const needsCloud = st.downloadMode !== 'local'
+  const workerEnabled = Boolean(st.privateWorkerConfig?.enabled && st.privateWorkerConfig.endpointUrl?.trim())
+  const pptStorageMode = workerEnabled && st.privateWorkerConfig?.storageMode === 'server_local'
+    ? 'server_local'
+    : st.downloadMode === 'cloud'
+      ? 'cloudpan'
+      : undefined
   const courseName = buildCanvasCourseName(course)
   st.addBatchTaskIds([taskId])
-  st.applyProgress({ taskId, state: 'pending', received: 0, total: 0, courseName, fileName: `第${lectureNum}讲 PPT课件`, message: '准备提取单讲课件…' })
+  st.applyProgress({
+    taskId,
+    state: 'pending',
+    received: 0,
+    total: 0,
+    courseName,
+    fileName: `第${lectureNum}讲 PPT课件`,
+    storageMode: pptStorageMode,
+    transferKind: pptStorageMode === 'server_local' ? 'worker-relay' : st.downloadMode === 'cloud' ? 'cloud-stream' : 'course-download',
+    message: '准备提取单讲课件…'
+  })
   try {
-    const localDestRoot = await resolveLocalDestination(st.downloadMode, st.localDestRoot)
-    if (needsCloud && !st.cloudUserToken) throw new Error('请先登录交大云盘')
+    const localDestRoot = needsLocal ? await resolveLocalDestination(st.downloadMode, st.localDestRoot) : ''
+    if (needsCloud && !st.cloudUserToken && pptStorageMode !== 'server_local') throw new Error('请先登录交大云盘')
     if (isLegacyCanvasVideo(lecture.teacher)) throw new Error('当前仅支持新版录播提取 PPT 课件')
     const r = await window.api.ppt.download({
       ltiToken: st.canvasLtiTokens[courseId]?.token,
       taskId, ivsVideoId: lecture.teacher.videoId, courseName, lectureName: `第${lectureNum}讲 ${lecture.date}`,
       destRoot: localDestRoot, cloudUserToken: needsCloud ? st.cloudUserToken ?? undefined : undefined,
       conflictStrategy: st.fileConflictStrategy, term: course.term, saveImages: st.pptSaveImages, cloudDestRoot: st.cloudDestRoot,
+      privateWorker: st.privateWorkerConfig,
+      namingTemplate: st.namingTemplate,
       videoSession: { beginTime: lecture.teacher.beginTime, teacher: lecture.teacher.teacher, classroom: lecture.teacher.classroom }
     })
     if (!r.ok) throw new Error(r.error || '单讲课件下载失败')
-    st.applyProgress({ taskId, state: r.skipped ? 'skipped' : 'done', received: 1, total: 1, filePath: r.path, message: r.skipped ? '已存在，跳过' : '单讲课件已完成' })
+    st.applyProgress({
+      taskId,
+      state: r.skipped ? 'skipped' : 'done',
+      received: 1,
+      total: 1,
+      filePath: (needsLocal || pptStorageMode === 'server_local') ? r.path : undefined,
+      cloudPath: r.cloudPath,
+      storageMode: pptStorageMode,
+      message: r.skipped ? '已存在，跳过' : '单讲课件已完成'
+    })
   } catch (error) {
-    st.applyProgress({ taskId, state: 'error', received: 0, total: 0, message: error instanceof Error ? error.message : '单讲课件下载失败' })
+    st.applyProgress({ taskId, state: 'error', received: 0, total: 0, storageMode: pptStorageMode, message: error instanceof Error ? error.message : '单讲课件下载失败' })
   }
 }
 
@@ -295,12 +331,10 @@ export function waitForCourseCompletion(taskIds: string[]): Promise<void> {
     }
     if (remaining.size === 0) { resolve(); return }
 
-    let timer: ReturnType<typeof setTimeout> | null = null
     const finish = (): void => {
       if (done) return
       done = true
       unsub()
-      if (timer) clearTimeout(timer)
       resolve()
     }
     const unsub = window.api.download.onProgress(p => {
@@ -311,7 +345,6 @@ export function waitForCourseCompletion(taskIds: string[]): Promise<void> {
         if (remaining.size === 0) finish()
       }
     })
-    timer = setTimeout(finish, 2 * 60 * 60 * 1000)
   })
 }
 
@@ -319,7 +352,8 @@ export function waitForCourseCompletion(taskIds: string[]): Promise<void> {
 export async function processCourse(
   courseId: number,
   selected: Set<string>,
-  cancelRequestedRef: { current: boolean }
+  cancelRequestedRef: { current: boolean },
+  opts?: { explicitEntriesOnly?: boolean }
 ): Promise<{ started: boolean; taskIds: string[]; localOnlyTaskIds: string[] }> {
   const snap = useAppStore.getState()
   const st = { ...snap, localDestRoot: await resolveLocalDestination(snap.downloadMode, snap.localDestRoot) }
@@ -327,7 +361,7 @@ export async function processCourse(
   const c = snap.canvasCourses.find(cc => cc.courseId === courseId)
   if (!c) return { started: false, taskIds: [], localOnlyTaskIds: [] }
   const courseName = buildCanvasCourseName(c)
-  const catSel = snap.canvasCourseCategorySelections[courseId]
+  const catSel = opts?.explicitEntriesOnly ? undefined : snap.canvasCourseCategorySelections[courseId]
   const courseSpecs: CanvasDownloadTaskSpec[] = []
   // Page iframe 模块视频（HLS，本地Only，不走 download:start 队列）
   const iframeTasks: Array<{ taskId: string; iframeUrl: string; baseName: string }> = []
@@ -424,7 +458,8 @@ export async function processCourse(
           needsLocal ? st.localDestRoot : '',
           st.fileConflictStrategy,
           c.term || '',
-          snap.videoQualityOption
+          snap.videoQualityOption,
+          st.namingTemplate
         )
         if (r.ok && r.specs) courseSpecs.push(...r.specs)
 
@@ -447,8 +482,10 @@ export async function processCourse(
               courseName,
               term: c.term,
               destRoot: st.localDestRoot,
+              namingTemplate: st.namingTemplate,
               exportSrt,
               exportMarkdown,
+              includeOfficialSummary: snap.aiAppendSummaryToNotes,
               lectures: lectureItems.map(l => ({
                 lectureName: `第${l.lectureNum}讲 ${l.teacher?.videoName || ''}`.trim(),
                 videoBaseName: `${l.teacher?.beginTime.split(' ')[0] || ''}-${l.teacher?.teacher || ''}-${l.teacher?.classroom || ''}-第${l.lectureNum}讲`,
@@ -460,13 +497,20 @@ export async function processCourse(
                 } : undefined
               }))
             })
+            const totalCount = lectureItems.length
             const successCount = trRes.results?.filter(x => x.ok).length ?? 0
+            const failCount = totalCount - successCount
+            const hasPartialOrTotalFail = !trRes.ok || failCount > 0
             snap.applyProgress({
               taskId: transcriptTaskId,
-              state: 'done',
+              state: hasPartialOrTotalFail ? 'error' : 'done',
               received: successCount,
-              total: lectureItems.length,
-              message: `AI 字幕: ${successCount}讲完成`
+              total: totalCount,
+              message: !trRes.ok
+                ? (trRes.error || '字幕导出失败')
+                : failCount > 0
+                  ? `AI 字幕：成功 ${successCount} 讲，失败 ${failCount} 讲`
+                  : `AI 字幕：全部 ${totalCount} 讲导出完成`
             })
             transcriptAggregateTaskId = transcriptTaskId
           } catch {
@@ -520,6 +564,12 @@ export async function processCourse(
         const pptDestRoot = needsLocal ? st.localDestRoot : ''
         const needsCloudPpt = st.downloadMode === 'cloud' || st.downloadMode === 'both'
         const cloudToken = needsCloudPpt ? snap.cloudUserToken ?? undefined : undefined
+        const workerEnabled = Boolean(st.privateWorkerConfig?.enabled && st.privateWorkerConfig.endpointUrl?.trim())
+        const pptStorageMode = workerEnabled && st.privateWorkerConfig?.storageMode === 'server_local'
+          ? 'server_local'
+          : st.downloadMode === 'cloud'
+            ? 'cloudpan'
+            : undefined
 
         snap.addBatchTaskIds([pptTaskId])
         snap.applyProgress({
@@ -529,7 +579,9 @@ export async function processCourse(
           total: validLectures.length,
           fileName: `${courseName} · 课堂讲义 (PPT/PDF)`,
           courseName,
-          message: `正在下载PPT课件 (${validLectures.length} 讲)…`
+          storageMode: pptStorageMode,
+          transferKind: pptStorageMode === 'server_local' ? 'worker-relay' : st.downloadMode === 'cloud' ? 'cloud-stream' : 'course-download',
+          message: `正在获取PPT课件 (${validLectures.length} 讲)…`
         })
         try {
           const r = await window.api.ppt.downloadBatch({
@@ -551,7 +603,8 @@ export async function processCourse(
             term: c.term,
             saveImages: snap.pptSaveImages,
             cloudDestRoot: st.cloudDestRoot,
-            privateWorker: st.privateWorkerConfig
+            privateWorker: st.privateWorkerConfig,
+            namingTemplate: st.namingTemplate
           })
           const successCount = r.results?.filter(x => x.ok && !x.skipped).length ?? 0
           const skippedCount = r.results?.filter(x => x.skipped).length ?? 0
@@ -560,6 +613,8 @@ export async function processCourse(
           if (successCount > 0) parts.push(`${successCount}成功`)
           if (skippedCount > 0) parts.push(`${skippedCount}跳过`)
           if (failCount > 0) parts.push(`${failCount}失败`)
+          const firstLocalPath = (needsLocal || pptStorageMode === 'server_local') ? r.results?.find(x => x.path)?.path : undefined
+          const firstCloudPath = r.results?.find(x => x.cloudPath)?.cloudPath
           snap.applyProgress({
             taskId: pptTaskId,
             state: failCount > 0 ? 'error' : 'done',
@@ -567,6 +622,9 @@ export async function processCourse(
             total: validLectures.length,
             fileName: `${courseName} · 课堂讲义 (PPT/PDF)`,
             courseName,
+            filePath: firstLocalPath,
+            cloudPath: firstCloudPath,
+            storageMode: pptStorageMode,
             message: `PPT: ${parts.join('，') || '无操作'}`
           })
           pptAggregateTaskId = pptTaskId
@@ -608,6 +666,7 @@ export async function processCourse(
         : cd.assignments.filter(a => selected.has(assignmentTaskId(courseId, a.id)))
       if (selAssignments.length > 0) {
         const assignTaskId = canvasAssignBatchTaskId(courseId)
+        const assignStorageMode = st.downloadMode === 'cloud' ? 'cloudpan' : undefined
         snap.addBatchTaskIds([assignTaskId])
         snap.applyProgress({
           taskId: assignTaskId,
@@ -616,6 +675,8 @@ export async function processCourse(
           total: selAssignments.length,
           fileName: `${courseName} · 课程作业归档`,
           courseName,
+          storageMode: assignStorageMode,
+          transferKind: st.downloadMode === 'cloud' ? 'cloud-stream' : 'course-download',
           message: `正在归档作业 (${selAssignments.length} 项)…`
         })
         const assignmentOptions = snap.canvasAssignmentOptions
@@ -630,7 +691,8 @@ export async function processCourse(
             conflictStrategy: st.fileConflictStrategy,
             options: assignmentOptions,
             cloudUserToken: (st.downloadMode === 'cloud' || st.downloadMode === 'both') ? snap.cloudUserToken ?? undefined : undefined,
-            cloudDestRoot: st.cloudDestRoot
+            cloudDestRoot: st.cloudDestRoot,
+            namingTemplate: st.namingTemplate
           })
           const successCount = r.results?.filter(x => x.ok).length ?? 0
           const failCount = (r.results?.length ?? 0) - successCount
@@ -641,6 +703,9 @@ export async function processCourse(
             total: selAssignments.length,
             fileName: `${courseName} · 课程作业归档`,
             courseName,
+            filePath: needsLocal ? r.results?.find(x => x.path)?.path : undefined,
+            cloudPath: r.results?.find(x => x.cloudPath)?.cloudPath,
+            storageMode: assignStorageMode,
             message: `作业: ${successCount}成功${failCount > 0 ? `，${failCount}失败` : ''}`
           })
           assignmentAggregateTaskId = assignTaskId
@@ -693,7 +758,7 @@ export async function processCourse(
       const selExtUrls = mv.extUrls.filter(t => moduleVideoWanted || selected.has(extUrlVideoTaskId(courseId, t.uuid)))
       if (selExtTools.length > 0 || selExtUrls.length > 0) {
         try {
-          const r = await window.api.canvas.moduleVideoDownload(courseName, courseId, selExtTools, selExtUrls, needsLocal ? st.localDestRoot : '', st.fileConflictStrategy, c.term || '')
+          const r = await window.api.canvas.moduleVideoDownload(courseName, courseId, selExtTools, selExtUrls, needsLocal ? st.localDestRoot : '', st.fileConflictStrategy, c.term || '', st.namingTemplate)
           if (r.ok && r.specs) {
             const isAudioOnly = snap.videoQualityOption === 'audio_only'
             if (isAudioOnly) {
@@ -780,13 +845,15 @@ export async function processCourse(
         cloudToken, cloudToken ? st.fileConflictStrategy : undefined,
         snap.videoQualityOption,
         c.term || '',
-        st.cloudDestRoot
+        st.cloudDestRoot,
+        st.namingTemplate
       )
       if (r.ok) {
+        const iframeStorageMode = st.downloadMode === 'cloud' ? 'cloudpan' : undefined
         if (r.skipped) {
-          snap.applyProgress({ taskId: mvt.taskId, state: 'skipped', received: 0, total: 0, filePath: r.path, cloudPath: r.cloudPath, message: '已存在，跳过' })
+          snap.applyProgress({ taskId: mvt.taskId, state: 'skipped', received: 0, total: 0, filePath: needsLocal ? r.path : undefined, cloudPath: r.cloudPath, storageMode: iframeStorageMode, message: '已存在，跳过' })
         } else {
-          snap.applyProgress({ taskId: mvt.taskId, state: 'done', received: 0, total: 0, filePath: r.path, cloudPath: r.cloudPath })
+          snap.applyProgress({ taskId: mvt.taskId, state: 'done', received: 0, total: 0, filePath: needsLocal ? r.path : undefined, cloudPath: r.cloudPath, storageMode: iframeStorageMode })
         }
       } else {
         snap.applyProgress({ taskId: mvt.taskId, state: 'error', received: 0, total: 0, message: r.error || 'HLS 下载失败' })
@@ -817,11 +884,12 @@ export async function processCourse(
 /** 执行多课程批量下载主流程 */
 export async function executeCanvasDownload(
   selected: Set<string>,
-  cancelRequestedRef: { current: boolean }
+  cancelRequestedRef: { current: boolean },
+  opts?: { explicitEntriesOnly?: boolean }
 ): Promise<void> {
   const st = useAppStore.getState()
   if (st.downloading) return
-  const hasCatSel = Object.values(st.canvasCourseCategorySelections).some(s => s && (s.files || s.teacher || s.ppt || s.moduleVideo || s.pptPdf || s.assignments))
+  const hasCatSel = !opts?.explicitEntriesOnly && Object.values(st.canvasCourseCategorySelections).some(s => s && (s.files || s.teacher || s.ppt || s.moduleVideo || s.pptPdf || s.assignments))
   if (selected.size === 0 && !hasCatSel) return
 
   st.resetProgress()
@@ -829,10 +897,12 @@ export async function executeCanvasDownload(
   cancelRequestedRef.current = false
 
   const coursesToProcess = collectCourseIds(selected)
-  for (const id of Object.keys(st.canvasCourseCategorySelections)) {
-    const sel = st.canvasCourseCategorySelections[Number(id)]
-    if (sel && (sel.files || sel.teacher || sel.ppt || sel.moduleVideo || sel.pptPdf || sel.assignments)) {
-      coursesToProcess.add(Number(id))
+  if (!opts?.explicitEntriesOnly) {
+    for (const id of Object.keys(st.canvasCourseCategorySelections)) {
+      const sel = st.canvasCourseCategorySelections[Number(id)]
+      if (sel && (sel.files || sel.teacher || sel.ppt || sel.moduleVideo || sel.pptPdf || sel.assignments)) {
+        coursesToProcess.add(Number(id))
+      }
     }
   }
 
@@ -841,7 +911,7 @@ export async function executeCanvasDownload(
     const allLocalOnlyTaskIds: string[] = []
     for (const id of coursesToProcess) {
       if (cancelRequestedRef.current) break
-      const { started, taskIds, localOnlyTaskIds } = await processCourse(id, selected, cancelRequestedRef)
+      const { started, taskIds, localOnlyTaskIds } = await processCourse(id, selected, cancelRequestedRef, opts)
       if (cancelRequestedRef.current) break
       if (started && taskIds.length > 0) {
         allLocalTaskIds.push(...taskIds)
@@ -855,7 +925,6 @@ export async function executeCanvasDownload(
           : queuedIds
         await waitForCourseCompletion(waitIds)
       }
-      useAppStore.getState().deleteCanvasCourseData(id)
     }
 
     if (allLocalTaskIds.length > 0) {

@@ -142,7 +142,7 @@ export function TrashView({
     }
   }
 
-  // 清空回收站
+  // 清空回收站（全量翻页抓取后彻底清理所有页面）
   const handleEmptyTrash = async () => {
     if (!items.length || lock.current) return
     lock.current = true
@@ -150,12 +150,41 @@ export function TrashView({
     hideToast()
     setConfirmAction(null)
     try {
-      const results = await Promise.allSettled(items.map(it => window.api.cloudpan.purgeTrash(it.id)))
-      const succeeded = results.filter(r => r.status === 'fulfilled' && r.value.ok).length
-      const msg = `已清空当前 ${succeeded} 个回收站项目`
-      showToast(msg, 'success')
+      const seenIds = new Set<string>()
+      const allIds: string[] = []
+      let curPage = 1
+      while (true) {
+        const pageRes = await window.api.cloudpan.listTrash(curPage)
+        if (!pageRes.ok || !pageRes.data) {
+          throw new Error(pageRes.error || '获取回收站列表失败')
+        }
+        const batch = pageRes.data.contents || []
+        for (const it of batch) {
+          if (it.id && !seenIds.has(it.id)) {
+            seenIds.add(it.id)
+            allIds.push(it.id)
+          }
+        }
+        const totalItems = pageRes.data.totalNum || allIds.length
+        if (batch.length === 0 || allIds.length >= totalItems || curPage >= 200) break
+        curPage += 1
+      }
+
+      let succeeded = 0
+      const CHUNK = 10
+      for (let i = 0; i < allIds.length; i += CHUNK) {
+        const slice = allIds.slice(i, i + CHUNK)
+        const results = await Promise.allSettled(slice.map(id => window.api.cloudpan.purgeTrash(id)))
+        succeeded += results.filter(r => r.status === 'fulfilled' && r.value.ok).length
+      }
+
+      const msg = succeeded < allIds.length
+        ? `已清空 ${succeeded}/${allIds.length} 项（部分项目清空失败）`
+        : `已清空回收站共 ${succeeded} 项`
+      showToast(msg, succeeded === allIds.length ? 'success' : 'error', succeeded === allIds.length ? 4000 : 5000)
       onChanged?.(msg)
       setSelected(new Set())
+      setPage(1)
       setRevision(r => r + 1)
     } catch (err) {
       showToast(err instanceof Error ? err.message : '清空回收站失败', 'error', 5000)
@@ -430,10 +459,10 @@ export function TrashView({
         >
           <div className="space-y-2">
             <p className="text-sm text-text-1">
-              确定要彻底清空当前回收站中的所有文件吗？
+              确定要彻底清空回收站全部 {total > 0 ? total : items.length} 项文件吗？清空后无法恢复。
             </p>
             <p className="text-xs text-danger">
-              ⚠️ 此操作不可撤销，回收站中的所有文件与文件夹将被永久彻底粉碎！
+              ⚠️ 此操作不可撤销，回收站中的所有文件与文件夹将被永久彻底删除！
             </p>
           </div>
         </Dialog>
