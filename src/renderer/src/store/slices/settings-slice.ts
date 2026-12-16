@@ -1,12 +1,14 @@
 import type { StateCreator } from 'zustand'
 import type {
   AiProviderPreset,
+  AiSummaryStyle,
   CanvasAssignmentExportOptions,
   VideoQualityOption,
   VideoPerspective,
   PrivateWorkerConfig,
   PrivateWorkerTunnelConfig,
-  PendingJumpTarget
+  PendingJumpTarget,
+  FeedbackType
 } from '@shared/types'
 import { DEFAULT_NAMING_TEMPLATE } from '@shared/utils'
 import { APP_DEFAULTS } from '@shared/config/defaults'
@@ -16,6 +18,7 @@ export type Theme = 'light' | 'dark' | 'system'
 export type WindowCloseAction = 'tray' | 'taskbar' | 'quit'
 export type ExitWhenDownloadingPolicy = 'prompt' | 'background' | 'pause_quit' | 'save_quit'
 export type CourseViewMode = 'grid' | 'list' | 'column'
+export type SetupWizardMode = 'auto' | 'onboarding' | 'whatsnew'
 
 export interface SettingsSlice {
   theme: Theme
@@ -25,6 +28,7 @@ export interface SettingsSlice {
   hasCompletedInitialSetup: boolean
   lastSetupVersion: string | null
   showSetupWizardModal: boolean
+  setupWizardMode: SetupWizardMode
   autoDownloadUpdate: boolean
   pptSaveImages: boolean
   canvasExportAiTranscript: boolean
@@ -39,7 +43,10 @@ export interface SettingsSlice {
   aiProviderPreset: AiProviderPreset
   aiEndpointUrl: string
   aiModel: string
+  aiSummaryStyle: AiSummaryStyle
+  aiCustomSystemPrompt: string
   aiAppendSummaryToNotes: boolean
+  autoAiSummaryForAudited: boolean
   pendingJumpTarget: PendingJumpTarget | null
   globalSearchQuery: string
   cloudSearchDirectory: {
@@ -56,6 +63,8 @@ export interface SettingsSlice {
   activeExplorerContext: Partial<
     Record<'canvas' | 'audited' | 'cnmooc', { courseId?: number | string; categoryId?: string }>
   >
+  feedbackModalOpen: boolean
+  feedbackModalPrefill: { type?: FeedbackType; description?: string } | null
 
   setTheme: (t: Theme) => void
   setCourseViewMode: (mode: CourseViewMode) => void
@@ -64,6 +73,7 @@ export interface SettingsSlice {
   setHasCompletedInitialSetup: (completed: boolean) => void
   setLastSetupVersion: (version: string | null) => void
   setShowSetupWizardModal: (show: boolean) => void
+  setSetupWizardMode: (mode: SetupWizardMode) => void
   setAutoDownloadUpdate: (on: boolean) => void
   setPptSaveImages: (on: boolean) => void
   setCanvasExportAiTranscript: (on: boolean) => void
@@ -87,7 +97,10 @@ export interface SettingsSlice {
     aiProviderPreset: AiProviderPreset
     aiEndpointUrl: string
     aiModel: string
+    aiSummaryStyle: AiSummaryStyle
+    aiCustomSystemPrompt: string
     aiAppendSummaryToNotes: boolean
+    autoAiSummaryForAudited: boolean
   }>) => void
   setPendingJumpTarget: (target: PendingJumpTarget | null) => void
   setGlobalSearchQuery: (q: string) => void
@@ -108,6 +121,8 @@ export interface SettingsSlice {
     tab: 'canvas' | 'audited' | 'cnmooc',
     ctx: { courseId?: number | string; categoryId?: string }
   ) => void
+  openFeedbackModal: (prefill?: { type?: FeedbackType; description?: string }) => void
+  closeFeedbackModal: () => void
 }
 
 export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> = set => ({
@@ -118,6 +133,7 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
   hasCompletedInitialSetup: false,
   lastSetupVersion: null,
   showSetupWizardModal: false,
+  setupWizardMode: 'auto',
   autoDownloadUpdate: false,
   pptSaveImages: false,
   canvasExportAiTranscript: true,
@@ -144,12 +160,17 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
   aiProviderPreset: 'qoder',
   aiEndpointUrl: '',
   aiModel: '',
+  aiSummaryStyle: 'study_guide',
+  aiCustomSystemPrompt: '',
   aiAppendSummaryToNotes: true,
+  autoAiSummaryForAudited: false,
   pendingJumpTarget: null,
   globalSearchQuery: '',
   cloudSearchDirectory: { path: '/', items: [] },
   librarySearchEntries: [],
   activeExplorerContext: {},
+  feedbackModalOpen: false,
+  feedbackModalPrefill: null,
 
   setTheme: theme => set({ theme }),
   setCourseViewMode: courseViewMode => set({ courseViewMode }),
@@ -158,6 +179,7 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
   setHasCompletedInitialSetup: hasCompletedInitialSetup => set({ hasCompletedInitialSetup }),
   setLastSetupVersion: lastSetupVersion => set({ lastSetupVersion }),
   setShowSetupWizardModal: showSetupWizardModal => set({ showSetupWizardModal }),
+  setSetupWizardMode: setupWizardMode => set({ setupWizardMode }),
   setAutoDownloadUpdate: autoDownloadUpdate => set({ autoDownloadUpdate }),
   setPptSaveImages: pptSaveImages => set({ pptSaveImages }),
   setCanvasExportAiTranscript: canvasExportAiTranscript =>
@@ -238,5 +260,15 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
         ...state.activeExplorerContext,
         [tab]: ctx
       }
-    }))
+    })),
+  openFeedbackModal: prefill =>
+    set({
+      feedbackModalOpen: true,
+      feedbackModalPrefill: prefill ?? null
+    }),
+  closeFeedbackModal: () =>
+    set({
+      feedbackModalOpen: false,
+      feedbackModalPrefill: null
+    })
 })

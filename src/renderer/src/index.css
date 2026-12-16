@@ -1,6 +1,7 @@
 @import '../../shared/theme/theme.css';
 @import './styles/layout.css';
 @import './styles/motion.css';
+@import 'katex/dist/katex.min.css';
 
 @tailwind base;
 @tailwind components;
@@ -67,11 +68,11 @@
     color: var(--text-primary);
   }
 
-  /* 文本输入框统一样式与平滑交互 */
-  input[type='text'],
-  input[type='password'],
-  input[type='search'],
-  input[type='number'] {
+  /* 文本输入框统一样式与平滑交互（.input-plain 用于嵌在自定义圆角容器内的无框输入） */
+  input[type='text']:not(.input-plain),
+  input[type='password']:not(.input-plain),
+  input[type='search']:not(.input-plain),
+  input[type='number']:not(.input-plain) {
     background-color: var(--bg-surface-1);
     color: var(--text-primary);
     border: 1px solid var(--border-default);
@@ -79,20 +80,29 @@
     transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
   }
 
-  input[type='text']:focus,
-  input[type='password']:focus,
-  input[type='search']:focus,
-  input[type='number']:focus {
+  input[type='text']:not(.input-plain):focus,
+  input[type='password']:not(.input-plain):focus,
+  input[type='search']:not(.input-plain):focus,
+  input[type='number']:not(.input-plain):focus {
     border-color: var(--accent);
     outline: none;
     box-shadow: 0 0 0 3px var(--accent-15);
   }
 
-  input[type='text']:hover:not(:disabled),
-  input[type='password']:hover:not(:disabled),
-  input[type='search']:hover:not(:disabled),
-  input[type='number']:hover:not(:disabled) {
+  input[type='text']:not(.input-plain):hover:not(:disabled),
+  input[type='password']:not(.input-plain):hover:not(:disabled),
+  input[type='search']:not(.input-plain):hover:not(:disabled),
+  input[type='number']:not(.input-plain):hover:not(:disabled) {
     border-color: var(--border-strong);
+  }
+
+  input.input-plain,
+  input.input-plain:focus,
+  input.input-plain:hover {
+    border: none;
+    outline: none;
+    box-shadow: none;
+    background: transparent;
   }
 
   /* 隐藏数字输入框默认增减箭头 (现代极简风格) */
@@ -256,5 +266,239 @@ input[type='range']:focus {
 
 .animate-slide-in-left {
   animation: slideInFromLeft 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* ─── Markdown + KaTeX 讲义排版（DeepSeek 极简高对比风格）与响应式表格 ─── */
+.md-prose {
+  font-size: 0.875rem;
+  line-height: 1.8;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.md-prose > div > :first-child {
+  margin-top: 0;
+}
+
+.md-prose h1,
+.md-prose h2,
+.md-prose h3,
+.md-prose h4 {
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.45;
+  margin-top: 1.35em;
+  margin-bottom: 0.55em;
+}
+
+.md-prose h1 {
+  font-size: 1.15rem;
+}
+
+.md-prose h2 {
+  font-size: 1.05rem;
+}
+
+.md-prose h3 {
+  font-size: 0.96rem;
+}
+
+.md-prose h4 {
+  font-size: 0.89rem;
+}
+
+.md-prose p {
+  margin: 0.55em 0;
+  color: var(--text-primary);
+}
+
+.md-prose ul,
+.md-prose ol {
+  margin: 0.55em 0;
+  padding-left: 1.35rem;
+}
+
+.md-prose ul {
+  list-style-type: disc;
+}
+
+.md-prose ol {
+  list-style-type: decimal;
+}
+
+.md-prose li {
+  margin: 0.3em 0;
+}
+
+.md-prose li > ul,
+.md-prose li > ol {
+  margin: 0.25em 0;
+}
+
+.md-prose strong {
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.md-prose blockquote {
+  margin: 0.75em 0;
+  padding: 0.5rem 0.85rem;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-5);
+  border-radius: 0 0.625rem 0.625rem 0;
+  color: var(--text-secondary);
+}
+
+.md-prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: 0.375rem;
+  padding: 0.1em 0.35em;
+}
+
+.md-prose pre {
+  margin: 0.8em 0;
+  padding: 0.85rem 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-2);
+  overflow-x: auto;
+}
+
+.md-prose pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 0.78rem;
+  line-height: 1.6;
+}
+
+.md-prose hr {
+  margin: 1.1em 0;
+  border: 0;
+  border-top: 1px solid var(--border-default);
+}
+
+.md-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-table-wrapper {
+  margin: 0.9em 0;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-1);
+}
+
+.md-table-wrapper:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.md-table-wrapper table {
+  width: 100%;
+  min-width: 460px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.8rem;
+  line-height: 1.55;
+}
+
+.md-table-wrapper thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.md-table-wrapper th {
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-weight: 600;
+  text-align: left;
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.md-table-wrapper td {
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--border-default);
+  vertical-align: top;
+  color: var(--text-primary);
+}
+
+.md-table-wrapper tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table-wrapper tbody tr:nth-child(even) td {
+  background: var(--bg-surface-3);
+}
+
+.md-math-block {
+  margin: 0.75em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35rem 0.25rem;
+}
+
+.md-prose .katex {
+  font-size: 1.03em;
+}
+
+.md-prose .katex-display {
+  margin: 0;
+}
+
+/* ─── DeepSeek 极简等待灰点与思考区渐隐滚动 ─── */
+@keyframes dsDotPulse {
+  0%, 80%, 100% {
+    opacity: 0.25;
+    transform: scale(0.88);
+  }
+  40% {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+}
+
+.ds-wait-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--text-tertiary);
+  animation: dsDotPulse 1.3s infinite ease-in-out;
+}
+.ds-wait-dot:nth-child(2) {
+  animation-delay: 0.18s;
+}
+.ds-wait-dot:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+.ds-think-scroll {
+  max-height: 8.5rem;
+  overflow-y: auto;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to bottom, transparent 0%, black 18%, black 84%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 18%, black 84%, transparent 100%);
+}
+.ds-think-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* ─── 单行横向滚动 Tab 条隐藏滚动条 ─── */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
 }
 

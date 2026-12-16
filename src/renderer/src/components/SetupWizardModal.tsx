@@ -5,18 +5,39 @@ import {
 } from '../store/app'
 import type { DownloadMode, VideoPerspective } from '@shared/types'
 import { CLOUD_DEST_PRESETS, normalizeCloudPath, sanitizeLocalDestRootPreference } from '@shared/utils'
+import {
+  RELEASE_CHANGELOG,
+  hasExistingUserPreferences,
+  type ReleaseFeatureTarget
+} from '@shared/release-notes'
+import type { SetupWizardMode } from '../store/slices/settings-slice'
 import pkg from '../../../../package.json'
 import { usePresenceTransition } from './FloatingDock'
 
-export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: { initialStep?: number; showModal?: boolean } = {}) {
+export function SetupWizardModal({
+  initialStep = 1,
+  showModal: propShowModal,
+  mode: propMode
+}: {
+  initialStep?: number
+  showModal?: boolean
+  mode?: SetupWizardMode
+} = {}) {
   const storeShowModal = useAppStore(s => s.showSetupWizardModal)
   const effectiveShowModal = typeof useAppStore.getState === 'function' ? useAppStore.getState().showSetupWizardModal : storeShowModal
   const showSetupWizardModal = propShowModal ?? effectiveShowModal ?? storeShowModal
   const setShowSetupWizardModal = useAppStore(s => s.setShowSetupWizardModal)
+  const storeMode = useAppStore(s => s.setupWizardMode)
+  const setupWizardMode = (typeof useAppStore.getState === 'function' ? useAppStore.getState().setupWizardMode : storeMode) ?? 'auto'
+  const setSetupWizardMode = useAppStore(s => s.setSetupWizardMode)
   const storeLastSetupVersion = useAppStore(s => s.lastSetupVersion)
   const lastSetupVersion = typeof useAppStore.getState === 'function' ? useAppStore.getState().lastSetupVersion : storeLastSetupVersion
   const setLastSetupVersion = useAppStore(s => s.setLastSetupVersion)
+  const storeHasCompleted = useAppStore(s => s.hasCompletedInitialSetup)
+  const hasCompletedInitialSetup = typeof useAppStore.getState === 'function' ? useAppStore.getState().hasCompletedInitialSetup : storeHasCompleted
   const setHasCompletedInitialSetup = useAppStore(s => s.setHasCompletedInitialSetup)
+  const storeDownloadHistory = useAppStore(s => s.downloadHistory)
+  const downloadHistory = typeof useAppStore.getState === 'function' ? useAppStore.getState().downloadHistory : storeDownloadHistory
 
   const storeDownloadMode = useAppStore(s => s.downloadMode)
   const downloadMode = typeof useAppStore.getState === 'function' ? useAppStore.getState().downloadMode : storeDownloadMode
@@ -59,7 +80,27 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
   const [isCustomCloudPath, setIsCustomCloudPath] = useState(!isPresetCloudPath)
 
   const currentVersion = (typeof window !== 'undefined' && window.api?.version) || pkg.version
+  const isReturningUser = hasExistingUserPreferences({
+    hasCompletedInitialSetup,
+    lastSetupVersion,
+    localDestRoot,
+    downloadHistory
+  })
+  const resolvedModeInput = propMode ?? setupWizardMode
+  const activeMode: 'onboarding' | 'whatsnew' =
+    resolvedModeInput === 'onboarding'
+      ? 'onboarding'
+      : resolvedModeInput === 'whatsnew'
+        ? 'whatsnew'
+        : isReturningUser
+          ? 'whatsnew'
+          : 'onboarding'
   const isUpdate = Boolean(lastSetupVersion && lastSetupVersion !== currentVersion)
+  const defaultReleaseVersion =
+    RELEASE_CHANGELOG.find(entry => entry.version === currentVersion)?.version ||
+    RELEASE_CHANGELOG[0]?.version ||
+    currentVersion
+  const [selectedReleaseVersion, setSelectedReleaseVersion] = useState<string>(defaultReleaseVersion)
 
   useEffect(() => {
     let mounted = true
@@ -122,6 +163,142 @@ export function SetupWizardModal({ initialStep = 1, showModal: propShowModal }: 
     setLastSetupVersion(currentVersion)
     setHasCompletedInitialSetup(true)
     setShowSetupWizardModal(false)
+    setSetupWizardMode?.('auto')
+  }
+
+  const handleJumpToFeature = (target: ReleaseFeatureTarget): void => {
+    const state = useAppStore.getState()
+    state.setActiveTab(target.tab)
+    if (target.settingsNav || target.scheduleViewMode) {
+      state.setPendingJumpTarget({
+        tab: target.tab,
+        settingsNav: target.settingsNav,
+        scheduleViewMode: target.scheduleViewMode,
+        ts: Date.now()
+      })
+    }
+    handleComplete()
+  }
+
+  if (activeMode === 'whatsnew') {
+    const activeEntry =
+      RELEASE_CHANGELOG.find(entry => entry.version === selectedReleaseVersion) ||
+      RELEASE_CHANGELOG[0]
+    return (
+      <div className={`ui-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center bg-black/55 backdrop-blur-md p-4 sm:p-6 ${visible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'}`}>
+        <div data-state={visible ? 'open' : 'closed'} className={`ui-modal-card relative w-full max-w-3xl max-h-[90vh] flex flex-col rounded-3xl border border-bd bg-surface-1 shadow-2xl overflow-hidden ${visible ? 'opacity-100' : 'opacity-0'}`}>
+          <div className="border-b border-bd bg-surface-2/40 px-6 sm:px-8 pt-6 pb-5 space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-3 py-1 text-xs font-semibold text-accent border border-accent/20">
+                <span>✨ 版本新功能导览 · v{currentVersion}</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleComplete}
+                className="text-text-4 hover:text-text-2 text-xs transition-colors cursor-pointer px-2 py-1 rounded-lg hover:bg-surface-3"
+                title="稍后可在「设置 → 关于」中随时重新打开"
+              >
+                关闭 ✕
+              </button>
+            </div>
+            <h1 className="text-lg sm:text-xl font-bold text-text-1">
+              {isUpdate
+                ? `已更新至 v${currentVersion}，来看看新版带来了哪些功能`
+                : `探索各个更新版本的新功能亮点`}
+            </h1>
+            <p className="text-xs text-text-3 leading-relaxed">
+              已保留您之前设置好的下载文件夹与个人偏好，无需重新配置；切换左侧版本号可了解每一代更新的具体用法与入口位置。
+            </p>
+          </div>
+
+          <div className="flex-1 min-h-0 flex flex-col sm:flex-row">
+            <aside className="sm:w-52 shrink-0 border-b sm:border-b-0 sm:border-r border-bd bg-surface-2/25 p-3 flex sm:flex-col gap-1.5 overflow-x-auto sm:overflow-y-auto">
+              {RELEASE_CHANGELOG.map((entry, idx) => {
+                const selected = entry.version === activeEntry?.version
+                const isLatestOrCurrent = entry.version === currentVersion || idx === 0
+                return (
+                  <button
+                    key={entry.version}
+                    type="button"
+                    onClick={() => setSelectedReleaseVersion(entry.version)}
+                    className={`shrink-0 text-left rounded-xl px-3 py-2.5 transition-all cursor-pointer border ${
+                      selected
+                        ? 'border-accent/40 bg-accent/10 text-accent shadow-2xs'
+                        : 'border-transparent hover:bg-surface-2 text-text-2'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs font-bold">v{entry.version}</span>
+                      {isLatestOrCurrent && (
+                        <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${selected ? 'bg-accent text-white' : 'bg-surface-3 text-text-3'}`}>
+                          {entry.version === currentVersion ? '当前' : '最新'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 truncate text-[11px] text-text-3 max-w-[160px]">
+                      {entry.headline}
+                    </div>
+                  </button>
+                )
+              })}
+            </aside>
+
+            {activeEntry && (
+              <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-lg bg-accent/10 px-2 py-0.5 font-mono text-xs font-bold text-accent">
+                      v{activeEntry.version}
+                    </span>
+                    <h2 className="text-base font-bold text-text-1">{activeEntry.headline}</h2>
+                  </div>
+                  <p className="text-xs text-text-3 leading-relaxed">{activeEntry.summary}</p>
+                </div>
+
+                <div className="space-y-3">
+                  {activeEntry.features.map((feat, i) => (
+                    <div
+                      key={`${activeEntry.version}_${i}`}
+                      className="rounded-2xl border border-bd bg-surface-2/40 p-4 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-text-1">{feat.title}</span>
+                        {feat.target && (
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToFeature(feat.target!)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-accent/30 bg-accent/10 px-2.5 py-1 text-2xs font-semibold text-accent hover:bg-accent hover:text-white transition-colors cursor-pointer"
+                          >
+                            <span>前往查看 ›</span>
+                          </button>
+                        )}
+                      </div>
+                      <div className="text-2xs font-medium text-accent/90">
+                        使用入口：{feat.whereToUse}
+                      </div>
+                      <p className="text-xs text-text-3 leading-relaxed">{feat.description}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between border-t border-bd bg-surface-2/40 px-6 sm:px-8 py-4">
+            <span className="text-2xs text-text-4">
+              可随时在「设置 → 关于 → 查看各版本新功能」重新打开
+            </span>
+            <button
+              type="button"
+              onClick={handleComplete}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-accent-light active:scale-98 transition-all cursor-pointer whitespace-nowrap"
+            >
+              <span>知道了，开始使用 ✓</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   const handleSelectFolder = async (): Promise<void> => {

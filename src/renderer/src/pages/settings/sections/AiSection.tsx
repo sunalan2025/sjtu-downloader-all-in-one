@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { pickPreferredLiveModel } from '@shared/utils'
 import { useAppStore } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
 import { DropdownSelect, type DropdownOption } from '../../../components/widgets'
 import type {
   AiProviderPreset,
+  AiUsageSummary,
   QoderQuotaPool,
   QoderQuotaSnapshot,
   QoderServiceStatus
@@ -22,15 +24,7 @@ function maskLocalKey(key: string): string {
   return `${key.slice(0, 12)}••••••${key.slice(-4)}`
 }
 
-function pickInitialModelFromLive(models: string[], current: string): string {
-  if (models.length === 0) return ''
-  const trimmed = current.trim()
-  if (trimmed && models.includes(trimmed)) return trimmed
-  const qwenFast = models.find(m => /qwen.*flash/i.test(m))
-  if (qwenFast) return qwenFast
-  const fast = models.find(m => /flash|mini|lite/i.test(m))
-  return fast || models[0]
-}
+const pickInitialModelFromLive = pickPreferredLiveModel
 
 const POOL_BAR_COLORS: Record<string, { bar: string; dot: string }> = {
   user: { bar: 'bg-accent', dot: 'bg-accent' },
@@ -46,6 +40,8 @@ export function AiSection() {
   const aiProviderPreset = useAppStore(s => s.aiProviderPreset)
   const aiEndpointUrl = useAppStore(s => s.aiEndpointUrl)
   const aiModel = useAppStore(s => s.aiModel)
+  const aiSummaryStyle = useAppStore(s => s.aiSummaryStyle)
+  const aiCustomSystemPrompt = useAppStore(s => s.aiCustomSystemPrompt)
   const setAiConfig = useAppStore(s => s.setAiConfig)
 
   const [qoderStatus, setQoderStatus] = useState<QoderServiceStatus | null>(null)
@@ -63,8 +59,45 @@ export function AiSection() {
   const [hasSavedCustomKey, setHasSavedCustomKey] = useState(false)
 
   const [testingAi, setTestingAi] = useState(false)
+  const [togglingMcp, setTogglingMcp] = useState(false)
+  const [usageSummary, setUsageSummary] = useState<AiUsageSummary | null>(null)
+  const [loadingUsage, setLoadingUsage] = useState(false)
   const [aiStatusMsg, setAiStatusMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const refreshUsageSummary = useCallback(async () => {
+    if (!window.api?.ai?.usageSummary) return
+    setLoadingUsage(true)
+    try {
+      const summary = await window.api.ai.usageSummary()
+      setUsageSummary(summary)
+    } catch {
+      /* ignore */
+    } finally {
+      setLoadingUsage(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshUsageSummary()
+  }, [refreshUsageSummary])
+
+  const handleToggleMcp = useCallback(async () => {
+    if (!window.api?.ai?.qoderSetMcpEnabled || togglingMcp) return
+    setTogglingMcp(true)
+    try {
+      const next = await window.api.ai.qoderSetMcpEnabled(!qoderStatus?.mcpEnabled)
+      setQoderStatus(next)
+      setAiStatusMsg({
+        ok: true,
+        text: next.mcpEnabled
+          ? '已开放本机只读 MCP 工具接口（仅允许查询，禁止写入与删除）'
+          : '已关闭本机 MCP 工具接口'
+      })
+    } finally {
+      setTogglingMcp(false)
+    }
+  }, [qoderStatus?.mcpEnabled, togglingMcp])
 
   const flashCopied = useCallback((tag: string, text: string) => {
     if (!text) return
@@ -327,16 +360,9 @@ export function AiSection() {
 
   return (
     <section className="space-y-6">
-      <div>
-        <h2 className="text-base font-bold text-text-1">AI 服务</h2>
-        <p className="mt-1 text-xs text-text-3">
-          使用交大合作 Qoder 免费额度总结课堂重点，并可在本机为 Cursor、Chatbox 等工具提供兼容接口
-        </p>
-      </div>
-
-      <div className="divide-y divide-bd border-t border-bd">
+      <div className="divide-y divide-bd">
         {/* 服务方式切换（对齐常规偏好行规范） */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5">
           <div className="space-y-1 max-w-md">
             <div className="text-sm font-medium text-text-1">AI 服务方式</div>
             <div className="text-xs text-text-3">
@@ -394,9 +420,6 @@ export function AiSection() {
                               ? '已关联交大账号'
                               : '未关联交大账号'}
                     </span>
-                  </div>
-                  <div className="text-xs text-text-3">
-                    退出交大账号时会自动停止服务并隔离权限；再次登录同一账号直接复用，不会重复创建凭证。
                   </div>
                 </div>
 
@@ -583,7 +606,7 @@ export function AiSection() {
                   )}
                 </div>
                 <div className="text-xs text-text-3">
-                  从服务实时拉取可用模型列表，自动同步最新模型
+                  公式较多时推荐选用 Max / Plus 模型
                 </div>
               </div>
 
@@ -632,6 +655,32 @@ export function AiSection() {
                   {testingAi ? '测试中…' : '测试连接'}
                 </button>
               </div>
+            </div>
+
+            {/* 应用内课堂 AI 总结使用入口指引 */}
+            <div className="rounded-2xl border border-bd bg-surface-2/60 p-4 shadow-2xs space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-sm font-bold text-text-1">在课程中如何使用 AI 课堂总结</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => useAppStore.getState().setActiveTab('audited')}
+                    className="rounded-lg border border-bd bg-surface-1 px-2.5 py-1 text-2xs font-medium text-text-2 hover:border-accent/40 hover:text-accent transition-colors cursor-pointer"
+                  >
+                    前往旁听课程 ›
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => useAppStore.getState().setActiveTab('canvas')}
+                    className="rounded-lg border border-bd bg-surface-1 px-2.5 py-1 text-2xs font-medium text-text-2 hover:border-accent/40 hover:text-accent transition-colors cursor-pointer"
+                  >
+                    前往 Canvas ›
+                  </button>
+                </div>
+              </div>
+              <p className="text-xs text-text-3">
+                在 Canvas 或旁听讲次中点击「预览与 AI 总结」即可进入课堂对话。
+              </p>
             </div>
 
             {/* 本机接口卡片（供 Cursor / Claude Code / Codex / Chatbox 等本机其他软件调用） */}
@@ -737,6 +786,51 @@ export function AiSection() {
                       </button>
                     </div>
                   </div>
+
+                  {/* 默认关闭的本机只读 MCP 开关与接入地址 */}
+                  <div className="pt-2.5 mt-2 border-t border-bd space-y-2">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <div className="text-xs font-semibold text-text-1">开放本机只读工具接口 (MCP)</div>
+                        <div className="text-2xs text-text-3">
+                          仅开放课程、日程、逐字稿与云盘目录只读查询，禁止任何下载、修改或删除。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="开放本机只读工具接口 (MCP)"
+                        aria-checked={Boolean(qoderStatus.mcpEnabled)}
+                        disabled={togglingMcp}
+                        onClick={() => void handleToggleMcp()}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors duration-150 disabled:opacity-50 ${
+                          qoderStatus.mcpEnabled ? 'bg-accent' : 'bg-surface-4'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-150 mt-0.5 ml-0.5 ${
+                            qoderStatus.mcpEnabled ? 'translate-x-4' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {qoderStatus.mcpEnabled && qoderStatus.mcpUrl && (
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                        <span className="w-36 shrink-0 text-xs text-text-3">MCP 地址 (JSON-RPC)</span>
+                        <code className="flex-1 min-w-0 truncate rounded-xl border border-bd bg-surface-1 px-3 py-1.5 font-mono text-xs text-text-1 select-all">
+                          {qoderStatus.mcpUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => flashCopied('mcpUrl', qoderStatus.mcpUrl || '')}
+                          className="shrink-0 rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface-3 cursor-pointer"
+                        >
+                          {copiedTag === 'mcpUrl' ? '已复制' : '复制'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div className="rounded-xl border border-dashed border-bd bg-surface-1/60 px-4 py-3 text-xs text-text-3">
@@ -839,6 +933,114 @@ export function AiSection() {
             </div>
           </div>
         )}
+
+        {/* 课堂总结风格与自定义系统提示词（交大 Qoder 与自定义接口共用） */}
+        <div className="pt-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="text-sm font-medium text-text-1">课堂总结风格</div>
+            <div className="shrink-0">
+              <Segmented
+                size="md"
+                value={aiSummaryStyle}
+                onChange={v => setAiConfig({ aiSummaryStyle: v as import('@shared/types').AiSummaryStyle })}
+                options={[
+                  { key: 'study_guide', label: '复习讲义（推荐）' },
+                  { key: 'detailed', label: '详尽笔记' },
+                  { key: 'exam_cram', label: '考前速览' }
+                ]}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-text-2" htmlFor="ai-custom-system-prompt">
+                自定义系统提示词（可选，留空使用默认模板）
+              </label>
+              {aiCustomSystemPrompt.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setAiConfig({ aiCustomSystemPrompt: '' })}
+                  className="text-2xs text-text-3 hover:text-accent cursor-pointer"
+                >
+                  恢复默认
+                </button>
+              )}
+            </div>
+            <textarea
+              id="ai-custom-system-prompt"
+              rows={3}
+              value={aiCustomSystemPrompt}
+              onChange={e => setAiConfig({ aiCustomSystemPrompt: e.target.value })}
+              placeholder="例如：请用中英双语对照整理专业术语，并在最后附 3 道自测思考题…"
+              className="w-full rounded-xl border border-bd bg-surface-1 px-3 py-2 text-xs text-text-1 placeholder:text-text-4 outline-none focus:border-accent resize-y"
+            />
+          </div>
+        </div>
+
+        {/* 全局 AI 用量统计（汇总主页 AI 助手、讲次对话与批量总结） */}
+        <div className="pt-5">
+          <div className="rounded-2xl border border-bd bg-surface-2/60 p-4 shadow-2xs space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-bold text-text-1">AI 用量统计</span>
+              <div className="flex items-center gap-2 text-2xs">
+                <button
+                  type="button"
+                  disabled={loadingUsage}
+                  onClick={() => void refreshUsageSummary()}
+                  className="text-text-3 hover:text-text-1 cursor-pointer disabled:opacity-50"
+                >
+                  {loadingUsage ? '刷新中…' : '刷新'}
+                </button>
+                {usageSummary && usageSummary.totalCalls > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await window.api?.ai?.usageClear?.()
+                      await refreshUsageSummary()
+                    }}
+                    className="text-text-3 hover:text-danger cursor-pointer"
+                  >
+                    清空统计
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {[
+                { label: '今日消耗', value: `${formatCredits(usageSummary?.todayTokens ?? 0)}` },
+                { label: '近 7 天', value: `${formatCredits(usageSummary?.last7DaysTokens ?? 0)}` },
+                { label: '累计 Token', value: `${formatCredits(usageSummary?.totalTokens ?? 0)}` },
+                { label: '调用次数', value: `${usageSummary?.totalCalls ?? 0} 次` }
+              ].map(card => (
+                <div
+                  key={card.label}
+                  className="rounded-xl border border-bd bg-surface-1 px-3 py-2 space-y-0.5"
+                >
+                  <div className="text-2xs text-text-3">{card.label}</div>
+                  <div className="font-mono text-sm font-semibold text-text-1">{card.value}</div>
+                </div>
+              ))}
+            </div>
+
+            {usageSummary && usageSummary.byModel.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {usageSummary.byModel.slice(0, 6).map(item => (
+                  <span
+                    key={item.model}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-bd bg-surface-1 px-2.5 py-1 text-2xs text-text-2"
+                  >
+                    <span className="font-mono text-text-1">{item.model}</span>
+                    <span className="font-mono text-text-3">
+                      {formatCredits(item.totalTokens)} ({item.calls}次)
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
     </section>
   )

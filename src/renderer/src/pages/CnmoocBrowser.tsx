@@ -243,6 +243,7 @@ export function CnmoocBrowser() {
 
   // ─── 扫描：课程列表 + 并行拉取每门课章节（仅 HTML，不预探直链） ───
   const scanStartedRef = useRef(false)
+  const autoRetryOnErrorRef = useRef(false)
   const runScan = useCallback(async (): Promise<void> => {
     resetCnmoocScanResults()
     await prefetchCnmoocCourses()
@@ -254,6 +255,15 @@ export function CnmoocBrowser() {
     scanStartedRef.current = true
     void runScan()
   }, [runScan, scanState])
+
+  // 若登录后台预加载因瞬态抖动失败，用户切入 CNMOOC 页时自动静默重试一次（最多一次，避免死循环）
+  useEffect(() => {
+    if (activeTab !== 'cnmooc') return
+    if (scanState !== 'error' || courses.length > 0) return
+    if (autoRetryOnErrorRef.current) return
+    autoRetryOnErrorRef.current = true
+    void runScan()
+  }, [activeTab, courses.length, runScan, scanState])
 
 
   // 搜索过滤课程

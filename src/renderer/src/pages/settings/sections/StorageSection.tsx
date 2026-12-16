@@ -53,14 +53,9 @@ export function StorageSection({
 
   return (
               <section className="space-y-6">
-                <div>
-                  <h2 className="text-base font-bold text-text-1">存储与下载</h2>
-                  <p className="mt-1 text-xs text-text-3">自定义课件与视频的存储策略、保存位置及同名冲突处理</p>
-                </div>
-
-                <div className="divide-y divide-bd border-t border-bd">
+                <div className="divide-y divide-bd">
                   {/* 行 1：存储目标模式 */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5">
                     <div className="space-y-1 max-w-sm">
                       <div className="text-sm font-medium text-text-1">存储目标模式</div>
                       <div className="text-xs text-text-3 leading-relaxed">

@@ -46,6 +46,16 @@ export interface FloatingCommandIslandProps {
   onStartDownload?: () => void
   /** 清空选择回调 */
   onClearSelection?: () => void
+  /** 是否在点击最右侧主按钮时附带生成 AI 总结（纯选项开关，不直接触发任务） */
+  includeAiSummary?: boolean
+  /** 切换「附带 AI 总结」勾选芯片的回调 */
+  onToggleIncludeAiSummary?: () => void
+  /** 已选中的可生成 AI 总结项数量（去重后） */
+  summarizableCount?: number
+  /** 触发“仅批量生成 AI 总结（不下载原文件）”回调（收口在最右侧主按钮下拉菜单中） */
+  onBatchAiSummarize?: () => void
+  /** 批量 AI 总结进行中状态 */
+  batchSummarizing?: boolean
   /** 视频画质与音频模式偏好（可受控覆盖） */
   videoQualityOption?: VideoQualityOption
   /** 本轮批量下载进度（done/downloading/uploading/failed/total 及 inflight 比例和）。
@@ -86,6 +96,11 @@ export function FloatingCommandIsland({
   downloadMode: _downloadMode,
   onStartDownload,
   onClearSelection,
+  includeAiSummary = false,
+  onToggleIncludeAiSummary,
+  summarizableCount = 0,
+  onBatchAiSummarize,
+  batchSummarizing = false,
   videoQualityOption: propVideoQuality,
   batchProgress,
   storeDownloading: propStoreDownloading
@@ -115,6 +130,27 @@ export function FloatingCommandIsland({
   const isAudioOnly = videoQualityOption === 'audio_only' || currentPerspective === 'audio'
   const activeTab = useAppStore((s) => s.activeTab)
   const islandRef = useRef<HTMLDivElement | null>(null)
+  const [ctaMenuOpen, setCtaMenuOpen] = useState(false)
+  const ctaMenuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!ctaMenuOpen) return
+    const onDocDown = (e: MouseEvent): void => {
+      if (ctaMenuRef.current && !ctaMenuRef.current.contains(e.target as Node)) {
+        setCtaMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setCtaMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDocDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDocDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [ctaMenuOpen])
+
   const perspectiveLabel = PERSPECTIVE_LABELS[currentPerspective] || '仅教师视角'
 
   const videoChipLabel = isAudioOnly
@@ -168,6 +204,10 @@ export function FloatingCommandIsland({
   const globalDownloading = useAppStore((s) => s.downloading)
   const storeDownloading = propStoreDownloading ?? globalDownloading
   const batchActive = batchProgress !== undefined && batchProgress.total > 0
+
+  useEffect(() => {
+    if (summarizableCount === 0 || storeDownloading) setCtaMenuOpen(false)
+  }, [summarizableCount, storeDownloading])
 
   const handleToggleCategory = useCallback(
     (category: 'files' | 'videos' | 'assignments' | 'pptPdf') => {
@@ -403,27 +443,122 @@ export function FloatingCommandIsland({
           )}
         </div>
       ) : (
-        <button
-          type="button"
-          role="button"
-          data-testid="floating-cta-download"
-          aria-label={selectedSummary.formattedSize && selectedSummary.formattedSize !== '0 B' ? `${effectiveActionLabels.ctaPrefix} ${selectedSummary.formattedSize}` : `${effectiveActionLabels.ctaPrefix} · 共 ${selectedSummary.totalItems} 项`}
-          onClick={handleStartDownload}
-          disabled={storeDownloading}
-          className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-accent to-sky-600 hover:from-accent-dark hover:to-sky-700 active:scale-[0.98] text-white font-semibold text-xs sm:text-sm shadow-md shadow-accent/25 hover:shadow-lg hover:shadow-accent/35 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 ${
-            storeDownloading ? 'opacity-60 cursor-not-allowed hover:from-accent hover:to-sky-600' : ''
-          }`}
-        >
-          {isWorkerActive && (
-            currentDownloadMode === 'cloud' && privateWorkerConfig?.storageMode === 'server_local'
-              ? <IconServer size={14} />
-              : <IconBolt size={14} />
+        <>
+          {/* 选项芯片：点击仅切换“附带 AI 总结”勾选状态，绝不直接启动任务 */}
+          {summarizableCount > 0 && onToggleIncludeAiSummary && (
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={includeAiSummary}
+              data-testid="floating-toggle-ai-summary"
+              title="勾选后点击右侧按钮将同步为所选讲次/文档生成 Markdown 总结（此处仅切换选项）"
+              onClick={onToggleIncludeAiSummary}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 ${
+                includeAiSummary
+                  ? 'border-accent/40 bg-accent/15 text-accent shadow-2xs font-semibold'
+                  : 'border-bd bg-surface-2 text-text-3 hover:border-bd-strong hover:text-text-1'
+              }`}
+            >
+              <span
+                className={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border text-[10px] leading-none transition-colors ${
+                  includeAiSummary
+                    ? 'border-accent bg-accent text-white'
+                    : 'border-bd-strong bg-surface-1 text-transparent'
+                }`}
+              >
+                ✓
+              </span>
+              <span>附带 AI 总结</span>
+              <span className="font-mono text-[11px] opacity-75">({summarizableCount})</span>
+            </button>
           )}
-          <span>{storeDownloading ? effectiveActionLabels.inProgressText : (selectedSummary.formattedSize && selectedSummary.formattedSize !== '0 B' ? `${effectiveActionLabels.ctaPrefix} ${selectedSummary.formattedSize}` : `${effectiveActionLabels.ctaPrefix} · 共 ${selectedSummary.totalItems} 项`)}</span>
-          {!storeDownloading && (
-            <span className="inline-flex items-center font-mono text-[11px] opacity-80 ml-0.5">⏎</span>
-          )}
-        </button>
+
+          {/* 最右侧唯一执行入口：主点击启动任务；右侧小箭头支持“仅生成 AI 总结（不下载原文件）” */}
+          <div ref={ctaMenuRef} className="relative inline-flex items-stretch shrink-0">
+            <button
+              type="button"
+              role="button"
+              data-testid="floating-cta-download"
+              aria-label={selectedSummary.formattedSize && selectedSummary.formattedSize !== '0 B' ? `${effectiveActionLabels.ctaPrefix} ${selectedSummary.formattedSize}` : `${effectiveActionLabels.ctaPrefix} · 共 ${selectedSummary.totalItems} 项`}
+              onClick={() => {
+                setCtaMenuOpen(false)
+                handleStartDownload()
+              }}
+              disabled={storeDownloading}
+              className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-gradient-to-r from-accent to-sky-600 hover:from-accent-dark hover:to-sky-700 active:scale-[0.98] text-white font-semibold text-xs sm:text-sm shadow-md shadow-accent/25 hover:shadow-lg hover:shadow-accent/35 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 ${
+                summarizableCount > 0 && onBatchAiSummarize && !storeDownloading
+                  ? 'rounded-l-xl'
+                  : 'rounded-xl'
+              } ${
+                storeDownloading ? 'opacity-60 cursor-not-allowed hover:from-accent hover:to-sky-600' : ''
+              }`}
+            >
+              {isWorkerActive && (
+                currentDownloadMode === 'cloud' && privateWorkerConfig?.storageMode === 'server_local'
+                  ? <IconServer size={14} />
+                  : <IconBolt size={14} />
+              )}
+              <span>
+                {storeDownloading
+                  ? effectiveActionLabels.inProgressText
+                  : selectedSummary.formattedSize && selectedSummary.formattedSize !== '0 B'
+                    ? `${effectiveActionLabels.ctaPrefix} ${selectedSummary.formattedSize}${includeAiSummary && summarizableCount > 0 ? ' + AI' : ''}`
+                    : `${effectiveActionLabels.ctaPrefix} · 共 ${selectedSummary.totalItems} 项${includeAiSummary && summarizableCount > 0 ? ' + AI' : ''}`}
+              </span>
+              {!storeDownloading && (
+                <span className="inline-flex items-center font-mono text-[11px] opacity-80 ml-0.5">⏎</span>
+              )}
+            </button>
+
+            {summarizableCount > 0 && onBatchAiSummarize && !storeDownloading && (
+              <button
+                type="button"
+                data-testid="floating-cta-more-trigger"
+                aria-label="更多执行方式"
+                aria-expanded={ctaMenuOpen}
+                title="更多执行方式（如仅生成 AI 总结，不下载原文件）"
+                disabled={batchSummarizing}
+                onClick={() => setCtaMenuOpen(v => !v)}
+                className="inline-flex items-center justify-center px-2 py-2 rounded-r-xl border-l border-white/20 bg-sky-600 hover:bg-sky-700 text-white shadow-md shadow-accent/25 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor">
+                  <path
+                    fillRule="evenodd"
+                    d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+              </button>
+            )}
+
+            {ctaMenuOpen && summarizableCount > 0 && onBatchAiSummarize && (
+              <div
+                role="menu"
+                data-testid="floating-cta-more-menu"
+                className="absolute bottom-full right-0 mb-2 w-60 rounded-2xl border border-bd-strong bg-surface-1 dark:bg-[#1e1e22] p-1.5 shadow-xl z-50"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="floating-cta-batch-ai-only"
+                  disabled={batchSummarizing}
+                  onClick={() => {
+                    setCtaMenuOpen(false)
+                    onBatchAiSummarize()
+                  }}
+                  className="w-full flex flex-col items-start gap-0.5 rounded-xl px-3 py-2 text-left text-xs hover:bg-surface-2 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <span className="font-semibold text-text-1">
+                    {batchSummarizing ? 'AI 总结进行中…' : `仅生成 AI 总结（${summarizableCount} 项）`}
+                  </span>
+                  <span className="text-[11px] text-text-3">
+                    不下载视频或原文件，直接批量生成 Markdown 笔记
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        </>
       )}
       </div>
     </div>

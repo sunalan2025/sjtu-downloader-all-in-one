@@ -22,9 +22,12 @@ import { buildCloudRemoteSegments, resolveArchiveFolderSegments } from '../../sh
 import { downloadAssignmentArchive } from './assignment-download'
 import {
   downloadLectureTranscript,
+  downloadVsjtuLectureTranscript,
   exportCanvasSummaryDocx,
   fetchAiTranscript,
-  fetchCanvasTextSummary
+  fetchCanvasTextSummary,
+  fetchVsjtuTextSummary,
+  fetchVsjtuTranscript
 } from './transcript-download'
 import {
   listCourses,
@@ -58,8 +61,11 @@ import {
   scanCourse,
   scanCanvasClassVideos,
   setCachedLtiToken,
-  getCachedToken
+  getCachedToken,
+  ensureCanvasLtiToken
 } from './scanner'
+import { fetchPptSliceList, fetchVsjtuPptSliceList } from './ppt-download'
+import { resolveIvsVideoId } from './video-tokens'
 import {
   handlePptDownload,
   handlePptDownloadBatch
@@ -1020,15 +1026,40 @@ export function registerCanvasHandlers(): void {
     }
   })
 
-  // ─── 在线获取单讲课堂视频 AI 语音逐字稿（不写盘，用于客户端预览与全文检索） ───
+  // ─── 在线获取单讲课堂视频 AI 语音逐字稿（不写盘，支持 Canvas 与旁听双源；缺失凭据自动静默换票） ───
   handle('canvas:fetch-transcript', async (_event, opts: {
-    courseId: string | number
+    source?: 'canvas' | 'vsjtu'
+    courseId?: string | number
+    canvasCourseId?: string | number
     token?: string
+    auditedResourceId?: number
+    auditedRefId?: number
+    auditedVideoId?: number
   }) => {
     try {
+      if (opts.source === 'vsjtu' || (!opts.courseId && (opts.auditedRefId || opts.auditedVideoId))) {
+        const items = await fetchVsjtuTranscript({
+          resourceId: opts.auditedResourceId,
+          refId: opts.auditedRefId,
+          videoId: opts.auditedVideoId
+        })
+        return { ok: true, items }
+      }
+      if (!opts.courseId) {
+        return { ok: false, error: '缺少课堂讲次编号' }
+      }
       const session = getSession()
-      const token = opts.token || getCachedToken(opts.courseId)
-      if (!token) return { ok: false, error: '请先进入课程完成扫描以获取视频访问凭据' }
+      let token = opts.token || null
+      if (!token) {
+        const ensured = await ensureCanvasLtiToken(session, {
+          canvasCourseId: opts.canvasCourseId,
+          videoCourseId: opts.courseId
+        })
+        if (!ensured.token) {
+          return { ok: false, error: ensured.error || '自动获取视频凭据失败，请稍后重试' }
+        }
+        token = ensured.token
+      }
       const items = await fetchAiTranscript(session, token, opts.courseId)
       return { ok: true, items }
     } catch (err) {
@@ -1036,17 +1067,170 @@ export function registerCanvasHandlers(): void {
     }
   })
 
-  // ─── 在线获取单讲课堂视频官方概要与思维导图 (/v1/course/ai/textSummary) ───
+  // ─── 在线获取单讲课堂视频官方概要与思维导图（支持 Canvas 与旁听双源；缺失凭据自动静默换票） ───
   handle('canvas:fetch-text-summary', async (_event, opts: {
-    courseId: string | number
+    source?: 'canvas' | 'vsjtu'
+    courseId?: string | number
+    canvasCourseId?: string | number
     token?: string
+    auditedResourceId?: number
+    auditedRefId?: number
+    auditedVideoId?: number
   }) => {
     try {
+      if (opts.source === 'vsjtu' || (!opts.courseId && (opts.auditedRefId || opts.auditedVideoId))) {
+        const data = await fetchVsjtuTextSummary({
+          resourceId: opts.auditedResourceId,
+          refId: opts.auditedRefId,
+          videoId: opts.auditedVideoId
+        })
+        return { ok: true, data }
+      }
+      if (!opts.courseId) {
+        return { ok: false, error: '缺少课堂讲次编号' }
+      }
       const session = getSession()
-      const token = opts.token || getCachedToken(opts.courseId)
-      if (!token) return { ok: false, error: '请先进入课程完成扫描以获取视频访问凭据' }
+      let token = opts.token || null
+      if (!token) {
+        const ensured = await ensureCanvasLtiToken(session, {
+          canvasCourseId: opts.canvasCourseId,
+          videoCourseId: opts.courseId
+        })
+        if (!ensured.token) {
+          return { ok: false, error: ensured.error || '自动获取视频凭据失败，请稍后重试' }
+        }
+        token = ensured.token
+      }
       const data = await fetchCanvasTextSummary(session, token, opts.courseId)
       return { ok: true, data }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  // ─── 在线获取单讲 PPT 幻灯片切片列表（供弹窗左侧在线翻页预览，支持 Canvas 与旁听双源） ───
+  handle('canvas:fetch-ppt-slices', async (_event, opts: {
+    source: 'canvas' | 'vsjtu'
+    canvasCourseId?: string | number
+    videoCourseId?: string | number
+    ivsVideoId?: string | number
+    auditedRefId?: number
+  }) => {
+    try {
+      if (opts.source === 'vsjtu') {
+        if (!opts.auditedRefId) return { ok: false, error: '缺少旁听讲次编号' }
+        const slices = await fetchVsjtuPptSliceList(opts.auditedRefId)
+        return {
+          ok: true,
+          slices: slices.map((s, idx) => ({
+            index: idx + 1,
+            url: s.pptImgUrl,
+            createSec: Number(s.createSec || 0)
+          }))
+        }
+      }
+      if (!opts.ivsVideoId) return { ok: false, error: '当前讲次暂无 PPT 幻灯片记录' }
+      const session = getSession()
+      const ensured = await ensureCanvasLtiToken(session, {
+        canvasCourseId: opts.canvasCourseId,
+        videoCourseId: opts.videoCourseId
+      })
+      if (!ensured.token) {
+        return { ok: false, error: ensured.error || '自动获取课堂 PPT 凭据失败，请稍后重试' }
+      }
+      const realId = await resolveIvsVideoId(session, ensured.token, String(opts.ivsVideoId))
+      if (!realId || !Number.isFinite(realId)) {
+        return { ok: true, slices: [] }
+      }
+      const slices = await fetchPptSliceList(session, ensured.token, realId)
+      return {
+        ok: true,
+        slices: slices.map((s, idx) => ({
+          index: idx + 1,
+          url: s.pptImgUrl,
+          createSec: Number(s.createSec || 0)
+        }))
+      }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  // ─── 代理拉取单张 PPT 幻灯片图片并 LRU 缓存返回 data URL（绕开 Referer 防盗链与 HTTP CSP 拦截） ───
+  const pptPreviewImageCache = new Map<string, string>()
+  const PPT_PREVIEW_CACHE_MAX = 60
+  const isTrustedPptImageUrl = (rawUrl: string): boolean => {
+    try {
+      const u = new URL(rawUrl)
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+      const host = u.hostname.toLowerCase()
+      return (
+        host === 'sjtu.edu.cn' ||
+        host.endsWith('.sjtu.edu.cn') ||
+        host === 'sjtu.cn' ||
+        host.endsWith('.sjtu.cn')
+      )
+    } catch {
+      return false
+    }
+  }
+
+  handle('canvas:fetch-ppt-image-data-url', async (_event, url: string) => {
+    try {
+      const trimmed = (url || '').trim()
+      if (!trimmed || !isTrustedPptImageUrl(trimmed)) {
+        return { ok: false, error: '不支持的幻灯片图片地址' }
+      }
+      const cached = pptPreviewImageCache.get(trimmed)
+      if (cached) {
+        pptPreviewImageCache.delete(trimmed)
+        pptPreviewImageCache.set(trimmed, cached)
+        return { ok: true, dataUrl: cached }
+      }
+
+      const headers = {
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        Referer: 'https://v.sjtu.edu.cn/'
+      }
+      const tryFetchBuf = async (
+        fn: (input: string, init?: RequestInit) => Promise<Response>
+      ): Promise<{ buf: Buffer; mime: string } | null> => {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 15_000)
+        try {
+          const resp = await fn(trimmed, { method: 'GET', headers, signal: controller.signal })
+          if (!resp.ok) return null
+          const ab = await resp.arrayBuffer()
+          if (ab.byteLength === 0) return null
+          const rawMime = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim()
+          const mime = rawMime.startsWith('image/') ? rawMime : 'image/jpeg'
+          return { buf: Buffer.from(ab), mime }
+        } catch {
+          return null
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+
+      const ses = getSession()
+      let fetched =
+        ses && typeof ses.fetch === 'function'
+          ? await tryFetchBuf(ses.fetch.bind(ses))
+          : null
+      if (!fetched) {
+        fetched = await tryFetchBuf(fetch)
+      }
+      if (!fetched) {
+        return { ok: false, error: '幻灯片图片加载失败' }
+      }
+
+      const dataUrl = `data:${fetched.mime};base64,${fetched.buf.toString('base64')}`
+      pptPreviewImageCache.set(trimmed, dataUrl)
+      if (pptPreviewImageCache.size > PPT_PREVIEW_CACHE_MAX) {
+        const oldestKey = pptPreviewImageCache.keys().next().value
+        if (oldestKey) pptPreviewImageCache.delete(oldestKey)
+      }
+      return { ok: true, dataUrl }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
@@ -1055,13 +1239,23 @@ export function registerCanvasHandlers(): void {
   // ─── 导出单讲 Canvas 官方 AI 概要 Word 文档 (.docx) ───
   handle('canvas:export-summary-docx', async (_event, opts: {
     courseId: string | number
+    canvasCourseId?: string | number
     defaultName?: string
     token?: string
   }) => {
     try {
       const session = getSession()
-      const token = opts.token || getCachedToken(opts.courseId)
-      if (!token) return { ok: false, error: '请先进入课程完成扫描以获取视频访问凭据' }
+      let token = opts.token || null
+      if (!token) {
+        const ensured = await ensureCanvasLtiToken(session, {
+          canvasCourseId: opts.canvasCourseId,
+          videoCourseId: opts.courseId
+        })
+        if (!ensured.token) {
+          return { ok: false, error: ensured.error || '自动获取视频凭据失败，请稍后重试' }
+        }
+        token = ensured.token
+      }
       const safeName = sanitizeFsName(opts.defaultName || `课堂概要_${opts.courseId}.docx`)
       const dlg = await dialog.showSaveDialog({
         title: '保存 Canvas 官方概要文档',
@@ -1084,6 +1278,7 @@ export function registerCanvasHandlers(): void {
     videoSession?: { beginTime: string; teacher: string; classroom: string }
     destRoot: string
     courseId: string | number
+    canvasCourseId?: string | number
     namingTemplate?: string
     exportSrt?: boolean
     exportMarkdown?: boolean
@@ -1091,25 +1286,34 @@ export function registerCanvasHandlers(): void {
   }) => {
     try {
       const session = getSession()
-      const token = getCachedToken(opts.courseId)
-      if (!token) return { ok: false, error: '请先扫描课程获取课堂视频凭据' }
-      return await downloadLectureTranscript(session, { ...opts, token })
+      const ensured = await ensureCanvasLtiToken(session, {
+        canvasCourseId: opts.canvasCourseId,
+        videoCourseId: opts.courseId
+      })
+      if (!ensured.token) return { ok: false, error: ensured.error || '自动获取视频凭据失败，请稍后重试' }
+      return await downloadLectureTranscript(session, { ...opts, token: ensured.token })
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   })
 
-  // ─── 批量导出多讲课堂实录 AI 语音逐字稿与字幕 ───
+  // ─── 批量导出多讲课堂实录 AI 语音逐字稿与字幕（支持 Canvas 与旁听双源） ───
   handle('canvas:transcript-download-batch', async (_event, opts: {
+    source?: 'canvas' | 'vsjtu'
     taskId?: string
     courseName: string
     term?: string
     destRoot: string
     namingTemplate?: string
+    canvasCourseId?: string | number
     lectures: Array<{
       lectureName: string
       videoBaseName: string
-      courseId: string | number
+      courseId?: string | number
+      resourceId?: number
+      refId?: number
+      videoId?: number
+      category?: string
       videoSession?: { beginTime: string; teacher: string; classroom: string }
     }>
     exportSrt?: boolean
@@ -1117,10 +1321,22 @@ export function registerCanvasHandlers(): void {
     includeOfficialSummary?: boolean
   }) => {
     try {
+      const isVsjtu = opts.source === 'vsjtu'
       const session = getSession()
-      const fallbackToken = opts.lectures[0] ? getCachedToken(opts.lectures[0].courseId) : null
-      if (!opts.lectures.some(l => getCachedToken(l.courseId))) {
-        return { ok: false, error: '请先扫描课程获取课堂视频凭据' }
+      let fallbackToken: string | null = null
+      if (!isVsjtu) {
+        const firstCourseId = opts.lectures[0]?.courseId
+        fallbackToken = firstCourseId ? getCachedToken(firstCourseId) : null
+        if (!fallbackToken && (opts.canvasCourseId || firstCourseId)) {
+          const ensured = await ensureCanvasLtiToken(session, {
+            canvasCourseId: opts.canvasCourseId,
+            videoCourseId: firstCourseId
+          })
+          fallbackToken = ensured.token
+        }
+        if (!fallbackToken && !opts.lectures.some(l => l.courseId && getCachedToken(l.courseId))) {
+          return { ok: false, error: '自动获取课堂视频凭据失败，请刷新课程列表或检查登录状态' }
+        }
       }
 
       const total = opts.lectures.length
@@ -1144,11 +1360,6 @@ export function registerCanvasHandlers(): void {
 
       for (let i = 0; i < total; i++) {
         const lec = opts.lectures[i]
-        const lecToken = getCachedToken(lec.courseId) || fallbackToken
-        if (!lecToken) {
-          results.push({ lectureName: lec.lectureName, ok: false, error: '缺少该课程的视频访问凭据，请先重新扫描课程' })
-          continue
-        }
         if (opts.taskId) {
           emitCanvasTaskSnapshot({
             taskId: opts.taskId,
@@ -1166,20 +1377,45 @@ export function registerCanvasHandlers(): void {
           })
         }
 
-        const r = await downloadLectureTranscript(session, {
-          courseName: opts.courseName,
-          term: opts.term,
-          lectureName: lec.lectureName,
-          videoBaseName: lec.videoBaseName,
-          videoSession: lec.videoSession,
-          destRoot: opts.destRoot,
-          courseId: lec.courseId,
-          token: lecToken,
-          namingTemplate: opts.namingTemplate,
-          exportSrt: opts.exportSrt ?? true,
-          exportMarkdown: opts.exportMarkdown ?? true,
-          includeOfficialSummary: opts.includeOfficialSummary ?? true
-        })
+        let r: { ok: boolean; srtPath?: string; mdPath?: string; count?: number; error?: string }
+        if (isVsjtu) {
+          r = await downloadVsjtuLectureTranscript({
+            courseName: opts.courseName,
+            term: opts.term,
+            category: lec.category,
+            lectureName: lec.lectureName,
+            videoBaseName: lec.videoBaseName,
+            videoSession: lec.videoSession,
+            destRoot: opts.destRoot,
+            resourceId: lec.resourceId,
+            refId: lec.refId,
+            videoId: lec.videoId,
+            namingTemplate: opts.namingTemplate,
+            exportSrt: opts.exportSrt ?? true,
+            exportMarkdown: opts.exportMarkdown ?? true,
+            includeOfficialSummary: opts.includeOfficialSummary ?? true
+          })
+        } else {
+          const lecToken = (lec.courseId ? getCachedToken(lec.courseId) : null) || fallbackToken
+          if (!lecToken || !lec.courseId) {
+            results.push({ lectureName: lec.lectureName, ok: false, error: '缺少该课程的视频访问凭据，请先重新扫描课程' })
+            continue
+          }
+          r = await downloadLectureTranscript(session, {
+            courseName: opts.courseName,
+            term: opts.term,
+            lectureName: lec.lectureName,
+            videoBaseName: lec.videoBaseName,
+            videoSession: lec.videoSession,
+            destRoot: opts.destRoot,
+            courseId: lec.courseId,
+            token: lecToken,
+            namingTemplate: opts.namingTemplate,
+            exportSrt: opts.exportSrt ?? true,
+            exportMarkdown: opts.exportMarkdown ?? true,
+            includeOfficialSummary: opts.includeOfficialSummary ?? true
+          })
+        }
 
         results.push({ lectureName: lec.lectureName, ...r })
 

@@ -137,6 +137,13 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
       for (const f of allFiles) {
         const tid = fileTaskId(c.courseId, f.fileId)
         totalFilesBytes += f.size || 0
+        const lowerName = f.displayName.trim().toLowerCase()
+        const isSummarizableDoc =
+          Boolean(f.url) &&
+          (lowerName.endsWith('.pdf') ||
+            lowerName.endsWith('.txt') ||
+            lowerName.endsWith('.md') ||
+            lowerName.endsWith('.markdown'))
         fileItems.push({
           id: tid,
           name: f.displayName,
@@ -145,7 +152,25 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
           selected: selected.has(tid),
           onToggle: () => toggleSelect(tid),
           onDownloadSingle: () => void handleDownloadSingleFile(c.courseId, f),
-          renderExtra: <FileRowProgress tid={tid} />
+          renderExtra: <FileRowProgress tid={tid} />,
+          lecturePreview: isSummarizableDoc
+            ? {
+                platform: 'canvas',
+                previewKind: 'document',
+                courseName: c.name,
+                term: c.term,
+                categoryName: '课程文件',
+                taskId: tid,
+                canvasCourseId: c.courseId,
+                documentFile: {
+                  fileId: f.fileId,
+                  url: f.url,
+                  fileName: f.displayName
+                },
+                summaryDedupeKey: `canvas_doc_${c.courseId}_${f.fileId}`,
+                candidateFileNames: [f.displayName]
+              }
+            : undefined
         })
       }
     }
@@ -158,12 +183,16 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
         if (l.teacher) {
           const buildPreview = (fileName: string, isAudioItem: boolean) => ({
             platform: 'canvas' as const,
+            previewKind: 'media' as const,
             courseName: c.name,
             term: c.term,
             categoryName: isAudioItem ? '课堂原声音频' : '课堂视频',
             taskId: lectureStreamTaskId(c.courseId, l.lectureNum, isAudioItem ? 'teacher' : 'teacher'),
             isAudio: isAudioItem,
+            canvasCourseId: c.courseId,
             videoCourseId: l.teacher?.courId || c.courseId,
+            ivsVideoId: l.teacher?.videoId,
+            summaryDedupeKey: `canvas_lec_${c.courseId}_${l.lectureNum}`,
             candidateFileNames: [fileName]
           })
           if (isAudioOnly) {
@@ -234,7 +263,23 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
     )
     for (const item of pptPdfItems) {
       const lectureNum = Number(item.id.split('_').at(-1))
+      const matchedLecture = lec?.find(l => l.lectureNum === lectureNum)
       item.onDownloadSingle = () => { void handleDownloadSinglePpt(c.courseId, lectureNum) }
+      if (matchedLecture?.teacher) {
+        item.lecturePreview = {
+          platform: 'canvas',
+          previewKind: 'ppt',
+          courseName: c.name,
+          term: c.term,
+          categoryName: 'PPT课件 (PDF/图片)',
+          taskId: item.id,
+          canvasCourseId: c.courseId,
+          videoCourseId: matchedLecture.teacher.courId || c.courseId,
+          ivsVideoId: matchedLecture.teacher.videoId,
+          summaryDedupeKey: `canvas_lec_${c.courseId}_${lectureNum}`,
+          candidateFileNames: [item.name]
+        }
+      }
     }
     if (mv) {
       for (const t of mv.iframes) {

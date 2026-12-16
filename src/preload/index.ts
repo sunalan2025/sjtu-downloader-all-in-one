@@ -121,6 +121,8 @@ const api = {
     qoderStatus: (): Promise<QoderServiceStatus> => ipcRenderer.invoke('ai:qoder-status'),
     qoderSetEnabled: (enabled: boolean): Promise<QoderServiceStatus> =>
       ipcRenderer.invoke('ai:qoder-set-enabled', enabled),
+    qoderSetMcpEnabled: (enabled: boolean): Promise<QoderServiceStatus> =>
+      ipcRenderer.invoke('ai:qoder-set-mcp-enabled', enabled),
     qoderAuthorize: (opts?: { showWindow?: boolean }): Promise<QoderAuthorizeResult> =>
       ipcRenderer.invoke('ai:qoder-authorize', opts),
     qoderRotateKey: (): Promise<{
@@ -141,16 +143,201 @@ const api = {
     }): Promise<{ ok: boolean; latencyMs?: number; error?: string }> =>
       ipcRenderer.invoke('ai:test-connection', payload),
     summarizeLecture: (payload: {
+      requestId?: string
       provider?: AiProviderPreset
       endpointUrl?: string
       model?: string
       courseName: string
       lectureTitle: string
+      canvasCourseId?: number | string
+      videoCourseId?: number | string
+      ivsVideoId?: string
       transcriptItems?: Array<{ startTime: number; endTime: number; text: string }>
+      auditedResourceId?: number
       auditedRefId?: number
+      auditedVideoId?: number
+      documentFile?: { url: string; fileName: string }
       customNotes?: string
+      summaryStyle?: import('../shared/types').AiSummaryStyle
+      customSystemPrompt?: string
     }): Promise<{ ok: boolean; markdown?: string; error?: string }> =>
-      ipcRenderer.invoke('ai:summarize-lecture', payload)
+      ipcRenderer.invoke('ai:summarize-lecture', payload),
+    summarizeToFile: (payload: {
+      requestId?: string
+      provider?: AiProviderPreset
+      endpointUrl?: string
+      model?: string
+      courseName: string
+      term?: string
+      lectureTitle: string
+      fileBaseName?: string
+      destRoot?: string
+      cloudUserToken?: string
+      cloudDestRoot?: string
+      downloadMode?: 'local' | 'cloud' | 'both'
+      canvasCourseId?: number | string
+      videoCourseId?: number | string
+      ivsVideoId?: string
+      auditedResourceId?: number
+      auditedRefId?: number
+      auditedVideoId?: number
+      documentFile?: { url: string; fileName: string }
+      customNotes?: string
+      summaryStyle?: import('../shared/types').AiSummaryStyle
+      customSystemPrompt?: string
+    }): Promise<{ ok: boolean; filePath?: string; cloudPath?: string; markdown?: string; error?: string }> =>
+      ipcRenderer.invoke('ai:summarize-to-file', payload),
+    extractDocumentPreview: (payload: {
+      url: string
+      fileName: string
+    }): Promise<{ ok: boolean; text?: string; pageCount?: number; scannedPdf?: boolean; error?: string }> =>
+      ipcRenderer.invoke('ai:extract-document-preview', payload),
+    cancelSummarize: (requestId: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('ai:cancel-summarize', requestId),
+    onSummarizeStream: (cb: (ev: import('../shared/types').AiSummarizeStreamEvent) => void): (() => void) =>
+      subscribe('ai:summarize-stream', cb),
+    loadChatSession: (lectureKey: string): Promise<import('../shared/types').AiLectureSession | null> =>
+      ipcRenderer.invoke('ai:chat-load-session', lectureKey),
+    clearChatSession: (lectureKey: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('ai:chat-clear-session', lectureKey),
+    rollbackChatSession: (payload: {
+      lectureKey: string
+      messageId: string
+    }): Promise<{
+      ok: boolean
+      session?: import('../shared/types').AiLectureSession
+      restoredPrompt?: string
+      error?: string
+    }> => ipcRenderer.invoke('ai:chat-rollback', payload),
+    sendChatMessage: (payload: {
+      requestId?: string
+      lectureKey: string
+      userMessage: string
+      provider?: AiProviderPreset
+      endpointUrl?: string
+      model?: string
+      courseName: string
+      lectureTitle: string
+      canvasCourseId?: number | string
+      videoCourseId?: number | string
+      ivsVideoId?: string
+      transcriptItems?: Array<{ startTime: number; endTime: number; text: string }>
+      officialSummary?: import('../shared/types').CanvasLectureTextSummary | null
+      auditedResourceId?: number
+      auditedRefId?: number
+      auditedVideoId?: number
+      documentFile?: { url: string; fileName: string }
+      summaryStyle?: import('../shared/types').AiSummaryStyle
+      customSystemPrompt?: string
+    }): Promise<{
+      ok: boolean
+      session?: import('../shared/types').AiLectureSession
+      message?: import('../shared/types').AiChatMessage
+      error?: string
+    }> => ipcRenderer.invoke('ai:chat-send', payload),
+    cancelChat: (requestId: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('ai:chat-cancel', requestId),
+    onChatStream: (cb: (ev: import('../shared/types').AiChatStreamEvent) => void): (() => void) =>
+      subscribe('ai:chat-stream', cb),
+    copilotSyncContext: (
+      snapshot: Partial<import('../shared/types').AiCopilotAppSnapshot>
+    ): Promise<{ ok: boolean }> => ipcRenderer.invoke('ai:copilot-sync-context', snapshot),
+    copilotListSessions: (): Promise<import('../shared/types').AiCopilotSessionMeta[]> =>
+      ipcRenderer.invoke('ai:copilot-list-sessions'),
+    copilotLoadSession: (
+      sessionId: string
+    ): Promise<import('../shared/types').AiCopilotSession | null> =>
+      ipcRenderer.invoke('ai:copilot-load-session', sessionId),
+    copilotCreateSession: (): Promise<import('../shared/types').AiCopilotSession | null> =>
+      ipcRenderer.invoke('ai:copilot-create-session'),
+    copilotDeleteSession: (sessionId: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('ai:copilot-delete-session', sessionId),
+    copilotRollback: (payload: {
+      sessionId: string
+      messageId: string
+    }): Promise<{
+      ok: boolean
+      session?: import('../shared/types').AiCopilotSession
+      restoredPrompt?: string
+      error?: string
+    }> => ipcRenderer.invoke('ai:copilot-rollback', payload),
+    copilotRollbackTasks: (payload: {
+      sessionId?: string
+      approvalId?: string
+      taskIds: string[]
+    }): Promise<{
+      ok: boolean
+      canceledCount: number
+      skippedDoneCount: number
+      session?: import('../shared/types').AiCopilotSession | null
+      error?: string
+    }> => ipcRenderer.invoke('ai:copilot-rollback-tasks', payload),
+    copilotSendMessage: (payload: {
+      requestId?: string
+      sessionId?: string
+      userMessage: string
+      provider?: AiProviderPreset
+      endpointUrl?: string
+      model?: string
+      customSystemPrompt?: string
+    }): Promise<{
+      ok: boolean
+      session?: import('../shared/types').AiCopilotSession
+      message?: import('../shared/types').AiCopilotMessage
+      error?: string
+    }> => ipcRenderer.invoke('ai:copilot-send', payload),
+    copilotCancel: (requestId: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('ai:copilot-cancel', requestId),
+    copilotResolveApproval: (payload: {
+      approvalId: string
+      approved: boolean
+      overrides?: { localDestDir?: string }
+    }): Promise<{ ok: boolean }> => ipcRenderer.invoke('ai:copilot-resolve-approval', payload),
+    copilotResolveQuestion: (payload: {
+      questionId: string
+      answer: string | null
+    }): Promise<{ ok: boolean }> => ipcRenderer.invoke('ai:copilot-resolve-question', payload),
+    copilotCompactSession: (payload: {
+      sessionId: string
+      provider?: AiProviderPreset
+      endpointUrl?: string
+      model?: string
+    }): Promise<{
+      ok: boolean
+      session?: import('../shared/types').AiCopilotSession
+      error?: string
+    }> => ipcRenderer.invoke('ai:copilot-compact-session', payload),
+    onCopilotStream: (
+      cb: (ev: import('../shared/types').AiCopilotStreamEvent) => void
+    ): (() => void) => subscribe('ai:copilot-stream', cb),
+    usageSummary: (): Promise<import('../shared/types').AiUsageSummary | null> =>
+      ipcRenderer.invoke('ai:usage-summary'),
+    usageClear: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('ai:usage-clear')
+  },
+  feedback: {
+    reportRendererLog: (payload: {
+      level?: import('../shared/types').AppLogLevel
+      scope?: string
+      message: string
+    }): Promise<{ ok: boolean }> => ipcRenderer.invoke('app:report-renderer-log', payload),
+    getSanitizedLogs: (
+      limit?: number
+    ): Promise<{ ok: boolean; logsText: string; hasDirectEndpoint: boolean; logsDir: string }> =>
+      ipcRenderer.invoke('app:get-sanitized-logs', limit),
+    openLogsDir: (): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('app:open-logs-dir'),
+    submit: (
+      payload: import('../shared/types').FeedbackSubmitPayload
+    ): Promise<import('../shared/types').FeedbackSubmitResult> =>
+      ipcRenderer.invoke('app:submit-feedback', payload),
+    exportReport: (
+      payload: import('../shared/types').FeedbackSubmitPayload
+    ): Promise<{ ok: boolean; filePath?: string; error?: string }> =>
+      ipcRenderer.invoke('app:export-feedback-report', payload),
+    openGithubIssue: (
+      payload: import('../shared/types').FeedbackSubmitPayload
+    ): Promise<{ ok: boolean; reportMarkdown?: string; error?: string }> =>
+      ipcRenderer.invoke('app:open-feedback-issue', payload)
   },
   // ─── 应用内自动更新（asset 取 check-update 缓存；下载到 temp → spawn 安装器 → quit 释放文件锁） ───
   /** 下载当前平台安装包到临时目录（进度经 onUpdateProgress 推送） */
@@ -430,25 +617,53 @@ const api = {
     /** 订阅作业归档进度事件 */
     onAssignmentProgress: (cb: (p: { taskId?: string; current: number; total: number; phase: string; assignmentName?: string }) => void) =>
       subscribe<{ taskId?: string; current: number; total: number; phase: string; assignmentName?: string }>('canvas:assignment-progress', cb),
-    /** 在线获取单讲课堂视频 AI 语音逐字稿（不落盘，支持客户端同步预览与检索） */
-    fetchTranscript: (courseId: string | number, token?: string): Promise<{
+    /** 在线获取单讲课堂视频 AI 语音逐字稿（不落盘，支持 Canvas 与旁听双源） */
+    fetchTranscript: (
+      courseId?: string | number,
+      token?: string,
+      canvasCourseId?: string | number,
+      auditedOpts?: { source?: 'canvas' | 'vsjtu'; auditedResourceId?: number; auditedRefId?: number; auditedVideoId?: number }
+    ): Promise<{
       ok: boolean
       items?: Array<{ startTime: number; endTime: number; text: string }>
       error?: string
-    }> => ipcRenderer.invoke('canvas:fetch-transcript', { courseId, token }),
-    /** 在线获取单讲课堂实录官方概要与思维导图 (/v1/course/ai/textSummary) */
-    fetchTextSummary: (courseId: string | number, token?: string): Promise<{
+    }> => ipcRenderer.invoke('canvas:fetch-transcript', { courseId, token, canvasCourseId, ...auditedOpts }),
+    /** 在线获取单讲课堂实录官方概要与思维导图（支持 Canvas 与旁听双源） */
+    fetchTextSummary: (
+      courseId?: string | number,
+      token?: string,
+      canvasCourseId?: string | number,
+      auditedOpts?: { source?: 'canvas' | 'vsjtu'; auditedResourceId?: number; auditedRefId?: number; auditedVideoId?: number }
+    ): Promise<{
       ok: boolean
       data?: CanvasLectureTextSummary | null
       error?: string
-    }> => ipcRenderer.invoke('canvas:fetch-text-summary', { courseId, token }),
+    }> => ipcRenderer.invoke('canvas:fetch-text-summary', { courseId, token, canvasCourseId, ...auditedOpts }),
+    /** 在线获取单讲 PPT 幻灯片切片列表（供弹窗左侧在线翻页预览） */
+    fetchPptSlices: (opts: {
+      source: 'canvas' | 'vsjtu'
+      canvasCourseId?: string | number
+      videoCourseId?: string | number
+      ivsVideoId?: string | number
+      auditedRefId?: number
+    }): Promise<{
+      ok: boolean
+      slices?: Array<{ index: number; url: string; createSec: number }>
+      error?: string
+    }> => ipcRenderer.invoke('canvas:fetch-ppt-slices', opts),
+    /** 通过主进程带 Referer 与交大会话代理获取单张 PPT 切片的 data URL（防防盗链与 HTTP CSP 裂图） */
+    fetchPptImageDataUrl: (url: string): Promise<{
+      ok: boolean
+      dataUrl?: string
+      error?: string
+    }> => ipcRenderer.invoke('canvas:fetch-ppt-image-data-url', url),
     /** 导出单讲 Canvas 官方 AI 概要 Word 文档 (.docx) */
-    exportSummaryDocx: (courseId: string | number, defaultName?: string, token?: string): Promise<{
+    exportSummaryDocx: (courseId: string | number, defaultName?: string, token?: string, canvasCourseId?: string | number): Promise<{
       ok: boolean
       path?: string
       canceled?: boolean
       error?: string
-    }> => ipcRenderer.invoke('canvas:export-summary-docx', { courseId, defaultName, token }),
+    }> => ipcRenderer.invoke('canvas:export-summary-docx', { courseId, defaultName, token, canvasCourseId }),
     /** 导出单讲课堂实录 AI 语音逐字稿与字幕 (.srt / .md) */
     downloadTranscript: (opts: {
       courseName: string
@@ -464,8 +679,9 @@ const api = {
       includeOfficialSummary?: boolean
     }): Promise<{ ok: boolean; srtPath?: string; mdPath?: string; count?: number; error?: string }> =>
       ipcRenderer.invoke('canvas:transcript-download', opts),
-    /** 批量导出多讲课堂实录 AI 语音逐字稿与字幕 */
+    /** 批量导出多讲课堂实录 AI 语音逐字稿与字幕（支持 Canvas 与旁听双源） */
     downloadTranscriptBatch: (opts: {
+      source?: 'canvas' | 'vsjtu'
       taskId?: string
       courseName: string
       term?: string
@@ -474,7 +690,11 @@ const api = {
       lectures: Array<{
         lectureName: string
         videoBaseName: string
-        courseId: string | number
+        courseId?: string | number
+        resourceId?: number
+        refId?: number
+        videoId?: number
+        category?: string
         videoSession?: { beginTime: string; teacher: string; classroom: string }
       }>
       exportSrt?: boolean

@@ -126,7 +126,7 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'sjtu-course-downloader',
-      version: 5,
+      version: 6,
       migrate: (persistedState: unknown, version: number) => {
         const state = (persistedState ?? {}) as Record<string, unknown>
         if (version < 3 && state) {
@@ -149,6 +149,14 @@ export const useAppStore = create<AppState>()(
             state.videoQualityOption = APP_DEFAULTS.videoQualityOption
           }
           delete state.hlsTranscodeMaxHeight
+        }
+        if (version < 6 && state) {
+          const preset = state.aiProviderPreset as string | undefined
+          const model = typeof state.aiModel === 'string' ? state.aiModel.trim() : ''
+          // 将旧版本自动落盘的默认模型重置为空，由实时模型列表平滑切换至 DeepSeek-Flash
+          if ((!preset || preset === 'qoder') && /^qwen3\.[78]-flash$/i.test(model)) {
+            state.aiModel = ''
+          }
         }
         if (state && (state.activeTab === 'settings' || state.activeTab === 'transfer' || state.activeTab === 'cloudpan' || state.activeTab === 'library')) {
           state.activeTab = (state.lastCourseTab as string) || 'canvas'
@@ -271,7 +279,10 @@ export const useAppStore = create<AppState>()(
         aiProviderPreset: state.aiProviderPreset,
         aiEndpointUrl: state.aiEndpointUrl,
         aiModel: state.aiModel,
+        aiSummaryStyle: state.aiSummaryStyle,
+        aiCustomSystemPrompt: state.aiCustomSystemPrompt,
         aiAppendSummaryToNotes: state.aiAppendSummaryToNotes,
+        autoAiSummaryForAudited: state.autoAiSummaryForAudited,
         canvasAssignmentOptions: state.canvasAssignmentOptions,
         privateWorkerConfig: state.privateWorkerConfig
           ? { ...state.privateWorkerConfig, authToken: '' }

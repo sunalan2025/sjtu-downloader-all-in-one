@@ -75,6 +75,7 @@ export function ListView({
   groupByTerm = true,
   onDownloadSingle,
   onInspectFile,
+  onPreviewLecture,
   onDownloadCourse: _onDownloadCourse,
   perspective,
   onPerspectiveChange,
@@ -90,6 +91,7 @@ export function ListView({
   groupByTerm?: boolean
   onDownloadSingle?: (item: NetdiskFileItem, course?: NetdiskCourseItem, category?: NetdiskCategoryItem) => void
   onInspectFile?: (item: NetdiskFileItem) => void
+  onPreviewLecture?: (item: NetdiskFileItem) => void
   onDownloadCourse?: (course: NetdiskCourseItem) => void
   perspective?: VideoPerspective
   onPerspectiveChange?: (perspective: VideoPerspective) => void
@@ -266,6 +268,14 @@ export function ListView({
                 if (item.disabled) return
                 item.onToggle()
               }}
+              onDoubleClick={() => {
+                if (item.disabled) return
+                if (item.lecturePreview && onPreviewLecture) {
+                  onPreviewLecture(item)
+                } else {
+                  onInspectFile?.(item)
+                }
+              }}
               className={`group drive-row outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent ${
                 item.selected ? 'bg-accent/10 ring-1 ring-inset ring-accent/30' : ''
               } ${item.disabled ? 'opacity-60 cursor-not-allowed hover:bg-transparent' : 'cursor-pointer'}`}
@@ -315,6 +325,20 @@ export function ListView({
                     : (item.assignmentMeta ? '无截止时间' : (item.date || '—'))}
                 </span>
                 {item.renderExtra && <div className="min-w-[96px]">{item.renderExtra}</div>}
+                {!item.disabled && item.lecturePreview && onPreviewLecture && (
+                  <button
+                    type="button"
+                    data-testid="lecture-ai-preview-btn"
+                    title="打开视频预览、逐字稿与 AI 课堂总结"
+                    onClick={e => {
+                      e.stopPropagation()
+                      onPreviewLecture(item)
+                    }}
+                    className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-bd bg-surface-2 px-2 text-xs font-medium text-text-2 transition-all hover:border-accent/40 hover:bg-accent/10 hover:text-accent cursor-pointer"
+                  >
+                    <span>AI 总结 / 预览</span>
+                  </button>
+                )}
                 {!item.disabled && (onDownloadSingle || item.onDownloadSingle || item.onDownload) && (
                   <button
                     type="button"

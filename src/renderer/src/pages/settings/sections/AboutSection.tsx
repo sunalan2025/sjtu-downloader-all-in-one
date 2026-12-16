@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useAppStore } from '../../../store/app'
 import pkg from '../../../../../../package.json'
 
@@ -14,17 +15,14 @@ export function AboutSection({
 }: AboutSectionProps) {
   const autoDownloadUpdate = useAppStore(s => s.autoDownloadUpdate)
   const setAutoDownloadUpdate = useAppStore(s => s.setAutoDownloadUpdate)
+  const openFeedbackModal = useAppStore(s => s.openFeedbackModal)
+  const [logsActionError, setLogsActionError] = useState<string | null>(null)
 
   return (
               <section className="space-y-6">
-                <div>
-                  <h2 className="text-base font-bold text-text-1">关于与更新</h2>
-                  <p className="mt-1 text-xs text-text-3">客户端版本状态、后台自动更新与初始化向导重置</p>
-                </div>
-
-                <div className="divide-y divide-bd border-t border-bd">
+                <div className="divide-y divide-bd">
                   {/* 版本信息卡片 */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5">
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">
                         <span className="text-sm font-bold text-text-1">交大课程转存助手</span>
@@ -58,7 +56,7 @@ export function AboutSection({
                     <div className="space-y-1 max-w-sm">
                       <div className="text-sm font-medium text-text-1">新版本后台自动下载</div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        检测到新版本时在后台自动下载安装包，下载就绪后提示安装，不强制打断当前操作。
+                        检测到新版本时后台下载，就绪后再提示安装。
                       </div>
                     </div>
                     <button
@@ -76,23 +74,73 @@ export function AboutSection({
                     </button>
                   </div>
 
-                  {/* 重新运行设置向导 */}
+                  {/* 版本新功能导览 & 初始偏好向导 */}
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
                     <div className="space-y-1 max-w-sm">
-                      <div className="text-sm font-medium text-text-1">重新运行设置向导</div>
+                      <div className="text-sm font-medium text-text-1">版本新功能导览与初始设置</div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        重新打开偏好配置向导，快速确认或重置常用默认偏好与存储配置。
+                        查看版本更新亮点，或重新配置初始目录与偏好。
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        useAppStore.getState().setShowSetupWizardModal(true)
-                      }}
-                      className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-semibold text-text-2 hover:text-accent hover:border-accent transition-all cursor-pointer shadow-2xs shrink-0"
-                    >
-                      🚀 重新运行设置向导
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const s = useAppStore.getState()
+                          s.setSetupWizardMode('whatsnew')
+                          s.setShowSetupWizardModal(true)
+                        }}
+                        className="rounded-xl border border-accent/40 bg-accent/10 px-3.5 py-1.5 text-xs font-semibold text-accent hover:bg-accent/20 transition-all cursor-pointer shadow-2xs"
+                      >
+                        ✨ 查看各版本新功能
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const s = useAppStore.getState()
+                          s.setSetupWizardMode('onboarding')
+                          s.setShowSetupWizardModal(true)
+                        }}
+                        className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-semibold text-text-2 hover:text-accent hover:border-accent transition-all cursor-pointer shadow-2xs"
+                      >
+                        重新设置初始偏好
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 反馈与运行日志诊断 */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
+                    <div className="space-y-1 max-w-sm">
+                      <div className="text-sm font-medium text-text-1">反馈建议与诊断日志</div>
+                      <div className="text-xs text-text-3 leading-relaxed">
+                        遇到问题可一键附带脱敏运行日志提交反馈，或查看本地日志文件。
+                      </div>
+                      {logsActionError && (
+                        <div className="text-2xs text-danger">{logsActionError}</div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openFeedbackModal({ type: 'bug' })}
+                        className="rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-light transition-all cursor-pointer shadow-2xs"
+                      >
+                        提交反馈与建议
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setLogsActionError(null)
+                          const res = await window.api?.feedback?.openLogsDir?.()
+                          if (res && !res.ok) {
+                            setLogsActionError(res.error || '无法打开日志目录')
+                          }
+                        }}
+                        className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-medium text-text-2 hover:text-text-1 hover:bg-surface-3 transition-all cursor-pointer shadow-2xs"
+                      >
+                        打开日志目录
+                      </button>
+                    </div>
                   </div>
 
                   {/* 开源与技术说明 */}
@@ -103,7 +151,7 @@ export function AboutSection({
                       <span>Electron + React + TypeScript + Tailwind CSS</span>
                     </div>
                     <p className="leading-relaxed">
-                      专为上海交通大学在校师生打造的开源工具。所有网络请求仅直连学校内网及官方教学平台，数据全链路硬件级加密保护。
+                      面向上海交通大学师生的开源课程工具，所有请求均直连学校官方教学平台，账号凭据仅保存在本机加密存储中。
                     </p>
                   </div>
                 </div>

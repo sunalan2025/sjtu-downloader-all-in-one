@@ -7,6 +7,7 @@ import { SelectionSurface } from '../file-manager/SelectionSurface'
 import type { SelectionMenuRequest } from '../file-manager/ContextMenu'
 import { useDirectory } from './useDirectory'
 import { sortItems } from './directory'
+import { isDirectoryNotFoundError } from './path-reconcile'
 
 export interface FileSelection {
   item: CloudPanItem
@@ -190,9 +191,20 @@ function DirectoryColumn({
       {directory.loading ? (
         <div className="p-4 text-xs text-text-3 ui-loading-breathe" role="status">正在读取文件夹…</div>
       ) : directory.error ? (
-        <EmptyState title="加载失败">
-          <p>{directory.error}</p>
-          <Button onClick={onRetry}>重试</Button>
+        <EmptyState title={isDirectoryNotFoundError(directory.error) ? '文件夹已不存在' : '加载失败'}>
+          <p>
+            {isDirectoryNotFoundError(directory.error)
+              ? '该文件夹可能已被删除或移动。'
+              : directory.error}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {isDirectoryNotFoundError(directory.error) && path.length > 0 && (
+              <Button variant="primary" onClick={() => onNavigate(path.slice(0, -1))}>
+                返回上级目录
+              </Button>
+            )}
+            <Button onClick={onRetry}>重试</Button>
+          </div>
         </EmptyState>
       ) : (
         <FileList

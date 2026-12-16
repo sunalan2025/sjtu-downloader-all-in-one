@@ -9,8 +9,10 @@ import { useAppStore } from '../../store/app'
 import { estimateResourceSize, getDownloadActionLabels } from '@shared/utils'
 import { FloatingCommandIsland, type VideoPerspective, type CategorySelectionState } from '../../components/FloatingCommandIsland'
 import { computeBatchStats } from '../../download/progress'
+import { collectDeduplicatedSummaryTargets, runBatchAiSummaries } from '../../download/batch-ai-summary'
 import { NetdiskCourseExplorerProps, resolveCategoryChipKey, type NetdiskFileItem } from './model'
 import { FileDetailInspector } from './Inspectors'
+import { LecturePreviewModal } from './LecturePreviewModal'
 import { Dialog } from '../../components/ui'
 import { ColumnView } from './ColumnView'
 import { ListView } from './ListView'
@@ -60,6 +62,12 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   hasActiveExtraFilter = false
 }: NetdiskCourseExplorerProps) {
   const [detailFile, setDetailFile] = useState<NetdiskFileItem | null>(null)
+  const [previewTarget, setPreviewTarget] = useState<{
+    item: NetdiskFileItem
+    initialTab?: 'transcript' | 'official' | 'ai'
+  } | null>(null)
+  const [batchSummarizing, setBatchSummarizing] = useState(false)
+  const [includeAiSummary, setIncludeAiSummary] = useState(false)
   const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
   const setGlobalSearchQuery = useAppStore(s => s.setGlobalSearchQuery)
   const activeSearchInSubdir =
@@ -135,6 +143,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   }, [pendingJumpTarget, navState.courseId, navState.level, navState.categoryId, sourceCourses, viewMode, navigateTo, setGlobalSearchQuery, setPendingJumpTarget])
   const onNavigate: NetdiskCourseExplorerProps['onNavigate'] = next => {
     setDetailFile(null)
+    setPreviewTarget(null)
     if (!useAppStore.getState().pendingJumpTarget) {
       setGlobalSearchQuery('')
     }
@@ -144,6 +153,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   const history = useNavigationHistory(navState, onNavigate, JSON.stringify(sourceCourses.map(course => course.id)))
   const filterChanged = () => {
     setDetailFile(null)
+    setPreviewTarget(null)
   }
   const storeDownloadMode = useAppStore(s => s.downloadMode)
   const effectiveStoreMode = typeof useAppStore.getState === 'function' ? useAppStore.getState().downloadMode : storeDownloadMode
@@ -243,6 +253,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       }
     }
 
+    const selectedPreviewCandidates: NetdiskFileItem[] = []
     const relevantCourses = isSingleCourse ? [currentCourse!] : courses
     for (const c of relevantCourses) {
       for (const cat of c.categories) {
@@ -251,6 +262,9 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
         for (const item of cat.items) {
           if (item.selected) {
             totalItems++
+            if (item.lecturePreview && !item.disabled) {
+              selectedPreviewCandidates.push(item)
+            }
             if (chipKey === 'files') {
               filesCount++
               fileBytes += item.size || 0
@@ -296,6 +310,8 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       pptPdfCount: pptCount
     })
 
+    const summaryTargets = collectDeduplicatedSummaryTargets(selectedPreviewCandidates)
+
     return {
       courseCount,
       categoryCount,
@@ -306,6 +322,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       videoCount,
       assignCount,
       pptCount,
+      summaryTargets,
       isSingleCourse,
       effectivePerspective
     }
@@ -367,6 +384,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   )
 
   const handleClearSelection = useCallback(() => {
+    setIncludeAiSummary(false)
     if (isSingleCourse && currentCourse) {
       if (currentCourse.state !== 'none') currentCourse.onToggle()
     } else {
@@ -375,6 +393,23 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       }
     }
   }, [isSingleCourse, currentCourse, courses])
+
+  const triggerBatchAiSummaries = useCallback(() => {
+    if (batchSummarizing || selectedStats.summaryTargets.length === 0) return
+    setBatchSummarizing(true)
+    showToast(`已启动 ${selectedStats.summaryTargets.length} 项批量 AI 总结，可在传输中心查看进度`, 'info')
+    void runBatchAiSummaries(selectedStats.summaryTargets)
+      .then(res => {
+        if (res.failed === 0 && res.done > 0) {
+          showToast(`已完成 ${res.done} 份 AI 课堂总结 (.md)，可在传输中心直接打开`, 'success')
+        } else if (res.done > 0) {
+          showToast(`AI 总结完成 ${res.done} 份，失败 ${res.failed} 份（${res.firstError || '请查看传输中心'}）`, 'info')
+        } else if (res.firstError) {
+          showToast(`批量 AI 总结失败：${res.firstError}`, 'info')
+        }
+      })
+      .finally(() => setBatchSummarizing(false))
+  }, [batchSummarizing, selectedStats.summaryTargets, showToast])
 
   // ── 本轮批量下载进度（供岛的进度环）：复用领域层 computeBatchStats 统一口径 ──
   const storeDownloading = useAppStore(s => s.downloading)
@@ -387,12 +422,18 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   )
 
   const handleStartDownload = useCallback(() => {
+    const shouldAlsoRunAi =
+      includeAiSummary &&
+      selectedStats.summaryTargets.length > 0 &&
+      !(useAppStore.getState().autoAiSummaryForAudited && selectedStats.summaryTargets.every(t => t.preview.platform === 'audited'))
+
     // [Bug Fix] 原兜底链 course.onDownload → onDownloadCourse → courses[0].onDownload
     // 在旁听/好大学页三环皆空 → 岛的主按钮点击无任何反应。改为优先走页面级
     // onStartDownload 提交函数（各页 onDownload），仅 Column 视图 inspector 走
     // onDownloadCourse / course.onDownload（那两个视图不挂岛）。
     if (onStartDownload) {
       onStartDownload()
+      if (shouldAlsoRunAi) triggerBatchAiSummaries()
       return
     }
     if (isSingleCourse && currentCourse?.onDownload) {
@@ -413,7 +454,8 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       // 兜底链末环（courses[0]?.onDownload?.()）删除：单课程下载是 inspector 的职责，
       // 岛是批量提交入口，无回调可用时保持静默而非随机下载列表第一门课。
     }
-  }, [onStartDownload, isSingleCourse, currentCourse, onDownloadCourse, courses])
+    if (shouldAlsoRunAi) triggerBatchAiSummaries()
+  }, [includeAiSummary, selectedStats.summaryTargets, onStartDownload, isSingleCourse, currentCourse, onDownloadCourse, courses, triggerBatchAiSummaries])
 
   if (courses.length === 0 && !emptySearchPlaceholder) {
     return <div className="h-full w-full">{emptyPlaceholder}</div>
@@ -703,6 +745,12 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
               groupByTerm={groupByTerm}
               onDownloadSingle={onDownloadSingle}
               onInspectFile={setDetailFile}
+              onPreviewLecture={item =>
+                setPreviewTarget({
+                  item,
+                  initialTab: item.lecturePreview?.platform === 'audited' ? 'ai' : undefined
+                })
+              }
               onDownloadCourse={onDownloadCourse}
               perspective={perspective}
               onPerspectiveChange={onPerspectiveChange}
@@ -720,6 +768,12 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
               groupByTerm={groupByTerm}
               onDownloadSingle={onDownloadSingle}
               onInspectFile={setDetailFile}
+              onPreviewLecture={item =>
+                setPreviewTarget({
+                  item,
+                  initialTab: item.lecturePreview?.platform === 'audited' ? 'ai' : undefined
+                })
+              }
               onDownloadCourse={onDownloadCourse}
               perspective={perspective}
               onPerspectiveChange={onPerspectiveChange}
@@ -753,6 +807,11 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
           perspective={selectedStats.effectivePerspective ?? perspective ?? currentCourse?.perspective}
           onStartDownload={handleStartDownload}
           onClearSelection={handleClearSelection}
+          includeAiSummary={includeAiSummary}
+          onToggleIncludeAiSummary={() => setIncludeAiSummary(v => !v)}
+          summarizableCount={selectedStats.summaryTargets.length}
+          batchSummarizing={batchSummarizing}
+          onBatchAiSummarize={triggerBatchAiSummaries}
           batchProgress={batchProgress}
           downloadMode={currentDownloadMode}
         />
@@ -760,10 +819,37 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
 
       {/* Toast 提示浮条 */}
       {detailFile && <Dialog title="课件详情" onClose={() => setDetailFile(null)}>
-        <FileDetailInspector item={currentCategory?.items.find(item => item.id === detailFile.id) ?? detailFile}
-          course={currentCourse} category={currentCategory} onClose={() => setDetailFile(null)}
-          onDownloadSingle={onDownloadSingle} downloadMode={currentDownloadMode} />
+        <FileDetailInspector
+          item={currentCategory?.items.find(item => item.id === detailFile.id) ?? detailFile}
+          course={currentCourse}
+          category={currentCategory}
+          onClose={() => setDetailFile(null)}
+          onDownloadSingle={onDownloadSingle}
+          downloadMode={currentDownloadMode}
+          inDialog
+          onOpenPreview={target => {
+            setDetailFile(null)
+            setPreviewTarget({ item: target })
+          }}
+        />
       </Dialog>}
+      <LecturePreviewModal
+        open={Boolean(previewTarget)}
+        onClose={() => setPreviewTarget(null)}
+        title={previewTarget?.item.name || ''}
+        preview={previewTarget?.item.lecturePreview}
+        isAudio={previewTarget?.item.type === 'M4A' || previewTarget?.item.type === 'MP3'}
+        initialTab={previewTarget?.initialTab}
+        onTriggerDownload={
+          previewTarget && !previewTarget.item.disabled
+            ? () => {
+                const targetItem = previewTarget.item
+                if (onDownloadSingle) onDownloadSingle(targetItem, currentCourse, currentCategory)
+                else (targetItem.onDownloadSingle ?? targetItem.onDownload)?.()
+              }
+            : undefined
+        }
+      />
       <Toast toast={toast} onClose={hideToast} />
       {properties && <PropertiesDialog files={properties} onClose={() => setProperties(null)} />}
     </div>

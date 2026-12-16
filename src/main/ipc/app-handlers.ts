@@ -6,13 +6,40 @@ import {
   Notification,
   shell
 } from 'electron'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, extname, isAbsolute, normalize } from 'node:path'
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, extname, isAbsolute, join, normalize } from 'node:path'
+import { tmpdir } from 'node:os'
 import { request as httpsRequest } from 'node:https'
 import { getDefaultLocalDownloadsDir, normalizeComparePath } from '../utils/paths'
 import { registerPlayableMediaPath, toMediaProtocolUrl } from '../utils/media-protocol'
+import {
+  formatSanitizedLogsText,
+  getAppLogsDirectory
+} from '../utils/logger'
+import {
+  buildFeedbackDiagnosticMarkdown,
+  buildGithubFeedbackIssueUrl,
+  resolveFeedbackEndpoint,
+  submitFeedbackReport
+} from '../feedback'
 import type {
+  AiChatMessage,
+  AiChatStreamEvent,
+  AiCopilotAppSnapshot,
+  AiCopilotMessage,
+  AiCopilotSession,
+  AiCopilotSessionMeta,
+  AiCopilotStreamEvent,
+  AiLectureSession,
   AiProviderPreset,
+  AiSummaryStyle,
+  AiUsageSummary,
+  AppLogLevel,
+  AuditCourseDetail,
+  CanvasLectureTextSummary,
+  DownloadTaskSpec,
+  FeedbackSubmitPayload,
+  FeedbackSubmitResult,
   QoderAuthorizeResult,
   QoderQuotaSnapshot,
   QoderServiceStatus,
@@ -20,8 +47,18 @@ import type {
   PrivateWorkerTunnelConfig,
   PrivateWorkerTaskPayload
 } from '../../shared/types'
-import { cancelAll } from '../download-engine/local'
-import { cloudCancelAll } from '../download-engine/cloud'
+import { V_SJTU_API } from '../../shared/types'
+import { cancelAll, cancelTask, pauseAll, pauseTask, resumeAll, resumeTask } from '../download-engine/local'
+import {
+  cloudCancelAll,
+  cloudCancelTask,
+  cloudPauseAll,
+  cloudPauseTask,
+  cloudResumeAll,
+  cloudResumeTask
+} from '../download-engine/cloud'
+import { getDownloadSnapshot } from '../download-engine/progress'
+import { startDownloadBatch } from './download-handlers'
 import { cancelAllWorkerTasks } from '../download-engine/worker-dispatch'
 import { hasOngoingTasks } from '../download-engine/shared'
 import { cleanupStaleDownloads } from '../cleanup'
@@ -33,7 +70,12 @@ import {
   installUpdate,
   setUpdateEmitter
 } from '../updater'
-import { isSafeExternalUrl, isNewerVersion } from '../../shared/utils'
+import {
+  buildCloudRemoteSegments,
+  isNewerVersion,
+  isSafeExternalUrl,
+  resolveArchiveFolderSegments
+} from '../../shared/utils'
 import {
   listMaskedCredentials,
   saveCredential,
@@ -47,7 +89,13 @@ import {
   getAiApiKeyForEndpoint,
   getAiApiKeyStatus
 } from '../credentials'
-import { summarizeLectureWithAi, testAiConnection, validateAiEndpointUrl } from '../ai/summarizer'
+import {
+  cleanSummaryFileBaseName,
+  summarizeLectureWithAi,
+  testAiConnection,
+  validateAiEndpointUrl
+} from '../ai/summarizer'
+import { extractRemoteDocumentText } from '../ai/document-extract'
 import { authorizeQoderWithJaccount } from '../ai/qoder-auth'
 import {
   clearQoderAuthData,
@@ -57,9 +105,47 @@ import {
   pickPreferredLiveModel,
   resolveQoderRuntimeConnection,
   rotateQoderLocalApiKey,
+  setQoderMcpEnabled,
   setQoderServiceEnabled
 } from '../ai/qoder-service'
-import { fetchVsjtuPptSliceList } from '../canvas/ppt-download'
+import {
+  getCopilotAppSnapshot,
+  globalApprovalGate,
+  globalQuestionGate,
+  updateCopilotAppSnapshot,
+  type AppToolCourseItem,
+  type AppToolRuntimeDeps
+} from '../ai/app-tool-registry'
+import { getCopilotSessionStore } from '../ai/copilot-session-store'
+import { compactCopilotSessionNow, runCopilotAgentTurn } from '../ai/copilot-agent'
+import { registerMcpToolRuntimeDeps } from '../ai/mcp-server'
+import { getAiUsageLedger } from '../ai/usage-ledger'
+import { fetchPptSliceList, fetchVsjtuPptSliceList, formatPptOcrNotes } from '../canvas/ppt-download'
+import {
+  fetchAiTranscript,
+  fetchCanvasTextSummary,
+  fetchVsjtuTextSummary,
+  fetchVsjtuTranscript
+} from '../canvas/transcript-download'
+import { getLectureChatMemoryStore } from '../ai/chat-memory-store'
+import {
+  estimateMessagesTokens,
+  estimateTextTokens,
+  runLectureAgentTurn,
+  selectActiveWindowMessages,
+  type LectureMaterialContext,
+  type LecturePptSlideText
+} from '../ai/lecture-agent'
+import { ensureCanvasLtiToken, scanCourse } from '../canvas/scanner'
+import { resolveIvsVideoId } from '../canvas/video-tokens'
+import { getSession as getCanvasSession } from '../canvas/auth-sso'
+import {
+  getCachedUserToken,
+  getSpaceInfo,
+  listDirectoryContents,
+  uploadLocalFileToCloud
+} from '../cloudpan'
+import { ensureVsjtuLogin, vsjtuFetch } from '../auth'
 import { sanitizeFsName } from '../canvas/api'
 import {
   testPrivateWorker,
@@ -80,6 +166,64 @@ import {
   resolveAppIcon,
   showMainWindow
 } from '../window'
+import { sjtuSession } from '../session'
+
+const activeAiSummarizeControllers = new Map<string, AbortController>()
+const lectureMaterialCache = new Map<string, { cachedAt: number; material: LectureMaterialContext }>()
+const copilotCourseItemUrlCache = new Map<string, { url: string; title: string }>()
+const LECTURE_MATERIAL_CACHE_TTL_MS = 10 * 60_000
+
+async function fetchAndCompressSlideDataUrl(url: string, signal?: AbortSignal): Promise<string | null> {
+  const tryFetch = async (
+    fn: (input: string, init?: RequestInit) => Promise<Response>
+  ): Promise<Buffer | null> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 20_000)
+    const onAbort = (): void => controller.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      const resp = await fn(url, {
+        headers: {
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          Referer: 'https://v.sjtu.edu.cn/'
+        },
+        signal: controller.signal
+      })
+      if (!resp.ok) return null
+      const ab = await resp.arrayBuffer()
+      return ab.byteLength > 0 ? Buffer.from(ab) : null
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  let buf = await tryFetch(fetch)
+  if (!buf && !signal?.aborted) {
+    const ses = sjtuSession()
+    if (ses && typeof ses.fetch === 'function') {
+      buf = await tryFetch(ses.fetch.bind(ses))
+    }
+  }
+  if (!buf || buf.byteLength === 0) return null
+
+  try {
+    const img = nativeImage.createFromBuffer(buf)
+    if (!img.isEmpty()) {
+      const size = img.getSize()
+      const resized = size.width > 1600 ? img.resize({ width: 1600 }) : img
+      const jpeg = resized.toJPEG(88)
+      if (jpeg.byteLength > 0) {
+        return `data:image/jpeg;base64,${jpeg.toString('base64')}`
+      }
+    }
+  } catch {
+    /* ignore and fall back to raw buffer */
+  }
+  return `data:image/jpeg;base64,${buf.toString('base64')}`
+}
 
 // ─── 新版本检查配置 ───
 const UPDATE_REPO = 'sunalan2025/sjtu-downloader-all-in-one'
@@ -589,6 +733,28 @@ export function registerAppHandlers(): void {
   )
 
   ipcMain.handle(
+    'ai:qoder-set-mcp-enabled',
+    async (event, enabled: boolean): Promise<QoderServiceStatus> => {
+      if (!validateIpcSender(event)) {
+        return {
+          enabled: false,
+          binaryAvailable: false,
+          running: false,
+          authorized: false,
+          authorizing: false,
+          baseUrl: '',
+          apiBaseUrl: '',
+          port: null,
+          apiKey: '',
+          mcpEnabled: false,
+          lastError: DEFAULT_UNTRUSTED_IPC_ERROR
+        }
+      }
+      return setQoderMcpEnabled(Boolean(enabled))
+    }
+  )
+
+  ipcMain.handle(
     'ai:qoder-authorize',
     async (
       event,
@@ -697,23 +863,1145 @@ export function registerAppHandlers(): void {
   )
 
   ipcMain.handle(
+    'ai:cancel-summarize',
+    async (event, requestId: string): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false }
+      }
+      const ctrl = activeAiSummarizeControllers.get(requestId)
+      if (ctrl) {
+        ctrl.abort()
+        activeAiSummarizeControllers.delete(requestId)
+      }
+      return { ok: true }
+    }
+  )
+
+  type AiSummarizePayload = {
+    requestId?: string
+    provider?: AiProviderPreset
+    endpointUrl?: string
+    model?: string
+    courseName: string
+    lectureTitle: string
+    canvasCourseId?: number | string
+    videoCourseId?: number | string
+    ivsVideoId?: string
+    transcriptItems?: Array<{ startTime: number; endTime: number; text: string }>
+    auditedResourceId?: number
+    auditedRefId?: number
+    auditedVideoId?: number
+    documentFile?: { url: string; fileName: string }
+    customNotes?: string
+    summaryStyle?: AiSummaryStyle
+    customSystemPrompt?: string
+  }
+
+  const runAiSummaryPipeline = async (
+    payload: AiSummarizePayload,
+    opts: {
+      signal?: AbortSignal
+      sendStream: (ev: Omit<import('../../shared/types').AiSummarizeStreamEvent, 'requestId'>) => void
+    }
+  ): Promise<{ ok: boolean; markdown?: string; error?: string }> => {
+    const { signal, sendStream } = opts
+    let resolvedEndpoint = payload.endpointUrl || ''
+    let resolvedKey = ''
+    let resolvedModel = (payload.model || '').trim()
+
+    if (payload.provider === 'qoder') {
+      sendStream({ type: 'status', status: '正在检查交大 Qoder 服务连接…' })
+      const conn = await resolveQoderRuntimeConnection()
+      if (!conn.ok || !conn.endpointUrl) {
+        const errMsg =
+          conn.error ||
+          '尚未开启交大 AI 服务，请前往「设置 → AI 服务」完成授权或配置自定义接口'
+        sendStream({ type: 'error', error: errMsg })
+        return { ok: false, error: errMsg }
+      }
+      resolvedEndpoint = conn.endpointUrl
+      resolvedKey = conn.apiKey || ''
+      if (!resolvedModel) {
+        const live = await fetchQoderModels()
+        resolvedModel = pickPreferredLiveModel(live.models)
+      }
+      if (!resolvedModel) {
+        const errMsg = '暂未获取到可用模型，请前往「设置 → AI 服务」刷新模型列表'
+        sendStream({ type: 'error', error: errMsg })
+        return { ok: false, error: errMsg }
+      }
+    } else {
+      if (!resolvedEndpoint.trim()) {
+        const errMsg = '尚未配置 AI 接口，请前往「设置 → AI 服务」授权交大 Qoder 或填写自定义接口'
+        sendStream({ type: 'error', error: errMsg })
+        return { ok: false, error: errMsg }
+      }
+      const endpointCheck = validateAiEndpointUrl(resolvedEndpoint)
+      if (!endpointCheck.ok) {
+        sendStream({ type: 'error', error: endpointCheck.error })
+        return { ok: false, error: endpointCheck.error }
+      }
+      const stored = await getAiApiKeyForEndpoint(resolvedEndpoint)
+      if (stored.originMismatch) {
+        const errMsg = '接口地址已切换，请重新输入并保存新地址对应的调用密钥'
+        sendStream({ type: 'error', error: errMsg })
+        return { ok: false, error: errMsg }
+      }
+      resolvedKey = stored.apiKey
+    }
+
+    let transcriptItems = payload.transcriptItems || []
+    let pptImageUrls: string[] = []
+    let combinedNotes = (payload.customNotes || '').trim()
+    const prepStartedAt = Date.now()
+    const cleanLog = (v: unknown) => String(v ?? '').replace(/[\r\n]+/g, ' ').slice(0, 120)
+    console.log(
+      `[ai] 开始总结任务 course="${cleanLog(payload.courseName)}" lecture="${cleanLog(payload.lectureTitle)}" provider=${cleanLog(payload.provider || 'custom')} model=${cleanLog(resolvedModel)}`
+    )
+
+    // 1. 静态文档 (PDF / TXT / MD) 在线正文提取
+    if (payload.documentFile?.url) {
+      sendStream({ type: 'status', status: `正在读取课件文本：${payload.documentFile.fileName}…` })
+      const docRes = await extractRemoteDocumentText(
+        getCanvasSession(),
+        payload.documentFile.url,
+        payload.documentFile.fileName,
+        signal
+      )
+      if (!docRes.ok || !docRes.text) {
+        if (!combinedNotes) {
+          const errMsg = docRes.error || '未能提取该课件的正文文本'
+          sendStream({ type: 'error', error: errMsg })
+          return { ok: false, error: errMsg }
+        }
+      } else {
+        const docBlock = `【课件文档正文（${payload.documentFile.fileName}，共 ${docRes.pageCount ?? 1} 页）】\n${docRes.text}`
+        combinedNotes = combinedNotes ? `${combinedNotes}\n\n${docBlock}` : docBlock
+      }
+    }
+
+    // 2. Canvas 讲次：如前端尚未拉取逐字稿（例如从 PPT 入口或批量任务触发），主进程自动静默换票拉取
+    if (!payload.documentFile && transcriptItems.length === 0 && payload.videoCourseId) {
+      sendStream({ type: 'status', status: '正在自动获取课堂逐字稿与讲次资料…' })
+      try {
+        const ses = getCanvasSession()
+        const ensured = await ensureCanvasLtiToken(ses, {
+          canvasCourseId: payload.canvasCourseId,
+          videoCourseId: payload.videoCourseId
+        })
+        if (ensured.token) {
+          const fetched = await fetchAiTranscript(ses, ensured.token, payload.videoCourseId)
+          if (fetched.length > 0) {
+            transcriptItems = fetched
+          } else if (payload.ivsVideoId) {
+            sendStream({ type: 'status', status: '该讲暂无语音逐字稿，正在读取 PPT 幻灯片切片…' })
+            const realIvsId = await resolveIvsVideoId(ses, ensured.token, payload.ivsVideoId)
+            if (realIvsId && Number.isFinite(realIvsId)) {
+              const slices = await fetchPptSliceList(ses, ensured.token, realIvsId)
+              pptImageUrls = slices.map(s => s.pptImgUrl).filter(Boolean)
+            }
+          }
+        }
+      } catch {
+        /* 容错继续，若有手动补充笔记仍可生成 */
+      }
+    }
+
+    // 3. 旁听讲次：优先融合「语音转写逐字稿 + PPT 自带 OCR 文字要点」；仅当无逐字稿时才回退多模态读全部 PPT 截图
+    if (!payload.documentFile && (payload.auditedRefId || payload.auditedVideoId)) {
+      sendStream({ type: 'status', status: '正在获取旁听语音逐字稿与 PPT 课件要点…' })
+      try {
+        const [fetchedTranscript, slices] = await Promise.all([
+          transcriptItems.length === 0
+            ? fetchVsjtuTranscript({
+                resourceId: payload.auditedResourceId,
+                refId: payload.auditedRefId,
+                videoId: payload.auditedVideoId
+              }).catch(() => [])
+            : Promise.resolve(transcriptItems),
+          payload.auditedRefId
+            ? fetchVsjtuPptSliceList(payload.auditedRefId).catch(() => [])
+            : Promise.resolve([])
+        ])
+        if (transcriptItems.length === 0 && fetchedTranscript.length > 0) {
+          transcriptItems = fetchedTranscript
+        }
+        const ocrBlock = formatPptOcrNotes(slices)
+        if (ocrBlock) {
+          combinedNotes = combinedNotes ? `${combinedNotes}\n\n${ocrBlock}` : ocrBlock
+        }
+        if (transcriptItems.length === 0 && pptImageUrls.length === 0) {
+          sendStream({ type: 'status', status: '该讲暂无语音逐字稿，正在读取全部 PPT 幻灯片切片…' })
+          pptImageUrls = slices.map(s => s.pptImgUrl).filter(Boolean)
+        }
+      } catch {
+        /* 容错继续，若有手动补充笔记或已拉到的逐字稿仍可生成 */
+      }
+    }
+
+    const transcriptChars = transcriptItems.reduce((sum, s) => sum + (s.text?.length || 0), 0)
+    console.log(
+      `[ai] 素材准备完成 (${Date.now() - prepStartedAt}ms): 逐字稿=${transcriptItems.length}段(${transcriptChars}字) 补充/OCR=${combinedNotes.length}字 PPT图=${pptImageUrls.length}页`
+    )
+
+    const result = await summarizeLectureWithAi({
+      endpointUrl: resolvedEndpoint,
+      model: resolvedModel,
+      apiKey: resolvedKey,
+      courseName: payload.courseName,
+      lectureTitle: payload.lectureTitle,
+      transcriptItems,
+      pptImageUrls,
+      customNotes: combinedNotes || undefined,
+      summaryStyle: payload.summaryStyle,
+      customSystemPrompt: payload.customSystemPrompt,
+      signal,
+      onStatus: status => sendStream({ type: 'status', status }),
+      onThinking: thinking => sendStream({ type: 'thinking', thinking }),
+      onDelta: delta => sendStream({ type: 'delta', delta }),
+      resolveSlideDataUrl: fetchAndCompressSlideDataUrl
+    })
+
+    if (result.ok) {
+      void getAiUsageLedger()
+        .recordUsage({
+          source: 'batch_summary',
+          model: resolvedModel,
+          promptTokens: estimateTextTokens(combinedNotes) + Math.ceil(transcriptChars / 1.5),
+          completionTokens: estimateTextTokens(result.markdown || ''),
+          totalTokens:
+            estimateTextTokens(combinedNotes) +
+            Math.ceil(transcriptChars / 1.5) +
+            estimateTextTokens(result.markdown || ''),
+          estimated: true
+        })
+        .catch(() => undefined)
+      sendStream({ type: 'done', markdown: result.markdown })
+    } else {
+      sendStream({ type: 'error', error: result.error })
+    }
+    return result
+  }
+
+  ipcMain.handle(
+    'ai:extract-document-preview',
+    async (
+      event,
+      payload: { url: string; fileName: string }
+    ): Promise<{ ok: boolean; text?: string; pageCount?: number; scannedPdf?: boolean; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      return extractRemoteDocumentText(getCanvasSession(), payload.url, payload.fileName)
+    }
+  )
+
+  ipcMain.handle(
     'ai:summarize-lecture',
     async (
       event,
+      payload: AiSummarizePayload
+    ): Promise<{ ok: boolean; markdown?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+
+      const reqId = (payload.requestId || '').trim()
+      const sendStream = (ev: Omit<import('../../shared/types').AiSummarizeStreamEvent, 'requestId'>): void => {
+        if (!reqId) return
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('ai:summarize-stream', { requestId: reqId, ...ev })
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      let controller: AbortController | undefined
+      if (reqId) {
+        activeAiSummarizeControllers.get(reqId)?.abort()
+        controller = new AbortController()
+        activeAiSummarizeControllers.set(reqId, controller)
+      }
+
+      try {
+        return await runAiSummaryPipeline(payload, { signal: controller?.signal, sendStream })
+      } finally {
+        if (reqId && activeAiSummarizeControllers.get(reqId) === controller) {
+          activeAiSummarizeControllers.delete(reqId)
+        }
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:summarize-to-file',
+    async (
+      event,
+      payload: AiSummarizePayload & {
+        term?: string
+        fileBaseName?: string
+        destRoot?: string
+        cloudUserToken?: string
+        cloudDestRoot?: string
+        downloadMode?: 'local' | 'cloud' | 'both'
+      }
+    ): Promise<{ ok: boolean; filePath?: string; cloudPath?: string; markdown?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+
+      const reqId = (payload.requestId || '').trim()
+      const sendStream = (ev: Omit<import('../../shared/types').AiSummarizeStreamEvent, 'requestId'>): void => {
+        if (!reqId) return
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('ai:summarize-stream', { requestId: reqId, ...ev })
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      let controller: AbortController | undefined
+      if (reqId) {
+        activeAiSummarizeControllers.get(reqId)?.abort()
+        controller = new AbortController()
+        activeAiSummarizeControllers.set(reqId, controller)
+      }
+
+      try {
+        const res = await runAiSummaryPipeline(payload, { signal: controller?.signal, sendStream })
+        if (!res.ok || !res.markdown) {
+          return { ok: false, error: res.error || '生成 AI 总结失败' }
+        }
+
+        const cleanBase = cleanSummaryFileBaseName(payload.fileBaseName || payload.lectureTitle || '课堂总结')
+        const fileName = `${sanitizeFsName(cleanBase)}-AI总结.md`
+        const mdContent = `# ${cleanBase}\n\n> 课程：${payload.courseName}\n\n${res.markdown}\n`
+        const mode = payload.downloadMode ?? 'local'
+        const archiveSegments = resolveArchiveFolderSegments(undefined, {
+          term: payload.term,
+          course: payload.courseName,
+          category: 'AI课堂总结',
+          platform: payload.auditedRefId ? '旁听课程' : 'Canvas课程'
+        })
+        const needLocal = mode === 'local' || mode === 'both'
+        const needCloud = (mode === 'cloud' || mode === 'both') && Boolean(payload.cloudUserToken)
+
+        let savedLocalPath: string | undefined
+        let tempFilePath: string | undefined
+        let savedCloudPath: string | undefined
+
+        if (needLocal) {
+          const baseRoot =
+            payload.destRoot && isAbsolute(payload.destRoot)
+              ? payload.destRoot
+              : getDefaultLocalDownloadsDir()
+          const targetDir = join(baseRoot, ...archiveSegments)
+          mkdirSync(targetDir, { recursive: true })
+          savedLocalPath = join(targetDir, fileName)
+          writeFileSync(savedLocalPath, mdContent, 'utf8')
+        } else if (needCloud) {
+          tempFilePath = join(tmpdir(), `sjtu_ai_sum_${Date.now()}_${Math.random().toString(36).slice(2)}.md`)
+          writeFileSync(tempFilePath, mdContent, 'utf8')
+        }
+
+        if (needCloud && payload.cloudUserToken) {
+          const localSource = savedLocalPath || tempFilePath
+          if (localSource) {
+            const remotePath = buildCloudRemoteSegments(
+              payload.cloudDestRoot || '/SJTU课程备份',
+              [...archiveSegments, fileName],
+              payload.auditedRefId ? 'SJTU旁听课程' : 'SJTU Canvas课程'
+            ).join('/')
+            try {
+              const uploaded = await uploadLocalFileToCloud(
+                payload.cloudUserToken,
+                localSource,
+                remotePath,
+                'overwrite'
+              )
+              savedCloudPath = uploaded.path?.[0] ?? remotePath
+            } finally {
+              if (tempFilePath && existsSync(tempFilePath)) {
+                try {
+                  unlinkSync(tempFilePath)
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+          }
+        }
+
+        return {
+          ok: true,
+          filePath: savedLocalPath,
+          cloudPath: savedCloudPath,
+          markdown: res.markdown
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      } finally {
+        if (reqId && activeAiSummarizeControllers.get(reqId) === controller) {
+          activeAiSummarizeControllers.delete(reqId)
+        }
+      }
+    }
+  )
+
+  // ─── 课堂 AI 多轮对话 Agent（带本地记忆持久化、只读工具按需检索与自动上下文压缩） ───
+  ipcMain.handle(
+    'ai:chat-load-session',
+    async (event, lectureKey: string): Promise<AiLectureSession | null> => {
+      if (!validateIpcSender(event)) return null
+      if (typeof lectureKey !== 'string' || !lectureKey.trim()) return null
+      return getLectureChatMemoryStore().getSession(lectureKey.trim())
+    }
+  )
+
+  ipcMain.handle(
+    'ai:chat-clear-session',
+    async (event, lectureKey: string): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      if (typeof lectureKey === 'string' && lectureKey.trim()) {
+        await getLectureChatMemoryStore().clearSession(lectureKey.trim())
+        lectureMaterialCache.delete(lectureKey.trim())
+      }
+      return { ok: true }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:chat-rollback',
+    async (
+      event,
+      payload: { lectureKey: string; messageId: string }
+    ): Promise<{ ok: boolean; session?: AiLectureSession; restoredPrompt?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      if (!payload?.lectureKey?.trim() || !payload?.messageId?.trim()) {
+        return { ok: false, error: '参数不完整' }
+      }
+      return getLectureChatMemoryStore().rollbackToMessage(payload.lectureKey, payload.messageId)
+    }
+  )
+
+  ipcMain.handle(
+    'ai:chat-cancel',
+    async (event, requestId: string): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      const ctrl = activeAiSummarizeControllers.get(requestId)
+      if (ctrl) {
+        ctrl.abort()
+        activeAiSummarizeControllers.delete(requestId)
+      }
+      return { ok: true }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:chat-send',
+    async (
+      event,
       payload: {
+        requestId?: string
+        lectureKey: string
+        userMessage: string
         provider?: AiProviderPreset
         endpointUrl?: string
         model?: string
         courseName: string
         lectureTitle: string
+        canvasCourseId?: number | string
+        videoCourseId?: number | string
+        ivsVideoId?: string
         transcriptItems?: Array<{ startTime: number; endTime: number; text: string }>
+        officialSummary?: CanvasLectureTextSummary | null
+        auditedResourceId?: number
         auditedRefId?: number
-        customNotes?: string
+        auditedVideoId?: number
+        documentFile?: { url: string; fileName: string }
+        summaryStyle?: AiSummaryStyle
+        customSystemPrompt?: string
       }
-    ): Promise<{ ok: boolean; markdown?: string; error?: string }> => {
+    ): Promise<{ ok: boolean; session?: AiLectureSession; message?: AiChatMessage; error?: string }> => {
       if (!validateIpcSender(event)) {
         return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
       }
+
+      const lectureKey = (payload.lectureKey || '').trim()
+      const userText = (payload.userMessage || '').trim()
+      if (!lectureKey || !userText) {
+        return { ok: false, error: '请输入对话内容' }
+      }
+
+      const reqId = (payload.requestId || `chat-${Date.now()}`).trim()
+      const sendChatStream = (ev: Omit<AiChatStreamEvent, 'requestId'>): void => {
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('ai:chat-stream', { requestId: reqId, ...ev })
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      activeAiSummarizeControllers.get(reqId)?.abort()
+      const controller = new AbortController()
+      activeAiSummarizeControllers.set(reqId, controller)
+
+      try {
+        // 1. 解析模型运行时连接（复用交大 Qoder 或自定义接口）
+        let resolvedEndpoint = payload.endpointUrl || ''
+        let resolvedKey = ''
+        let resolvedModel = (payload.model || '').trim()
+
+        if (payload.provider === 'qoder') {
+          const conn = await resolveQoderRuntimeConnection()
+          if (!conn.ok || !conn.endpointUrl) {
+            const errMsg =
+              conn.error || '尚未开启交大 AI 服务，请前往「设置 → AI 服务」完成授权或配置自定义接口'
+            sendChatStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+          resolvedEndpoint = conn.endpointUrl
+          resolvedKey = conn.apiKey || ''
+          if (!resolvedModel) {
+            const live = await fetchQoderModels()
+            resolvedModel = pickPreferredLiveModel(live.models)
+          }
+          if (!resolvedModel) {
+            const errMsg = '暂未获取到可用模型，请前往「设置 → AI 服务」刷新模型列表'
+            sendChatStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+        } else {
+          if (!resolvedEndpoint.trim()) {
+            const errMsg = '尚未配置 AI 接口，请前往「设置 → AI 服务」授权交大 Qoder 或填写自定义接口'
+            sendChatStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+          const endpointCheck = validateAiEndpointUrl(resolvedEndpoint)
+          if (!endpointCheck.ok) {
+            sendChatStream({ type: 'error', error: endpointCheck.error })
+            return { ok: false, error: endpointCheck.error }
+          }
+          const stored = await getAiApiKeyForEndpoint(resolvedEndpoint)
+          if (stored.originMismatch) {
+            const errMsg = '接口地址已切换，请重新输入并保存新地址对应的调用密钥'
+            sendChatStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+          resolvedKey = stored.apiKey
+        }
+
+        // 2. 准备并缓存本讲素材包（逐字稿 + PPT OCR 要点 + 官方导图/文档正文）
+        let material: LectureMaterialContext | null = null
+        const cachedMat = lectureMaterialCache.get(lectureKey)
+        if (cachedMat && Date.now() - cachedMat.cachedAt < LECTURE_MATERIAL_CACHE_TTL_MS) {
+          material = cachedMat.material
+          // 若前端后加载出更新的逐字稿或官方导图，就地补全缓存
+          if (material.transcriptItems.length === 0 && payload.transcriptItems?.length) {
+            material = { ...material, transcriptItems: payload.transcriptItems }
+            lectureMaterialCache.set(lectureKey, { cachedAt: Date.now(), material })
+          }
+          if (!material.officialSummary && payload.officialSummary) {
+            material = { ...material, officialSummary: payload.officialSummary }
+            lectureMaterialCache.set(lectureKey, { cachedAt: Date.now(), material })
+          }
+        }
+
+        if (!material) {
+          let transcriptItems = payload.transcriptItems || []
+          let officialSummary: CanvasLectureTextSummary | null = payload.officialSummary ?? null
+          let pptSlides: LecturePptSlideText[] = []
+          let documentText: string | undefined
+          let documentName: string | undefined
+          let documentPageCount: number | undefined
+
+          if (payload.documentFile?.url) {
+            const docRes = await extractRemoteDocumentText(
+              getCanvasSession(),
+              payload.documentFile.url,
+              payload.documentFile.fileName,
+              controller.signal
+            )
+            if (docRes.ok && docRes.text) {
+              documentText = docRes.text
+              documentName = payload.documentFile.fileName
+              documentPageCount = docRes.pageCount
+            }
+          } else if (payload.videoCourseId) {
+            try {
+              const ses = getCanvasSession()
+              const ensured = await ensureCanvasLtiToken(ses, {
+                canvasCourseId: payload.canvasCourseId,
+                videoCourseId: payload.videoCourseId
+              })
+              if (ensured.token) {
+                const [fetchedTranscript, fetchedSummary, slices] = await Promise.all([
+                  transcriptItems.length === 0
+                    ? fetchAiTranscript(ses, ensured.token, payload.videoCourseId).catch(() => [])
+                    : Promise.resolve(transcriptItems),
+                  !officialSummary
+                    ? fetchCanvasTextSummary(ses, ensured.token, payload.videoCourseId).catch(() => null)
+                    : Promise.resolve(officialSummary),
+                  payload.ivsVideoId
+                    ? resolveIvsVideoId(ses, ensured.token, payload.ivsVideoId)
+                        .then(realId =>
+                          realId && Number.isFinite(realId)
+                            ? fetchPptSliceList(ses, ensured.token!, realId).catch(() => [])
+                            : []
+                        )
+                        .catch(() => [])
+                    : Promise.resolve([])
+                ])
+                if (transcriptItems.length === 0 && fetchedTranscript.length > 0) {
+                  transcriptItems = fetchedTranscript
+                }
+                if (!officialSummary && fetchedSummary) {
+                  officialSummary = fetchedSummary
+                }
+                pptSlides = slices.map((s, idx) => ({
+                  page: idx + 1,
+                  text: (s.ocrText || '').trim(),
+                  createSec: Number(s.createSec) || 0
+                }))
+              }
+            } catch {
+              /* 容错继续 */
+            }
+          } else if (payload.auditedRefId || payload.auditedVideoId) {
+            try {
+              const [fetchedTranscript, fetchedSummary, slices] = await Promise.all([
+                transcriptItems.length === 0
+                  ? fetchVsjtuTranscript({
+                      resourceId: payload.auditedResourceId,
+                      refId: payload.auditedRefId,
+                      videoId: payload.auditedVideoId
+                    }).catch(() => [])
+                  : Promise.resolve(transcriptItems),
+                !officialSummary
+                  ? fetchVsjtuTextSummary({
+                      resourceId: payload.auditedResourceId,
+                      refId: payload.auditedRefId,
+                      videoId: payload.auditedVideoId
+                    }).catch(() => null)
+                  : Promise.resolve(officialSummary),
+                payload.auditedRefId
+                  ? fetchVsjtuPptSliceList(payload.auditedRefId).catch(() => [])
+                  : Promise.resolve([])
+              ])
+              if (transcriptItems.length === 0 && fetchedTranscript.length > 0) {
+                transcriptItems = fetchedTranscript
+              }
+              if (!officialSummary && fetchedSummary) {
+                officialSummary = fetchedSummary
+              }
+              pptSlides = slices.map((s, idx) => ({
+                page: idx + 1,
+                text: (s.ocrText || '').trim(),
+                createSec: Number(s.createSec) || 0
+              }))
+            } catch {
+              /* 容错继续 */
+            }
+          }
+
+          material = {
+            courseName: payload.courseName,
+            lectureTitle: payload.lectureTitle,
+            transcriptItems,
+            pptSlides,
+            officialSummary,
+            documentText,
+            documentName,
+            documentPageCount
+          }
+          lectureMaterialCache.set(lectureKey, { cachedAt: Date.now(), material })
+        }
+
+        // 3. 读取本地持久化的本讲对话会话
+        const store = getLectureChatMemoryStore()
+        const existingSession = (await store.getSession(lectureKey)) || {
+          lectureKey,
+          courseName: payload.courseName,
+          lectureTitle: payload.lectureTitle,
+          messages: [],
+          updatedAt: Date.now()
+        }
+
+        const userMsg: AiChatMessage = {
+          id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          role: 'user',
+          content: userText,
+          createdAt: Date.now()
+        }
+
+        const turnRes = await runLectureAgentTurn({
+          endpointUrl: resolvedEndpoint,
+          model: resolvedModel,
+          apiKey: resolvedKey,
+          material,
+          history: existingSession.messages,
+          userMessage: userText,
+          compactedSummary: existingSession.compactedSummary,
+          compactedUpToMessageId: existingSession.compactedUpToMessageId,
+          summaryStyle: payload.summaryStyle,
+          customSystemPrompt: payload.customSystemPrompt,
+          signal: controller.signal,
+          onStatus: status => sendChatStream({ type: 'status', status }),
+          onThinking: thinking => sendChatStream({ type: 'thinking', thinking }),
+          onToolTrace: tool => sendChatStream({ type: 'tool', tool }),
+          onDelta: delta => sendChatStream({ type: 'delta', delta }),
+          onCompacted: (summary, upToMessageId) => {
+            const updatedSession: AiLectureSession = {
+              ...existingSession,
+              compactedSummary: summary,
+              compactedUpToMessageId: upToMessageId,
+              compactedCount: (existingSession.compactedCount || 0) + 1,
+              updatedAt: Date.now()
+            }
+            sendChatStream({ type: 'compacted', session: updatedSession })
+          }
+        })
+
+        if (!turnRes.ok || !turnRes.content) {
+          sendChatStream({ type: 'error', error: turnRes.error || '生成失败' })
+          return { ok: false, error: turnRes.error || '生成失败' }
+        }
+
+        const assistantMsg: AiChatMessage = {
+          id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          role: 'assistant',
+          content: turnRes.content,
+          ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
+          ...(turnRes.thinkingSec ? { thinkingSec: turnRes.thinkingSec } : {}),
+          ...(turnRes.toolTraces.length > 0 ? { toolTraces: turnRes.toolTraces } : {}),
+          model: resolvedModel,
+          createdAt: Date.now()
+        }
+
+        const nextSession = await store.saveSession({
+          lectureKey,
+          courseName: payload.courseName,
+          lectureTitle: payload.lectureTitle,
+          messages: [...existingSession.messages, userMsg, assistantMsg],
+          compactedSummary: turnRes.compactedSummary ?? existingSession.compactedSummary,
+          compactedUpToMessageId: turnRes.compactedUpToMessageId ?? existingSession.compactedUpToMessageId,
+          compactedCount:
+            (existingSession.compactedCount || 0) + (turnRes.compactedJustNow ? 1 : 0),
+          updatedAt: Date.now()
+        })
+
+        sendChatStream({ type: 'done', message: assistantMsg, session: nextSession })
+        void getAiUsageLedger()
+          .recordUsage({
+            source: 'lecture',
+            model: resolvedModel,
+            promptTokens: estimateTextTokens(userText) + 600,
+            completionTokens: estimateTextTokens((turnRes.thinking || '') + turnRes.content),
+            totalTokens:
+              estimateTextTokens(userText) +
+              600 +
+              estimateTextTokens((turnRes.thinking || '') + turnRes.content),
+            estimated: true,
+            toolCalls: turnRes.toolTraces.length,
+            sessionId: lectureKey
+          })
+          .catch(() => undefined)
+        return { ok: true, session: nextSession, message: assistantMsg }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        sendChatStream({ type: 'error', error: errMsg })
+        return { ok: false, error: errMsg }
+      } finally {
+        if (activeAiSummarizeControllers.get(reqId) === controller) {
+          activeAiSummarizeControllers.delete(reqId)
+        }
+      }
+    }
+  )
+
+  // ─── 主页 AI 助手 (Copilot) + 统一声明式工具运行时 + 本机只读 MCP 桥接 ───
+  const buildAppToolRuntimeDeps = (): AppToolRuntimeDeps => ({
+    getSnapshot: getCopilotAppSnapshot,
+    fetchCourseItems: async ({ platform, courseId, query }) => {
+      const q = (query || '').trim().toLowerCase()
+      const items: AppToolCourseItem[] = []
+      if (platform === 'canvas') {
+        const numId = Number(courseId)
+        if (!Number.isFinite(numId) || numId <= 0) return []
+        const scanned = await scanCourse(getCanvasSession(), numId)
+        const rememberUrl = (id: string, url: string, title: string): void => {
+          if (!url) return
+          if (copilotCourseItemUrlCache.size > 500) copilotCourseItemUrlCache.clear()
+          copilotCourseItemUrlCache.set(id, { url, title })
+        }
+        for (const f of scanned.files || []) {
+          const id = `file_${f.fileId}`
+          const title = f.displayName || f.filename
+          rememberUrl(id, f.url, title)
+          items.push({
+            id,
+            title,
+            kind: 'file',
+            url: f.url,
+            size: f.size,
+            updatedAt: f.updatedAt
+          })
+        }
+        for (const f of scanned.moduleFiles || []) {
+          const id = `file_${f.fileId}`
+          if (items.some(it => it.id === id)) continue
+          const title = f.displayName || f.filename
+          rememberUrl(id, f.url, title)
+          items.push({
+            id,
+            title,
+            kind: 'file',
+            url: f.url,
+            size: f.size,
+            updatedAt: f.updatedAt
+          })
+        }
+        for (const a of scanned.assignments || []) {
+          items.push({
+            id: `asg_${a.id}`,
+            title: a.name,
+            kind: 'assignment',
+            dueAt: a.dueAt || undefined
+          })
+        }
+      } else if (platform === 'audited') {
+        const resId = Number(courseId)
+        if (!Number.isFinite(resId) || resId <= 0) return []
+        await ensureVsjtuLogin()
+        const detail = (await vsjtuFetch(V_SJTU_API.auditCourseDetail, {
+          method: 'POST',
+          body: { resourceId: resId }
+        })) as { body?: AuditCourseDetail }
+        const videos = detail?.body?.videos || []
+        for (let i = 0; i < videos.length; i++) {
+          const v = videos[i]
+          items.push({
+            id: `audited_${v.refId || v.id || i}`,
+            title: v.videoName || `第${i + 1}讲`,
+            kind: 'video',
+            auditedRefId: v.refId,
+            auditedVideoId: v.id
+          })
+        }
+      }
+      return q ? items.filter(it => it.title.toLowerCase().includes(q)) : items
+    },
+    fetchLectureContent: async ({ platform, videoCourseId, auditedRefId, auditedVideoId }) => {
+      if (platform === 'canvas' && videoCourseId) {
+        const ses = getCanvasSession()
+        const ensured = await ensureCanvasLtiToken(ses, { videoCourseId })
+        if (!ensured.token) return { transcriptItems: [], pptSlides: [], officialSummary: null }
+        const [transcriptItems, officialSummary] = await Promise.all([
+          fetchAiTranscript(ses, ensured.token, videoCourseId).catch(() => []),
+          fetchCanvasTextSummary(ses, ensured.token, videoCourseId).catch(() => null)
+        ])
+        return { transcriptItems, pptSlides: [], officialSummary }
+      }
+      if (platform === 'audited' && (auditedRefId || auditedVideoId)) {
+        const [transcriptItems, officialSummary, slices] = await Promise.all([
+          fetchVsjtuTranscript({ refId: auditedRefId, videoId: auditedVideoId }).catch(() => []),
+          fetchVsjtuTextSummary({ refId: auditedRefId, videoId: auditedVideoId }).catch(() => null),
+          auditedRefId ? fetchVsjtuPptSliceList(auditedRefId).catch(() => []) : Promise.resolve([])
+        ])
+        return {
+          transcriptItems,
+          pptSlides: slices.map((s, idx) => ({ page: idx + 1, text: (s.ocrText || '').trim() })),
+          officialSummary
+        }
+      }
+      return { transcriptItems: [], pptSlides: [], officialSummary: null }
+    },
+    listCloudDriveDir: async dirPath => {
+      const token = getCachedUserToken()
+      if (!token) throw new Error('交大云盘尚未连接，请先在设置页一键免密连接')
+      const segments = dirPath.split('/').filter(Boolean)
+      const [listing, spaceInfo] = await Promise.all([
+        listDirectoryContents(token, segments, 1, 100),
+        getSpaceInfo(token).catch(() => null)
+      ])
+      return {
+        path: `/${segments.join('/')}`,
+        entries: (listing.contents || []).map(item => ({
+          name: item.name,
+          type: item.type === 'dir' ? ('dir' as const) : ('file' as const),
+          size: item.size ? Number(item.size) : undefined,
+          updatedAt: item.modificationTime
+        })),
+        ...(spaceInfo
+          ? {
+              space: {
+                usedBytes: Number(spaceInfo.size) || 0,
+                capacityBytes: Number(spaceInfo.capacity) || 0
+              }
+            }
+          : {})
+      }
+    },
+    getTransferStatus: async () => {
+      const snapList = getDownloadSnapshot()
+      const active = snapList
+        .filter(p => p.state === 'downloading' || p.state === 'pending' || p.state === 'paused')
+        .map(p => ({
+          taskId: p.taskId,
+          fileName: p.fileName || p.taskId,
+          status: p.state,
+          percent: p.total > 0 ? (p.received / p.total) * 100 : undefined
+        }))
+      const recent = getCopilotAppSnapshot().recentDownloads.slice(0, 15)
+      return { active, recent }
+    },
+    enqueueDownload: async ({ platform, courseName, saveMode, localDestDir, items }) => {
+      const snap = getCopilotAppSnapshot()
+      // 若模型仅传了 id 未手抄长 URL，自动从刚查询的课程资源缓存中回填真实直链
+      const resolvedItems = items.map(it => {
+        if (it.url && /^https?:\/\//i.test(it.url)) return it
+        const cached = copilotCourseItemUrlCache.get(it.id)
+        return cached ? { ...it, url: cached.url, title: it.title || cached.title } : it
+      })
+      const downloadable = resolvedItems.filter(it => it.url && /^https?:\/\//i.test(it.url))
+      if (downloadable.length === 0) {
+        return {
+          ok: false,
+          error: '所选条目暂不含直链（例如需先在课程页解析的视频或 PPT 讲次），建议先用 navigate_app 定位到课程页下载。'
+        }
+      }
+      const localRoot =
+        localDestDir && isAbsolute(localDestDir)
+          ? localDestDir
+          : snap.localDestRoot && isAbsolute(snap.localDestRoot)
+            ? snap.localDestRoot
+            : getDefaultLocalDownloadsDir()
+      const mode = saveMode || snap.downloadMode || 'local'
+      if (mode !== 'cloud') {
+        mkdirSync(localRoot, { recursive: true })
+      }
+      const specs: DownloadTaskSpec[] = downloadable.map((it, idx) => ({
+        taskId: `copilot_${Date.now()}_${idx}_${sanitizeFsName(it.id).slice(0, 16)}`,
+        courseName,
+        fileName: sanitizeFsName(it.title) || `file_${idx + 1}`,
+        url: it.url!,
+        platform,
+        categoryName: it.kind === 'video' ? '课堂视频' : it.kind === 'ppt' ? 'PPT课件' : '课程文件'
+      }))
+      const res = await startDownloadBatch(localRoot, specs, {
+        mode,
+        localDestRoot: localRoot,
+        cloudDestRoot: snap.cloudDestRoot || '/SJTU课程'
+      })
+      return res.ok
+        ? {
+            ok: true,
+            count: specs.length,
+            taskIds: specs.map(s => s.taskId),
+            message: `已将 ${specs.length} 项文件加入下载队列（${mode === 'cloud' ? '交大云盘' : localRoot}）。`
+          }
+        : { ok: false, error: res.error || '加入下载队列失败' }
+    },
+    controlTransfer: async ({ action, taskId }) => {
+      if (action === 'pause') {
+        if (taskId) {
+          pauseTask(taskId)
+          cloudPauseTask(taskId)
+          return { ok: true, message: `已暂停任务 ${taskId}。` }
+        }
+        pauseAll()
+        cloudPauseAll()
+        return { ok: true, message: '已暂停全部活动传输任务。' }
+      }
+      if (taskId) {
+        resumeTask(taskId)
+        cloudResumeTask(taskId)
+        return { ok: true, message: `已恢复任务 ${taskId}。` }
+      }
+      resumeAll()
+      cloudResumeAll()
+      return { ok: true, message: '已恢复全部已暂停传输任务。' }
+    },
+    exportMarkdownNote: async ({ fileName, content }) => {
+      const win = getMainWindow()
+      const defaultPath = join(getDefaultLocalDownloadsDir(), fileName)
+      const dialogOpts = {
+        title: '保存 AI 笔记',
+        defaultPath,
+        filters: [{ name: 'Markdown 笔记', extensions: ['md'] }]
+      }
+      const saveRes = win
+        ? await dialog.showSaveDialog(win, dialogOpts)
+        : await dialog.showSaveDialog(dialogOpts)
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, error: '用户取消了保存对话框' }
+      }
+      mkdirSync(dirname(saveRes.filePath), { recursive: true })
+      writeFileSync(saveRes.filePath, content, 'utf-8')
+      return { ok: true, filePath: saveRes.filePath }
+    }
+  })
+
+  // 将只读桥接注册给本机 MCP 服务器（MCP 处理器内部硬性限制仅调用 L0_READ 工具）
+  registerMcpToolRuntimeDeps(buildAppToolRuntimeDeps())
+
+  ipcMain.handle(
+    'ai:copilot-sync-context',
+    async (event, snapshot: Partial<AiCopilotAppSnapshot>): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      if (snapshot && typeof snapshot === 'object') {
+        updateCopilotAppSnapshot(snapshot)
+      }
+      return { ok: true }
+    }
+  )
+
+  ipcMain.handle('ai:copilot-list-sessions', async (event): Promise<AiCopilotSessionMeta[]> => {
+    if (!validateIpcSender(event)) return []
+    return getCopilotSessionStore().listSessions()
+  })
+
+  ipcMain.handle(
+    'ai:copilot-load-session',
+    async (event, sessionId: string): Promise<AiCopilotSession | null> => {
+      if (!validateIpcSender(event)) return null
+      return getCopilotSessionStore().getSession(sessionId)
+    }
+  )
+
+  ipcMain.handle('ai:copilot-create-session', async (event): Promise<AiCopilotSession | null> => {
+    if (!validateIpcSender(event)) return null
+    return getCopilotSessionStore().createSession()
+  })
+
+  ipcMain.handle(
+    'ai:copilot-delete-session',
+    async (event, sessionId: string): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      await getCopilotSessionStore().deleteSession(sessionId)
+      return { ok: true }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:copilot-rollback',
+    async (
+      event,
+      payload: { sessionId: string; messageId: string }
+    ): Promise<{ ok: boolean; session?: AiCopilotSession; restoredPrompt?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      if (!payload?.sessionId?.trim() || !payload?.messageId?.trim()) {
+        return { ok: false, error: '参数不完整' }
+      }
+      return getCopilotSessionStore().rollbackToMessage(payload.sessionId, payload.messageId)
+    }
+  )
+
+  /** 仅撤回由本次 Copilot 审批入队且尚未完成的下载任务（严格校验 copilot_ 前缀，绝不删除已落盘文件） */
+  ipcMain.handle(
+    'ai:copilot-rollback-tasks',
+    async (
+      event,
+      payload: { sessionId?: string; approvalId?: string; taskIds: string[] }
+    ): Promise<{
+      ok: boolean
+      canceledCount: number
+      skippedDoneCount: number
+      session?: AiCopilotSession | null
+      error?: string
+    }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, canceledCount: 0, skippedDoneCount: 0, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      const rawIds = Array.isArray(payload?.taskIds) ? payload.taskIds : []
+      // 硬安全边界：只允许撤回带 copilot_ 前缀的 AI 入队任务，绝不干扰用户手动发起的其他任务
+      const safeIds = rawIds
+        .filter((id): id is string => typeof id === 'string' && id.startsWith('copilot_'))
+        .slice(0, 30)
+
+      const snapshotMap = new Map(getDownloadSnapshot().map(p => [p.taskId, p]))
+      let canceledCount = 0
+      let skippedDoneCount = 0
+      for (const id of safeIds) {
+        const snap = snapshotMap.get(id)
+        if (snap && (snap.state === 'done' || snap.state === 'skipped')) {
+          skippedDoneCount += 1
+          continue
+        }
+        cancelTask(id)
+        cloudCancelTask(id)
+        canceledCount += 1
+      }
+
+      let updatedSession: AiCopilotSession | null = null
+      if (payload?.sessionId && payload?.approvalId) {
+        updatedSession = await getCopilotSessionStore().markApprovalRolledBack(
+          payload.sessionId,
+          payload.approvalId
+        )
+      }
+      return { ok: true, canceledCount, skippedDoneCount, session: updatedSession }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:copilot-resolve-approval',
+    async (
+      event,
+      payload: { approvalId: string; approved: boolean; overrides?: { localDestDir?: string } }
+    ): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      const ok = globalApprovalGate.resolveApproval(
+        String(payload?.approvalId || ''),
+        Boolean(payload?.approved),
+        payload?.overrides
+      )
+      return { ok }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:copilot-resolve-question',
+    async (
+      event,
+      payload: { questionId: string; answer: string | null }
+    ): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      const ok = globalQuestionGate.resolveQuestion(
+        String(payload?.questionId || ''),
+        typeof payload?.answer === 'string' ? payload.answer : null
+      )
+      return { ok }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:copilot-compact-session',
+    async (
+      event,
+      payload: {
+        sessionId: string
+        provider?: AiProviderPreset
+        endpointUrl?: string
+        model?: string
+      }
+    ): Promise<{ ok: boolean; session?: AiCopilotSession; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      const store = getCopilotSessionStore()
+      const session = await store.getSession(String(payload?.sessionId || ''))
+      if (!session) return { ok: false, error: '未找到指定会话' }
 
       let resolvedEndpoint = payload.endpointUrl || ''
       let resolvedKey = ''
@@ -722,12 +2010,7 @@ export function registerAppHandlers(): void {
       if (payload.provider === 'qoder') {
         const conn = await resolveQoderRuntimeConnection()
         if (!conn.ok || !conn.endpointUrl) {
-          return {
-            ok: false,
-            error:
-              conn.error ||
-              '尚未开启交大 AI 服务，请前往「设置 → AI 服务」完成授权或配置自定义接口'
-          }
+          return { ok: false, error: conn.error || '交大 AI 服务未就绪' }
         }
         resolvedEndpoint = conn.endpointUrl
         resolvedKey = conn.apiKey || ''
@@ -735,46 +2018,373 @@ export function registerAppHandlers(): void {
           const live = await fetchQoderModels()
           resolvedModel = pickPreferredLiveModel(live.models)
         }
-        if (!resolvedModel) {
-          return { ok: false, error: '暂未获取到可用模型，请前往「设置 → AI 服务」刷新模型列表' }
-        }
       } else {
-        if (!resolvedEndpoint.trim()) {
-          return {
-            ok: false,
-            error: '尚未配置 AI 接口，请前往「设置 → AI 服务」授权交大 Qoder 或填写自定义接口'
-          }
-        }
-        const endpointCheck = validateAiEndpointUrl(resolvedEndpoint)
-        if (!endpointCheck.ok) {
-          return { ok: false, error: endpointCheck.error }
-        }
+        const check = validateAiEndpointUrl(resolvedEndpoint)
+        if (!check.ok) return { ok: false, error: check.error }
         const stored = await getAiApiKeyForEndpoint(resolvedEndpoint)
-        if (stored.originMismatch) {
-          return { ok: false, error: '接口地址已切换，请重新输入并保存新地址对应的调用密钥' }
-        }
+        if (stored.originMismatch) return { ok: false, error: '接口地址已切换，请重新保存密钥' }
         resolvedKey = stored.apiKey
       }
 
-      let pptImageUrls: string[] = []
-      if (payload.auditedRefId && (!payload.transcriptItems || payload.transcriptItems.length === 0)) {
-        try {
-          const slices = await fetchVsjtuPptSliceList(payload.auditedRefId)
-          pptImageUrls = slices.map(s => s.pptImgUrl).filter(Boolean)
-        } catch {
-          pptImageUrls = []
-        }
-      }
-      return summarizeLectureWithAi({
+      if (!resolvedModel) return { ok: false, error: '暂未获取到可用模型' }
+
+      const compacted = await compactCopilotSessionNow({
         endpointUrl: resolvedEndpoint,
         model: resolvedModel,
         apiKey: resolvedKey,
-        courseName: payload.courseName,
-        lectureTitle: payload.lectureTitle,
-        transcriptItems: payload.transcriptItems,
-        pptImageUrls,
-        customNotes: payload.customNotes
+        messages: session.messages,
+        existingSummary: session.compactedSummary,
+        existingUpToMessageId: session.compactedUpToMessageId
       })
+      if (!compacted.ok || !compacted.summary || !compacted.upToMessageId) {
+        return { ok: false, error: compacted.error || '记忆整理失败' }
+      }
+
+      const activeAfter = selectActiveWindowMessages(session.messages, compacted.upToMessageId)
+      const activeContextTokens =
+        estimateMessagesTokens(activeAfter) + estimateTextTokens(compacted.summary)
+      const saved = await store.saveSession({
+        ...session,
+        compactedSummary: compacted.summary,
+        compactedUpToMessageId: compacted.upToMessageId,
+        compactedCount: (session.compactedCount || 0) + 1,
+        activeContextTokens,
+        updatedAt: Date.now()
+      })
+      return { ok: true, session: saved }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:copilot-cancel',
+    async (event, requestId: string): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      const ctrl = activeAiSummarizeControllers.get(requestId)
+      if (ctrl) {
+        ctrl.abort()
+        activeAiSummarizeControllers.delete(requestId)
+      }
+      return { ok: true }
+    }
+  )
+
+  ipcMain.handle(
+    'ai:copilot-send',
+    async (
+      event,
+      payload: {
+        requestId?: string
+        sessionId?: string
+        userMessage: string
+        provider?: AiProviderPreset
+        endpointUrl?: string
+        model?: string
+        customSystemPrompt?: string
+      }
+    ): Promise<{ ok: boolean; session?: AiCopilotSession; message?: AiCopilotMessage; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      const userText = (payload.userMessage || '').trim()
+      if (!userText) return { ok: false, error: '请输入对话内容' }
+
+      const store = getCopilotSessionStore()
+      let session = payload.sessionId ? await store.getSession(payload.sessionId) : null
+      if (!session) {
+        session = await store.createSession()
+      }
+
+      const reqId = (payload.requestId || `cp_${Date.now()}`).trim()
+      const sendCopilotStream = (ev: Omit<AiCopilotStreamEvent, 'requestId' | 'sessionId'>): void => {
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('ai:copilot-stream', { requestId: reqId, sessionId: session!.id, ...ev })
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      activeAiSummarizeControllers.get(reqId)?.abort()
+      const controller = new AbortController()
+      activeAiSummarizeControllers.set(reqId, controller)
+
+      try {
+        let resolvedEndpoint = payload.endpointUrl || ''
+        let resolvedKey = ''
+        let resolvedModel = (payload.model || '').trim()
+
+        if (payload.provider === 'qoder') {
+          const conn = await resolveQoderRuntimeConnection()
+          if (!conn.ok || !conn.endpointUrl) {
+            const errMsg = conn.error || '尚未开启交大 AI 服务，请前往「设置 → AI 服务」完成授权'
+            sendCopilotStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+          resolvedEndpoint = conn.endpointUrl
+          resolvedKey = conn.apiKey || ''
+          if (!resolvedModel) {
+            const live = await fetchQoderModels()
+            resolvedModel = pickPreferredLiveModel(live.models)
+          }
+          if (!resolvedModel) {
+            const errMsg = '暂未获取到可用模型，请前往「设置 → AI 服务」刷新模型列表'
+            sendCopilotStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+        } else {
+          if (!resolvedEndpoint.trim()) {
+            const errMsg = '尚未配置 AI 接口，请前往「设置 → AI 服务」完成配置'
+            sendCopilotStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+          const endpointCheck = validateAiEndpointUrl(resolvedEndpoint)
+          if (!endpointCheck.ok) {
+            sendCopilotStream({ type: 'error', error: endpointCheck.error })
+            return { ok: false, error: endpointCheck.error }
+          }
+          const stored = await getAiApiKeyForEndpoint(resolvedEndpoint)
+          if (stored.originMismatch) {
+            const errMsg = '接口地址已切换，请重新保存新地址对应的调用密钥'
+            sendCopilotStream({ type: 'error', error: errMsg })
+            return { ok: false, error: errMsg }
+          }
+          resolvedKey = stored.apiKey
+        }
+
+        const userMsg: AiCopilotMessage = {
+          id: `cu_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          role: 'user',
+          content: userText,
+          createdAt: Date.now()
+        }
+
+        const turnRes = await runCopilotAgentTurn({
+          endpointUrl: resolvedEndpoint,
+          model: resolvedModel,
+          apiKey: resolvedKey,
+          deps: buildAppToolRuntimeDeps(),
+          approvalGate: globalApprovalGate,
+          questionGate: globalQuestionGate,
+          history: session.messages,
+          userMessage: userText,
+          compactedSummary: session.compactedSummary,
+          compactedUpToMessageId: session.compactedUpToMessageId,
+          customSystemPrompt: payload.customSystemPrompt,
+          signal: controller.signal,
+          onStatus: status => sendCopilotStream({ type: 'status', status }),
+          onThinking: thinking => sendCopilotStream({ type: 'thinking', thinking }),
+          onToolTrace: tool => sendCopilotStream({ type: 'tool', tool }),
+          onApprovalRequired: approval => sendCopilotStream({ type: 'approval_required', approval }),
+          onApprovalResolved: approval => sendCopilotStream({ type: 'approval_resolved', approval }),
+          onQuestionRequired: question => sendCopilotStream({ type: 'question_required', question }),
+          onQuestionResolved: question => sendCopilotStream({ type: 'question_resolved', question }),
+          onNavigate: jumpTarget => sendCopilotStream({ type: 'navigate', jumpTarget }),
+          onDelta: delta => sendCopilotStream({ type: 'delta', delta }),
+          onCompacted: (summary, upToMessageId) => {
+            sendCopilotStream({
+              type: 'compacted',
+              session: {
+                ...session!,
+                compactedSummary: summary,
+                compactedUpToMessageId: upToMessageId,
+                compactedCount: (session!.compactedCount || 0) + 1
+              }
+            })
+          }
+        })
+
+        if (turnRes.usage.totalTokens > 0) {
+          void getAiUsageLedger()
+            .recordUsage({
+              source: 'copilot',
+              model: resolvedModel,
+              promptTokens: turnRes.usage.promptTokens,
+              completionTokens: turnRes.usage.completionTokens,
+              totalTokens: turnRes.usage.totalTokens,
+              estimated: turnRes.usage.estimated,
+              toolCalls: turnRes.toolTraces.length,
+              sessionId: session.id
+            })
+            .catch(() => undefined)
+        }
+
+        if (!turnRes.ok || !turnRes.content) {
+          sendCopilotStream({ type: 'error', error: turnRes.error || 'AI 助手响应失败' })
+          return { ok: false, error: turnRes.error || 'AI 助手响应失败' }
+        }
+
+        const assistantMsg: AiCopilotMessage = {
+          id: `ca_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          role: 'assistant',
+          content: turnRes.content,
+          ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
+          ...(turnRes.thinkingSec ? { thinkingSec: turnRes.thinkingSec } : {}),
+          ...(turnRes.toolTraces.length > 0 ? { toolTraces: turnRes.toolTraces } : {}),
+          ...(turnRes.approvals.length > 0 ? { approvals: turnRes.approvals } : {}),
+          ...(turnRes.questions.length > 0 ? { questions: turnRes.questions } : {}),
+          ...(turnRes.usage.totalTokens > 0 ? { usage: turnRes.usage } : {}),
+          model: resolvedModel,
+          createdAt: Date.now()
+        }
+
+        const nextMessages = [...session.messages, userMsg, assistantMsg]
+        const nextCompactedSummary = turnRes.compactedSummary ?? session.compactedSummary
+        const nextCompactedUpToId = turnRes.compactedUpToMessageId ?? session.compactedUpToMessageId
+        const activeAfter = selectActiveWindowMessages(nextMessages, nextCompactedUpToId)
+        const activeContextTokens =
+          estimateMessagesTokens(activeAfter) + estimateTextTokens(nextCompactedSummary || '')
+
+        const saved = await store.saveSession({
+          ...session,
+          messages: nextMessages,
+          compactedSummary: nextCompactedSummary,
+          compactedUpToMessageId: nextCompactedUpToId,
+          compactedCount: (session.compactedCount || 0) + (turnRes.compactedJustNow ? 1 : 0),
+          totalTokens: (session.totalTokens || 0) + (turnRes.usage.totalTokens || 0),
+          cachedTokens: (session.cachedTokens || 0) + (turnRes.usage.cachedTokens || 0),
+          activeContextTokens,
+          updatedAt: Date.now()
+        })
+
+        sendCopilotStream({ type: 'done', message: assistantMsg, session: saved, usage: turnRes.usage })
+        return { ok: true, session: saved, message: assistantMsg }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        sendCopilotStream({ type: 'error', error: errMsg })
+        return { ok: false, error: errMsg }
+      } finally {
+        if (activeAiSummarizeControllers.get(reqId) === controller) {
+          activeAiSummarizeControllers.delete(reqId)
+        }
+      }
+    }
+  )
+
+  ipcMain.handle('ai:usage-summary', async (event): Promise<AiUsageSummary | null> => {
+    if (!validateIpcSender(event)) return null
+    return getAiUsageLedger().getSummary()
+  })
+
+  ipcMain.handle('ai:usage-clear', async (event): Promise<{ ok: boolean }> => {
+    if (!validateIpcSender(event)) return { ok: false }
+    await getAiUsageLedger().clearAll()
+    return { ok: true }
+  })
+
+  // ─── 运行诊断日志与反馈建议通道 ───
+  ipcMain.handle(
+    'app:report-renderer-log',
+    async (
+      event,
+      payload: { level?: AppLogLevel; scope?: string; message: string }
+    ): Promise<{ ok: boolean }> => {
+      if (!validateIpcSender(event)) return { ok: false }
+      const msg = String(payload?.message || '').trim()
+      if (!msg) return { ok: false }
+      const level: AppLogLevel =
+        payload?.level === 'error' || payload?.level === 'warn' ? payload.level : 'info'
+      const scope = String(payload?.scope || 'renderer').slice(0, 24)
+      // installGlobalLogger() 已拦截 console.* 并自动脱敏写入内存环与滚动日志文件，此处仅调用一次避免重复记录
+      if (level === 'error') console.error(`[${scope}] ${msg}`)
+      else if (level === 'warn') console.warn(`[${scope}] ${msg}`)
+      else console.log(`[${scope}] ${msg}`)
+      return { ok: true }
+    }
+  )
+
+  ipcMain.handle(
+    'app:get-sanitized-logs',
+    async (
+      event,
+      limit = 200
+    ): Promise<{ ok: boolean; logsText: string; hasDirectEndpoint: boolean; logsDir: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, logsText: '', hasDirectEndpoint: false, logsDir: '' }
+      }
+      return {
+        ok: true,
+        logsText: formatSanitizedLogsText(Number(limit) || 200),
+        hasDirectEndpoint: Boolean(resolveFeedbackEndpoint()),
+        logsDir: getAppLogsDirectory()
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'app:open-logs-dir',
+    async (event): Promise<{ ok: boolean; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      const logsDir = getAppLogsDirectory()
+      if (!isAbsolute(logsDir)) {
+        return { ok: false, error: '日志目录路径无效' }
+      }
+      try {
+        mkdirSync(logsDir, { recursive: true })
+        const errMsg = await shell.openPath(logsDir)
+        return errMsg ? { ok: false, error: errMsg } : { ok: true }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : '无法打开日志目录' }
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'app:submit-feedback',
+    async (event, payload: FeedbackSubmitPayload): Promise<FeedbackSubmitResult> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      return submitFeedbackReport(payload)
+    }
+  )
+
+  ipcMain.handle(
+    'app:export-feedback-report',
+    async (
+      event,
+      payload: FeedbackSubmitPayload
+    ): Promise<{ ok: boolean; filePath?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      const md = buildFeedbackDiagnosticMarkdown(payload)
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      const defaultPath = join(getDefaultLocalDownloadsDir(), `SJTU下载器诊断报告-${stamp}.md`)
+      const win = getMainWindow()
+      const opts = {
+        title: '导出脱敏诊断报告',
+        defaultPath,
+        filters: [{ name: 'Markdown 诊断报告', extensions: ['md'] }]
+      }
+      const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+      if (res.canceled || !res.filePath) {
+        return { ok: false, error: '已取消导出' }
+      }
+      mkdirSync(dirname(res.filePath), { recursive: true })
+      writeFileSync(res.filePath, md, 'utf-8')
+      return { ok: true, filePath: res.filePath }
+    }
+  )
+
+  ipcMain.handle(
+    'app:open-feedback-issue',
+    async (
+      event,
+      payload: FeedbackSubmitPayload
+    ): Promise<{ ok: boolean; reportMarkdown?: string; error?: string }> => {
+      if (!validateIpcSender(event)) {
+        return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
+      }
+      const reportMarkdown = buildFeedbackDiagnosticMarkdown(payload)
+      const issueUrl = buildGithubFeedbackIssueUrl(payload)
+      if (!isSafeExternalUrl(issueUrl)) {
+        return { ok: false, error: '反馈链接校验失败' }
+      }
+      await shell.openExternal(issueUrl)
+      return { ok: true, reportMarkdown }
     }
   )
 }

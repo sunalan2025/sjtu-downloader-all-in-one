@@ -14,9 +14,9 @@
 
 | 平台 | 当前正式版 | 安装包 |
 | --- | --- | --- |
-| Windows x64 | [2.5.5](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.5) | `.exe` 或 `.msi` |
-| macOS Apple Silicon | [2.5.5](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.5) | arm64 `.dmg` 或 `.zip` |
-| Linux x86_64 | [2.5.5](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.5) | `.AppImage` |
+| Windows x64 | [2.5.6](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.6) | `.exe` 或 `.msi` |
+| macOS Apple Silicon | [2.5.6](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.6) | arm64 `.dmg` 或 `.zip` |
+| Linux x86_64 | [2.5.6](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.6) | `.AppImage` |
 | Android | [1.0.2](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.2) | [下载 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.2/SJTU-Downloader-Android-v1.0.2.apk) |
 
 macOS 当前提供的 DMG 和 ZIP 都是 Apple Silicon（arm64），ZIP 不是 Intel 安装包。Linux AppImage 需要赋予执行权限。桌面端未购买商业代码签名，安装前请确认来源并按需核对 `SHA256SUMS.txt`。安卓沿用历史公开签名以兼容同签名旧版，详见[安卓说明](docs/android.md)。
@@ -28,13 +28,14 @@ macOS 当前提供的 DMG 和 ZIP 都是 Apple Silicon（arm64），ZIP 不是 I
 | 入口 | 用途 |
 | --- | --- |
 | Canvas | 按学期浏览课程、目录、课件与作业，支持按课程或教师搜索、分类筛选及多选下载；支持课堂录播预览、逐字稿讲义与概要导图导出 |
-| 旁听 | 浏览已获旁听授权的课程与讲次，按教师/PPT 视角选择内容，并可结合交大 Qoder AI 服务生成课堂笔记 |
-| CNMOOC | 按课程、章节和资源类型选择好大学在线已授权内容 |
+| 旁听 | 浏览已获旁听授权的课程与讲次，按教师/PPT 视角选择内容，支持读取逐字稿与整讲 PPT 并结合交大 Qoder AI 服务进行多轮对话整理笔记 |
+| CNMOOC | 按课程、章节和资源类型选择好大学在线已授权内容，网络波动时支持自动重试 |
 | 日程 | 查看课表、考试、活动、待办清单与作业截止，支持个人待办提醒、提交状态查看与导出 `.ics` |
 | 交大云盘 | 浏览、跨目录搜索、上传、下载与整理文件，提供列表、图标和分栏视图 |
+| AI 助手 | 右下角常驻可折叠侧边栏，支持查课程、问日程、整理笔记、分步确认下载与消息回滚；可在设置中开启本机只读 MCP 接口供外部工具调用 |
 | 传输中心 | 查看进度、速度、失败信息和下载历史，按任务类型暂停、继续或取消 |
 | 资源库 | 查看课程归档、订阅更新与可恢复任务 |
-| 设置 | 管理保存位置、传输方式、课件与多媒体偏好、交大 Qoder AI 服务、外观、账号与退出行为 |
+| 设置 | 管理保存位置、传输方式、课件与多媒体偏好、交大 Qoder AI 服务、外观、账号、退出行为及问题反馈与脱敏日志 |
 
 顶部全局搜索栏支持在 Canvas 课程与教师、旁听、CNMOOC、日程安排与作业、交大云盘文件及设置项之间统一检索并直达对应条目。
 

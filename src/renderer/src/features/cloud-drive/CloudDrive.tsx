@@ -20,6 +20,11 @@ import { useNavigationHistory } from '../file-manager/useNavigationHistory'
 import { DestinationDialog } from './DestinationDialog'
 import { PreviewDialog } from './PreviewDialog'
 import { NameDialog, DeleteDialog, type NameTarget } from './MutationDialogs'
+import {
+  isPathAffectedByRemoval,
+  reconcilePathAfterRemoval,
+  reconcilePathAfterRename
+} from './path-reconcile'
 import { OperationResults } from './OperationResults'
 import { TrashView } from './TrashView'
 import { DirectoryCacheContext, useDirectory } from './useDirectory'
@@ -250,8 +255,16 @@ function CloudDriveContent() {
     })
   const confirmOperation = async (target: string[], conflict: CloudConflict) => {
     if (!destination) return
+    const movedEntries = destination.kind === 'move' ? destination.entries : []
     if (await operations.submit({ ...destination, destination: target, conflict })) {
-      if (destination.kind === 'move') setClipboard(null)
+      if (destination.kind === 'move') {
+        setClipboard(null)
+        const nextPath = reconcilePathAfterRemoval(path, movedEntries)
+        if (nextPath.length !== path.length) setPath(nextPath)
+        if (preview && isPathAffectedByRemoval([...preview.parent, preview.item.name], movedEntries)) {
+          setPreview(null)
+        }
+      }
       setDestination(null)
       setDestinationPath(null)
     }
@@ -867,14 +880,37 @@ function CloudDriveContent() {
           }}
         />
       )}
-      {nameTarget && <NameDialog target={nameTarget} onClose={() => setNameTarget(null)} onDone={refresh} />}
+      {nameTarget && (
+        <NameDialog
+          target={nameTarget}
+          onClose={() => setNameTarget(null)}
+          onDone={newName => {
+            if (!nameTarget.create && newName) {
+              const nextPath = reconcilePathAfterRename(path, nameTarget.path, newName)
+              if (JSON.stringify(nextPath) !== JSON.stringify(path)) {
+                setPath(nextPath)
+              }
+            }
+            refresh()
+          }}
+        />
+      )}
       {menu && <ContextMenu point={menu.point} actions={menuActions} onClose={() => setMenu(null)} />}
       {properties && <PropertiesDialog files={properties} onClose={() => setProperties(null)} />}
       {deleteEntries && (
         <DeleteDialog
           entries={deleteEntries}
           onClose={() => setDeleteEntries(null)}
-          onDone={(text, error) => {
+          onDone={(text, error, deletedEntries) => {
+            if (deletedEntries.length > 0) {
+              const nextPath = reconcilePathAfterRemoval(path, deletedEntries)
+              if (nextPath.length !== path.length) {
+                setPath(nextPath)
+              }
+              if (preview && isPathAffectedByRemoval([...preview.parent, preview.item.name], deletedEntries)) {
+                setPreview(null)
+              }
+            }
             refresh()
             showToast(text, error ? 'error' : 'success', error ? 5000 : 4000)
           }}

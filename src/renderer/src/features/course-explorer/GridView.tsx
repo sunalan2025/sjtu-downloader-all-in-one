@@ -78,6 +78,7 @@ export function GridView({
   groupByTerm = true,
   onDownloadSingle,
   onInspectFile,
+  onPreviewLecture,
   onDownloadCourse: _onDownloadCourse,
   perspective,
   onPerspectiveChange,
@@ -93,6 +94,7 @@ export function GridView({
   groupByTerm?: boolean
   onDownloadSingle?: (item: NetdiskFileItem, course?: NetdiskCourseItem, category?: NetdiskCategoryItem) => void
   onInspectFile?: (item: NetdiskFileItem) => void
+  onPreviewLecture?: (item: NetdiskFileItem) => void
   onDownloadCourse?: (course: NetdiskCourseItem) => void
   perspective?: VideoPerspective
   onPerspectiveChange?: (perspective: VideoPerspective) => void
@@ -282,6 +284,14 @@ export function GridView({
                 if (item.disabled) return
                 item.onToggle()
               }}
+              onDoubleClick={() => {
+                if (item.disabled) return
+                if (item.lecturePreview && onPreviewLecture) {
+                  onPreviewLecture(item)
+                } else {
+                  onInspectFile?.(item)
+                }
+              }}
               className={`drive-card group select-none ${
                 item.disabled
                   ? 'opacity-50 cursor-not-allowed hover:bg-transparent'
@@ -311,47 +321,63 @@ export function GridView({
                 />
               </div>
 
-              {/* 悬停即现极速下载/上传按钮 (右上角) */}
+              {/* 悬停即现快捷操作（右上角：AI 总结/预览 + 下载） */}
               {!item.disabled && (
-                <button
-                  type="button"
-                  data-testid="single-download-btn"
-                  title={`${actionLabels.ctaPrefix} ${item.name}`}
-                  onClick={e => {
-                    e.stopPropagation()
-                    handleSingleDownload(item)
-                  }}
-                  className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-all absolute top-2 right-2 z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-accent text-white text-[11px] font-medium shadow-sm hover:bg-accent-light active:scale-95 cursor-pointer"
-                >
-                  {actionLabels.iconType === 'upload' ? (
-                    <svg
-                      className="h-2.5 w-2.5"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
+                <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-all absolute top-2 right-2 z-10 flex items-center gap-1">
+                  {item.lecturePreview && onPreviewLecture && (
+                    <button
+                      type="button"
+                      data-testid="lecture-ai-preview-btn"
+                      title="打开视频预览、逐字稿与 AI 课堂总结"
+                      onClick={e => {
+                        e.stopPropagation()
+                        onPreviewLecture(item)
+                      }}
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-md border border-bd bg-surface-1/95 text-text-2 text-[11px] font-medium shadow-sm hover:border-accent/40 hover:text-accent active:scale-95 cursor-pointer"
                     >
-                      <path d="M12 19V6m0 0l-4 4m4-4l4 4M4 3h16" />
-                    </svg>
-                  ) : actionLabels.iconType === 'both' ? (
-                    <span className="text-[9px] leading-none">☁️⬇</span>
-                  ) : (
-                    <svg
-                      className="h-2.5 w-2.5"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M12 3v13m0 0l-4-4m4 4l4-4M4 21h16" />
-                    </svg>
+                      AI 总结
+                    </button>
                   )}
-                  <span>{actionLabels.quickActionText}</span>
-                </button>
+                  <button
+                    type="button"
+                    data-testid="single-download-btn"
+                    title={`${actionLabels.ctaPrefix} ${item.name}`}
+                    onClick={e => {
+                      e.stopPropagation()
+                      handleSingleDownload(item)
+                    }}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-accent text-white text-[11px] font-medium shadow-sm hover:bg-accent-light active:scale-95 cursor-pointer"
+                  >
+                    {actionLabels.iconType === 'upload' ? (
+                      <svg
+                        className="h-2.5 w-2.5"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M12 19V6m0 0l-4 4m4-4l4 4M4 3h16" />
+                      </svg>
+                    ) : actionLabels.iconType === 'both' ? (
+                      <span className="text-[9px] leading-none">☁️⬇</span>
+                    ) : (
+                      <svg
+                        className="h-2.5 w-2.5"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M12 3v13m0 0l-4-4m4 4l4-4M4 21h16" />
+                      </svg>
+                    )}
+                    <span>{actionLabels.quickActionText}</span>
+                  </button>
+                </div>
               )}
 
               {/* 居中大文档图标 (64px) */}

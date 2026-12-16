@@ -1,6 +1,9 @@
 import { app, Menu, nativeTheme, protocol, shell } from 'electron'
 import { electronApp } from '@electron-toolkit/utils'
+import { installGlobalLogger } from './utils/logger'
 import { handleMediaProtocolRequest } from './utils/media-protocol'
+
+installGlobalLogger()
 import { initializeBackupService, stopBackupService } from './backup/service'
 import { checkpointBackupBeforeQuit, getBackupCatalog } from './backup/runtime'
 import { setSession } from './cloudpan'

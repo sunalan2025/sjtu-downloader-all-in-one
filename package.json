@@ -1,6 +1,6 @@
 {
   "name": "sjtu-course-downloader",
-  "version": "2.5.5",
+  "version": "2.5.6",
   "description": "上海交通大学 (SJTU) 课程下载器，批量下载旁听课程视频、Canvas 课件录播与好大学在线，支持交大云盘备份",
   "keywords": [
     "sjtu",
@@ -40,11 +40,16 @@
   "dependencies": {
     "@electron-toolkit/utils": "^4.0.0",
     "cheerio": "^1.2.0",
+    "dompurify": "^3.5.1",
     "ffmpeg-static": "^5.3.0",
+    "katex": "^0.19.1",
+    "marked": "^18.4.2",
     "pdf-lib": "^1.17.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@types/dompurify": "^3.0.5",
+    "@types/katex": "^0.16.8",
     "@types/node": "^22.10.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -81,9 +86,20 @@
       "buildResources": "build",
       "output": "release/${version}"
     },
+    "compression": "maximum",
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "files": [
       "out/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/**/*",
+      "node_modules/ffmpeg-static/package.json",
+      "node_modules/ffmpeg-static/index.js",
+      "node_modules/ffmpeg-static/ffmpeg",
+      "node_modules/ffmpeg-static/ffmpeg.exe",
+      "node_modules/ffmpeg-static/LICENSE"
     ],
     "asarUnpack": [
       "**/node_modules/ffmpeg-static/**"
@@ -93,7 +109,10 @@
         "from": "build/icons",
         "to": "icons",
         "filter": [
-          "**/*.png"
+          "32.png",
+          "256.png",
+          "light/32.png",
+          "light/256.png"
         ]
       },
       {

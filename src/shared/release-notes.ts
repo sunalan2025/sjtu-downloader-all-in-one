@@ -1,0 +1,237 @@
+import type { ActiveTab, ScheduleViewMode } from './types'
+import { sanitizeLocalDestRootPreference } from './utils'
+
+export interface ReleaseFeatureTarget {
+  tab: ActiveTab
+  settingsNav?: string
+  scheduleViewMode?: ScheduleViewMode
+}
+
+export interface ReleaseFeatureHighlight {
+  title: string
+  whereToUse: string
+  description: string
+  target?: ReleaseFeatureTarget
+}
+
+export interface ReleaseNoteEntry {
+  version: string
+  headline: string
+  summary: string
+  features: ReleaseFeatureHighlight[]
+}
+
+export const RELEASE_CHANGELOG: ReleaseNoteEntry[] = [
+  {
+    version: '2.5.6',
+    headline: '主页 AI 助手、多轮讲次对话总结与反馈建议通道',
+    summary: '在主页右下角新增可折叠的 AI 助手侧边栏，升级讲次多轮对话总结与公式排版，并加入脱敏运行日志与反馈直传通道。',
+    features: [
+      {
+        title: '主页右侧 AI 助手与本机只读 MCP 接口',
+        whereToUse: '主页右下角悬浮按钮 / 设置 → AI 服务',
+        description:
+          '可在任意页面随时呼出 AI 助手查课程、问日程、整理笔记或协助下载；涉及保存文件和写入云盘的操作会先弹窗确认并允许改选目录，支持历史会话回看、上下文记忆整理、消息回滚及只读 MCP 接口。',
+        target: { tab: 'settings', settingsNav: 'ai' }
+      },
+      {
+        title: '课堂讲次多轮 AI 对话与公式渲染',
+        whereToUse: 'Canvas / 旁听 / CNMOOC → 讲次预览与 AI 总结',
+        description:
+          '讲次总结改为可连续追问的对话形式，支持自动整理长上下文、完整渲染 Markdown 表格与 LaTeX 数学公式、复制原文及在底部直接切换模型（默认 DeepSeek-Flash），并同步支持旁听课程逐字稿与整讲 PPT。',
+        target: { tab: 'audited' }
+      },
+      {
+        title: '问题反馈与脱敏运行日志通道',
+        whereToUse: '设置 → 关于与更新 → 提交反馈与建议',
+        description:
+          '遇到异常可直接附带截图与自动脱敏的运行日志提交反馈，系统会自动隐藏密码、令牌与本机用户名，同时保留导出诊断报告与前往 GitHub 提交的方式。',
+        target: { tab: 'settings', settingsNav: 'about' }
+      },
+      {
+        title: '版本更新导览与稳定性细节整理',
+        whereToUse: '设置 → 关于与更新 / CNMOOC',
+        description:
+          '升级后向导改为展示各版本新增功能，不再重复询问已配置好的保存目录；同时精简设置页排版并为 CNMOOC 加载补充自动重试。',
+        target: { tab: 'cnmooc' }
+      }
+    ]
+  },
+  {
+    version: '2.5.5',
+    headline: '交大 Qoder AI 课堂总结与顶部全局搜索',
+    summary: '接入学校合作 Qoder AI 服务，升级顶部跨板块搜索，并补全课程讲次流式 AI 总结能力。',
+    features: [
+      {
+        title: '交大 Qoder AI 服务与本地兼容端口',
+        whereToUse: '设置 → AI 服务',
+        description:
+          '登录交大账号即可自动完成授权、实时查看个人与组织剩余额度及可用模型；同时开放本机 10081 端口，供 Cursor、Cherry Studio、Chatbox 等本地工具直接调用。',
+        target: { tab: 'settings', settingsNav: 'ai' }
+      },
+      {
+        title: '课堂讲次流式 AI 总结（支持旁听全讲 PPT）',
+        whereToUse: 'Canvas / 旁听 / CNMOOC → 讲次右侧「AI 总结 / 预览」',
+        description:
+          '在课程讲次列表悬停即可直接打开预览与 AI 总结窗口，实时流式输出核心摘要与知识点大纲；旁听课程会自动抓取整讲全部 PPT 幻灯片分批提炼，不再只看前几页。',
+        target: { tab: 'audited' }
+      },
+      {
+        title: '顶部全局搜索栏（支持搜索教师与云盘全盘）',
+        whereToUse: '顶部导航栏中央搜索框',
+        description:
+          '可从同一搜索框直接检索 Canvas 课程与任课教师、旁听课程、CNMOOC、交大云盘全目录文件、日程与待办事项，以及设置菜单项。',
+        target: { tab: 'canvas' }
+      },
+      {
+        title: '待办清单与临期桌面提醒',
+        whereToUse: '日程 → 待办清单',
+        description:
+          '集中管理作业截止日期与个人待办，已过时间的考试自动归入历史日程而不再误标为逾期；支持设置临期桌面通知提醒。',
+        target: { tab: 'schedule', scheduleViewMode: 'todo' }
+      }
+    ]
+  },
+  {
+    version: '2.5.4',
+    headline: '会话自动续期、精简顶栏与交大云盘交互优化',
+    summary: '减少重复登录打扰，简化顶部导航与右侧工具入口，并优化弹窗与列表稳定度。',
+    features: [
+      {
+        title: '登录会话恢复与导航栏精简',
+        whereToUse: '顶部导航栏',
+        description:
+          '重启应用自动恢复交大登录状态并直达课程主页；左侧栏目简化为 Canvas、旁听、CNMOOC 与日程，右侧图标悬停时展开文字说明。'
+      },
+      {
+        title: '交大云盘路径定位与防误触布局',
+        whereToUse: '交大云盘',
+        description:
+          '选中列表项时操作栏悬浮在底部而不挤压列表位置，减少单击选中、双击打开时的错位误操作。',
+        target: { tab: 'cloudpan' }
+      }
+    ]
+  },
+  {
+    version: '2.5.3',
+    headline: '多选交互与底部指令条精简',
+    summary: '统一课程与网盘视图中的勾选交互与底部批量下载条外观。',
+    features: [
+      {
+        title: '列表 / 网格 / 分栏三视图多选统一',
+        whereToUse: 'Canvas / 旁听 / CNMOOC 工具栏视图切换',
+        description:
+          '支持框选、Ctrl/Shift 连选以及底部悬浮操作岛快捷勾选课程分类，选中数量与预计体积实时统计。',
+        target: { tab: 'canvas' }
+      }
+    ]
+  },
+  {
+    version: '2.5.2',
+    headline: '旧版录播兼容与独立选择态分离',
+    summary: '修复早期 Canvas 录播拉取超时问题，将旁听与 CNMOOC 选择记录互不干扰。',
+    features: [
+      {
+        title: '旁听与好大学在线选择状态独立保存',
+        whereToUse: '旁听 / CNMOOC',
+        description:
+          '分别记忆每个平台已勾选的资源与视角偏好，切换板块不再互相覆盖。',
+        target: { tab: 'cnmooc' }
+      }
+    ]
+  },
+  {
+    version: '2.5.1',
+    headline: 'Canvas 子目录自选、作业归档与云盘管理器重构',
+    summary: '支持按课程原始目录结构浏览下载，并加入作业提交附件打包导出。',
+    features: [
+      {
+        title: 'Canvas 作业打包与子文件夹浏览',
+        whereToUse: 'Canvas → 课程 → 作业 / 课程文件',
+        description:
+          '支持按目录层级挑选单个课件或目录，作业支持导出题目说明 Markdown、教师附件与本人已提交原件。',
+        target: { tab: 'canvas' }
+      }
+    ]
+  },
+  {
+    version: '2.5.0',
+    headline: '课表与日程总览、多视角视频与页面状态常驻',
+    summary: '加入周课表与学期总览视图、`.ics` 日历导出，以及课程页状态常驻保留。',
+    features: [
+      {
+        title: '本周课表、学期总览与日历导出',
+        whereToUse: '日程',
+        description:
+          '自动汇聚排课、考试、校园活动与 Canvas 作业截止时间，支持导出标准 `.ics` 日历文件导入手机或电脑日历。',
+        target: { tab: 'schedule', scheduleViewMode: 'week' }
+      }
+    ]
+  },
+  {
+    version: '2.2.0',
+    headline: '应用内更新检查与身份凭据加密保存',
+    summary: '支持在应用内检测新版本并核对 SHA-256 校验和后覆盖升级。',
+    features: [
+      {
+        title: '软件更新检查与系统级密钥保护',
+        whereToUse: '设置 → 关于与账号安全',
+        description:
+          '记住账号密码与云盘会话均经系统安全模块加密存储在本地，并可在设置页随时检查正式版更新。',
+        target: { tab: 'settings', settingsNav: 'about' }
+      }
+    ]
+  },
+  {
+    version: '2.0.0',
+    headline: '好大学在线接入、PPT 转 PDF 与内置转码工具',
+    summary: '整合 Canvas、旁听与 CNMOOC 三大教学平台，并内置 FFmpeg 自动封装视频。',
+    features: [
+      {
+        title: '课堂录播与 PPT 幻灯片合并 PDF',
+        whereToUse: 'Canvas / 旁听 / 设置 → 课件与多媒体',
+        description:
+          '无需自行安装 FFmpeg，下载录播流自动无损封装 MP4；支持将讲次幻灯片自动合并导出为 PDF 讲义。',
+        target: { tab: 'settings', settingsNav: 'media' }
+      }
+    ]
+  }
+]
+
+export interface UserSetupStateSnapshot {
+  hasCompletedInitialSetup?: boolean
+  lastSetupVersion?: string | null
+  localDestRoot?: string
+  downloadHistory?: unknown[]
+}
+
+/**
+ * 判断用户是否已使用/配置过应用（老用户升级时不应再反复弹出下载文件夹向导）。
+ */
+export function hasExistingUserPreferences(state: UserSetupStateSnapshot): boolean {
+  if (state.hasCompletedInitialSetup) return true
+  if (state.lastSetupVersion && state.lastSetupVersion.trim().length > 0) return true
+  if (sanitizeLocalDestRootPreference(state.localDestRoot)) return true
+  if (Array.isArray(state.downloadHistory) && state.downloadHistory.length > 0) return true
+  return false
+}
+
+export type StartupWizardTrigger = 'none' | 'onboarding' | 'whatsnew'
+
+/**
+ * 判断登录后/启动恢复后应弹出的引导类型：
+ * - 真正从未配置过的全新用户 -> 'onboarding'（3 步初始偏好向导）
+ * - 已配置过的老用户且版本发生变化 -> 'whatsnew'（版本新功能导览，不再询问下载文件夹）
+ * - 当前版本已确认过 -> 'none'
+ */
+export function resolveStartupWizardTrigger(
+  state: UserSetupStateSnapshot,
+  currentVersion: string
+): StartupWizardTrigger {
+  const existing = hasExistingUserPreferences(state)
+  if (!existing) return 'onboarding'
+  if (!state.lastSetupVersion || state.lastSetupVersion !== currentVersion) {
+    return 'whatsnew'
+  }
+  return 'none'
+}

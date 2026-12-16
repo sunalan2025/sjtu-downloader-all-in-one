@@ -9,12 +9,26 @@ import {
   OpenAiToResponsesStreamTransformer,
   responsesToOpenAiPayload
 } from './protocol-adapters'
+import {
+  getRegisteredMcpToolRuntimeDeps,
+  handleMcpJsonRpcPayload,
+  type JsonRpcRequest
+} from './mcp-server'
 
 let proxyServer: Server | null = null
 let proxyPort: number | null = null
 let proxyUpstreamBaseUrl = ''
 let proxyApiKey = ''
+let proxyMcpEnabled = false
 let cachedUpstreamModels: { models: string[]; ts: number } = { models: [], ts: 0 }
+
+export function setLocalProxyMcpEnabled(enabled: boolean): void {
+  proxyMcpEnabled = Boolean(enabled)
+}
+
+export function isLocalProxyMcpEnabled(): boolean {
+  return proxyMcpEnabled
+}
 
 function extractClientKey(req: IncomingMessage): string {
   const auth = req.headers.authorization
@@ -450,6 +464,38 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse): Promise<
 
   if (method === 'POST' && (path === '/v1/responses' || path === '/responses')) {
     await handleOpenAiResponses(req, res)
+    return
+  }
+
+  if (method === 'POST' && path === '/mcp') {
+    if (!proxyMcpEnabled) {
+      sendJson(res, 403, {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32001,
+          message: '本机 MCP 只读工具接口默认关闭，请先在「设置 → AI 服务」中手动开启。'
+        }
+      })
+      return
+    }
+    const deps = getRegisteredMcpToolRuntimeDeps()
+    if (!deps) {
+      sendJson(res, 503, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32002, message: 'MCP 运行时上下文尚未就绪' }
+      })
+      return
+    }
+    const body = (await readJsonBody(req)) as JsonRpcRequest
+    const mcpRes = await handleMcpJsonRpcPayload(body, deps)
+    if (mcpRes.status === 202 || mcpRes.body === null) {
+      res.writeHead(202)
+      res.end()
+      return
+    }
+    sendJson(res, mcpRes.status, mcpRes.body)
     return
   }
 

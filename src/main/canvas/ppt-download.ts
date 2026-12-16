@@ -15,7 +15,7 @@ import type { PptSlice, PptDownloadOpts, PrivateWorkerConfig } from '../../share
 import { V_SJTU_API, VSJTU_CANVAS_BASE } from '../../shared/types'
 import { safeFetch } from './safe-fetch'
 import { vsjtuFetch } from '../auth'
-import { sanitizeFsName, resolveArchiveFolderSegments } from '../../shared/utils'
+import { sanitizeFsName, resolveArchiveFolderSegments, formatTimelineMs } from '../../shared/utils'
 import { wrapWorkerProxyUrl } from '../private-worker'
 
 const VSJTU_REFERER = 'https://v.sjtu.edu.cn/'
@@ -28,9 +28,29 @@ export interface PptSliceItem {
   ivsVideoId: number
   createSec: number
   pptImgUrl: string
+  ocrText?: string
 }
 
-/** 处理并过滤 PPT 切片列表（过滤 hide === 1 / Number(s.hide) === 0，按 createSec 升序） */
+/** 从单页 PPT 切片的 `ocr` 字段提取清洗后的整页文字（保留公式/标题/关键词，去除多余空行） */
+function extractSliceOcrText(raw: { ocr?: unknown; keywords?: unknown }): string | undefined {
+  if (Array.isArray(raw.ocr) && raw.ocr.length > 0) {
+    const words = raw.ocr
+      .map(item => (item && typeof item === 'object' && typeof (item as { word?: unknown }).word === 'string'
+        ? (item as { word: string }).word.trim()
+        : ''))
+      .filter(Boolean)
+    if (words.length > 0) return words.join(' ')
+  }
+  if (Array.isArray(raw.keywords) && raw.keywords.length > 0) {
+    const kws = raw.keywords
+      .filter((k): k is string => typeof k === 'string' && Boolean(k.trim()))
+      .map(k => k.trim())
+    if (kws.length > 0) return kws.join('、')
+  }
+  return undefined
+}
+
+/** 处理并过滤 PPT 切片列表（过滤 hide === 1 / Number(s.hide) === 0，按 createSec 升序，并保留 OCR 文本） */
 export function processPptSlices(
   rawSlices: any[],
   options: { saveImages?: boolean } = {}
@@ -41,17 +61,52 @@ export function processPptSlices(
   const visible = rawSlices
     .filter(s => s && s.pptImgUrl && Number(s.hide) === 0)
     .sort((a, b) => Number(a.createSec) - Number(b.createSec))
-    .map(s => ({
-      ivsVideoId: Number(s.ivsVideoId || 0),
-      createSec: Number(s.createSec || 0),
-      pptImgUrl: String(s.pptImgUrl)
-    }))
+    .map(s => {
+      const ocrText = extractSliceOcrText(s)
+      const item: PptSliceItem = {
+        ivsVideoId: Number(s.ivsVideoId || 0),
+        createSec: Number(s.createSec || 0),
+        pptImgUrl: String(s.pptImgUrl)
+      }
+      if (ocrText) item.ocrText = ocrText
+      return item
+    })
 
   return {
     slices: visible,
     willSaveImages: options.saveImages ?? false,
     totalVisible: visible.length
   }
+}
+
+/**
+ * 将带 OCR 文本的 PPT 切片整理为结构化文本要点（供 AI 课堂总结与语音逐字稿双源融合）。
+ * 自动跳过空白页与完全重复的连续页，并按上限安全截断避免上下文膨胀。
+ */
+export function formatPptOcrNotes(
+  slices: Array<{ createSec?: number | string; ocrText?: string }>,
+  maxChars = 16_000
+): string {
+  if (!Array.isArray(slices) || slices.length === 0) return ''
+  const lines: string[] = []
+  let prevText = ''
+  let totalLen = 0
+  for (let i = 0; i < slices.length; i++) {
+    const text = (slices[i]?.ocrText || '').replace(/\s+/g, ' ').trim()
+    if (!text || text === prevText) continue
+    prevText = text
+    const sec = Number(slices[i]?.createSec ?? 0)
+    const ts = Number.isFinite(sec) && sec >= 0 ? formatTimelineMs(sec * 1000) : ''
+    const line = ts ? `- [第 ${i + 1} 页 ${ts}] ${text}` : `- [第 ${i + 1} 页] ${text}`
+    if (totalLen + line.length + 1 > maxChars) {
+      lines.push(`…（后续页 OCR 文本已按长度上限截断）`)
+      break
+    }
+    lines.push(line)
+    totalLen += line.length + 1
+  }
+  if (lines.length === 0) return ''
+  return `【本讲 PPT 幻灯片 OCR 文字要点（共提取 ${lines.length} 页）】\n${lines.join('\n')}`
 }
 
 /** 格式化切片文件名，例如 '01_00m10s.jpg' */
@@ -175,8 +230,21 @@ export async function fetchPptSliceList(
   return slices as unknown as PptSlice[]
 }
 
-/** 获取旁听课程单讲视频的 PPT 幻灯片列表（GET /jy-application-resmgr/vod-analysis/query-ppt-slice-es?vodId=refId） */
+const VSJTU_PPT_CACHE_TTL_MS = 10 * 60_000
+const VSJTU_PPT_CACHE_MAX = 30
+const vsjtuPptSlicesCache = new Map<number, { slices: PptSlice[]; fetchedAt: number }>()
+
+/** 清空旁听 PPT 切片内存缓存（供测试或登出清理使用） */
+export function clearVsjtuPptSlicesCache(): void {
+  vsjtuPptSlicesCache.clear()
+}
+
+/** 获取旁听课程单讲视频的 PPT 幻灯片列表（带 10 分钟内存缓存，避免弹窗预览与 AI 总结重复请求） */
 export async function fetchVsjtuPptSliceList(refId: number): Promise<PptSlice[]> {
+  const cached = vsjtuPptSlicesCache.get(refId)
+  if (cached && Date.now() - cached.fetchedAt < VSJTU_PPT_CACHE_TTL_MS) {
+    return cached.slices
+  }
   const data = (await vsjtuFetch(
     `${V_SJTU_API.pptSliceList}?vodId=${encodeURIComponent(String(refId))}`
   )) as { code?: string | number; data?: PptSlice[]; message?: string }
@@ -184,7 +252,15 @@ export async function fetchVsjtuPptSliceList(refId: number): Promise<PptSlice[]>
     throw new Error(`query-ppt-slice-es code=${data?.code}: ${data?.message || ''}`)
   }
   const { slices } = processPptSlices(data?.data || [])
-  return slices as unknown as PptSlice[]
+  const out = slices as unknown as PptSlice[]
+  if (out.length > 0) {
+    vsjtuPptSlicesCache.set(refId, { slices: out, fetchedAt: Date.now() })
+    if (vsjtuPptSlicesCache.size > VSJTU_PPT_CACHE_MAX) {
+      const oldestKey = vsjtuPptSlicesCache.keys().next().value
+      if (oldestKey !== undefined) vsjtuPptSlicesCache.delete(oldestKey)
+    }
+  }
+  return out
 }
 
 // ─── 下载单张图片 ─────────────────────────────────────────────
@@ -197,7 +273,9 @@ async function downloadPptImage(
   privateWorker?: PrivateWorkerConfig
 ): Promise<void> {
   const targetUrl = wrapWorkerProxyUrl(url, privateWorker)
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = {
+    Referer: VSJTU_REFERER
+  }
   if (privateWorker?.enabled && privateWorker.authToken?.trim()) {
     headers['Authorization'] = `Bearer ${privateWorker.authToken.trim()}`
   }

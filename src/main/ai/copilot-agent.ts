@@ -1,0 +1,788 @@
+import type {
+  AiCopilotMessage,
+  AiPendingApproval,
+  AiTokenUsage,
+  AiToolTrace,
+  AiUserQuestionPrompt,
+  PendingJumpTarget
+} from '../../shared/types'
+import {
+  ApprovalGate,
+  QuestionGate,
+  executeCopilotToolCall,
+  getCopilotOpenAiTools,
+  type AppToolRuntimeDeps,
+  type AppToolSchema
+} from './app-tool-registry'
+import {
+  compactLectureConversation,
+  estimateTextTokens,
+  selectActiveWindowMessages,
+  shouldCompactSession
+} from './lecture-agent'
+import {
+  isValidAiEndpointUrl,
+  normalizeMarkdownLatex,
+  normalizeOpenAiCompletionsUrl
+} from './summarizer'
+
+interface OpenAiToolCall {
+  id: string
+  type: 'function'
+  function: {
+    name: string
+    arguments: string
+  }
+}
+
+type WorkingMessage =
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: OpenAiToolCall[] }
+  | { role: 'tool'; tool_call_id: string; content: string }
+
+interface StreamChunkPayload {
+  choices?: Array<{
+    finish_reason?: string | null
+    delta?: {
+      content?: string | null
+      reasoning_content?: string | null
+      reasoning?: string | null
+      tool_calls?: Array<{
+        index: number
+        id?: string
+        type?: string
+        function?: { name?: string; arguments?: string }
+      }>
+    }
+    message?: {
+      content?: string | null
+      reasoning_content?: string | null
+      reasoning?: string | null
+      tool_calls?: OpenAiToolCall[]
+    }
+  }>
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+    total_tokens?: number
+    prompt_cache_hit_tokens?: number
+    prompt_tokens_details?: {
+      cached_tokens?: number
+    }
+  }
+  error?: { message?: string }
+}
+
+const MAX_TOOL_STEPS = 8
+const COPILOT_MAX_TOKENS = 4096
+const STREAM_IDLE_TIMEOUT_MS = 45_000
+
+/** 清洗模型偶发泄漏到正文中的底层 DSML / XML 工具调用标记 */
+export function stripLeakedToolMarkup(text: string): string {
+  if (!text) return ''
+  return text
+    .replace(/<\s*[|｜]\s*DSML\s*[|｜][^>]*>[\s\S]*?<\s*\/\s*[|｜]\s*DSML\s*[|｜][^>]*>/gi, '')
+    .replace(/<\s*\/?\s*[|｜]\s*DSML\s*[|｜][^>]*>/gi, '')
+    .replace(/<function_calls>[\s\S]*?<\/function_calls>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function extractUsageFromPayload(raw?: StreamChunkPayload['usage']): AiTokenUsage | undefined {
+  if (!raw) return undefined
+  const pt = Math.max(0, Math.floor(raw.prompt_tokens || 0))
+  const ct = Math.max(0, Math.floor(raw.completion_tokens || 0))
+  const tt = Math.max(pt + ct, Math.floor(raw.total_tokens || 0))
+  if (tt <= 0) return undefined
+  const cachedRaw = raw.prompt_tokens_details?.cached_tokens ?? raw.prompt_cache_hit_tokens ?? 0
+  const cachedTokens = Math.max(0, Math.floor(cachedRaw || 0))
+  return {
+    promptTokens: pt,
+    completionTokens: ct,
+    totalTokens: tt,
+    ...(cachedTokens > 0 ? { cachedTokens } : {})
+  }
+}
+
+function cleanLogValue(val: unknown): string {
+  return String(val ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 140)
+}
+
+function linkAbortSignals(
+  externalSignal: AbortSignal | undefined,
+  internalController: AbortController
+): () => void {
+  if (!externalSignal) return () => undefined
+  if (externalSignal.aborted) {
+    internalController.abort(externalSignal.reason)
+    return () => undefined
+  }
+  const onAbort = (): void => internalController.abort(externalSignal.reason)
+  externalSignal.addEventListener('abort', onAbort, { once: true })
+  return () => externalSignal.removeEventListener('abort', onAbort)
+}
+
+function isToolUnsupportedError(status: number, errMsg: string): boolean {
+  if (status < 400 || status >= 500) return false
+  return /tool|function_call|functions|unsupported|not\s+support|unrecognized.*tools|invalid.*tools/i.test(errMsg)
+}
+
+function isStreamOptionsUnsupportedError(status: number, errMsg: string): boolean {
+  if (status < 400 || status >= 500) return false
+  return /stream_options|include_usage/i.test(errMsg)
+}
+
+export function buildCopilotSystemPrompt(
+  deps: AppToolRuntimeDeps,
+  compactedSummary?: string,
+  customSystemPrompt?: string
+): string {
+  const snap = deps.getSnapshot()
+  const nowStr = new Date().toLocaleString('zh-CN', { hour12: false })
+  const baseRole = customSystemPrompt?.trim()
+    ? customSystemPrompt.trim()
+    : '你是上海交通大学课程下载器内置的「AI 助手」，能够通过声明式工具安全查询用户的课程、课件、作业 DDL、考试安排、课堂逐字稿与 PPT 要点、交大云盘目录和下载进度，并在用户确认后辅助完成下载入队、传输控制与笔记导出。'
+
+  const contextLines = [
+    `- 当前时间：${nowStr}`,
+    `- 当前所在页面：${snap.activeTab}`,
+    `- 登录状态：${snap.loggedIn ? `已登录（${snap.accountName || '交大用户'}）` : '未登录'}`,
+    `- 已缓存数据：Canvas ${snap.canvasCourses.length} 门｜旁听 ${snap.auditedCourses.length} 门｜CNMOOC ${snap.cnmoocCourses.length} 门｜日程 ${snap.scheduleEvents.length} 条｜云盘${snap.cloudConnected ? '已连接' : '未连接'}`
+  ]
+
+  const guardrails = [
+    '安全与交互铁律：',
+    '- L0 只读工具与页面导航可直接按需调用；不要用完全相同的参数重复调用同一个工具。',
+    '- 当需求有多个候选对象或歧义（如多门同名课程、下载全部还是部分讲义、保存位置待定）时，优先调用 `ask_user_question` 弹出清晰选项卡片让用户点选，而不是盲猜。',
+    '- 涉及下载入队、暂停/恢复传输、导出笔记等 L1 写操作时，请直接调用对应工具（如 `queue_download` 支持传入 `save_mode: "local"` 和 `local_dest_dir`），系统会自动向用户弹出审批卡片，只有用户点「确认执行」后才会生效。不需要先切到设置页改配置。',
+    '- 若用户拒绝或取消了某项审批，请尊重用户决定，不要反复再次触发同一写操作。',
+    '- 绝不索取或推测密码、Cookie、JWT Token 或密钥；无法通过工具确认的事实请如实告知，不得编造课程、作业时间或成绩。',
+    '- 所有数学与物理公式一律使用标准 Markdown LaTeX：行内 `$...$`，独立块 `$$...$$`；回答简洁、直接、结构清晰，严禁输出任何原始 XML/DSML 工具调用标记。'
+  ].join('\n')
+
+  const parts = [baseRole, `当前应用状态：\n${contextLines.join('\n')}`, guardrails]
+  if (compactedSummary?.trim()) {
+    parts.push(`【较早对话记忆摘要（已自动压缩，请保持上下文连续）】\n${compactedSummary.trim()}`)
+  }
+  return parts.join('\n\n')
+}
+
+async function callCopilotStreamStep(opts: {
+  endpointUrl: string
+  model: string
+  apiKey: string
+  messages: WorkingMessage[]
+  tools?: AppToolSchema[]
+  includeStreamUsage?: boolean
+  signal?: AbortSignal
+  onThinking?: (chunk: string) => void
+  onDelta?: (chunk: string) => void
+}): Promise<{
+  ok: boolean
+  content: string
+  thinking: string
+  toolCalls: OpenAiToolCall[]
+  finishReason: string | null
+  usage?: AiTokenUsage
+  httpStatus?: number
+  error?: string
+}> {
+  const targetUrl = normalizeOpenAiCompletionsUrl(opts.endpointUrl)
+  if (!targetUrl || !isValidAiEndpointUrl(targetUrl)) {
+    return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '接口地址无效' }
+  }
+  const trimmedKey = opts.apiKey.trim()
+  if (!trimmedKey && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(targetUrl)) {
+    return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '请先配置并保存访问密钥' }
+  }
+
+  const controller = new AbortController()
+  const unlink = linkAbortSignals(opts.signal, controller)
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const resetTimer = (): void => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, STREAM_IDLE_TIMEOUT_MS)
+  }
+  resetTimer()
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream'
+    }
+    if (trimmedKey) headers.Authorization = `Bearer ${trimmedKey}`
+
+    const bodyObj: Record<string, unknown> = {
+      model: opts.model.trim(),
+      messages: opts.messages,
+      max_tokens: COPILOT_MAX_TOKENS,
+      temperature: 0.3,
+      stream: true
+    }
+    if (opts.includeStreamUsage !== false) {
+      bodyObj.stream_options = { include_usage: true }
+    }
+    if (opts.tools && opts.tools.length > 0) {
+      bodyObj.tools = opts.tools
+      bodyObj.tool_choice = 'auto'
+    }
+
+    const resp = await fetch(targetUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyObj),
+      signal: controller.signal
+    })
+
+    if (!resp.ok) {
+      const rawText = await resp.text()
+      let apiErr = rawText.slice(0, 220)
+      try {
+        const parsed = JSON.parse(rawText) as StreamChunkPayload
+        if (parsed?.error?.message) apiErr = parsed.error.message
+      } catch {
+        /* ignore */
+      }
+      return {
+        ok: false,
+        content: '',
+        thinking: '',
+        toolCalls: [],
+        finishReason: null,
+        httpStatus: resp.status,
+        error: `模型接口返回 HTTP ${resp.status}: ${apiErr || '请求失败'}`
+      }
+    }
+
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase()
+    const isSse = Boolean(resp.body) && !contentType.includes('application/json')
+
+    if (!isSse) {
+      const rawText = await resp.text()
+      const parsed = JSON.parse(rawText) as StreamChunkPayload
+      const choice = parsed?.choices?.[0]
+      const thinking = choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? ''
+      const content = choice?.message?.content ?? ''
+      const toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : []
+      if (thinking) opts.onThinking?.(thinking)
+      if (content) opts.onDelta?.(content)
+      const usage = extractUsageFromPayload(parsed?.usage)
+      return {
+        ok: true,
+        content,
+        thinking,
+        toolCalls,
+        finishReason: choice?.finish_reason ?? null,
+        usage
+      }
+    }
+
+    const reader = resp.body!.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let lineBuffer = ''
+    let fullContent = ''
+    let fullThinking = ''
+    let finishReason: string | null = null
+    let usage: AiTokenUsage | undefined
+    const toolMap = new Map<number, { id: string; name: string; arguments: string }>()
+
+    const processLine = (rawLine: string): boolean => {
+      const line = rawLine.trim()
+      if (!line || line.startsWith(':') || !line.startsWith('data:')) return false
+      const payloadStr = line.slice(5).trim()
+      if (payloadStr === '[DONE]') return true
+      try {
+        const chunk = JSON.parse(payloadStr) as StreamChunkPayload
+        if (chunk.error?.message) throw new Error(chunk.error.message)
+
+        const parsedUsage = extractUsageFromPayload(chunk.usage)
+        if (parsedUsage) {
+          usage = parsedUsage
+        }
+
+        const choice = chunk.choices?.[0]
+        if (!choice) return false
+        if (choice.finish_reason) finishReason = choice.finish_reason
+
+        const reasoningPiece =
+          choice.delta?.reasoning_content ??
+          choice.delta?.reasoning ??
+          choice.message?.reasoning_content ??
+          choice.message?.reasoning ??
+          ''
+        if (reasoningPiece) {
+          fullThinking += reasoningPiece
+          opts.onThinking?.(reasoningPiece)
+        }
+
+        const deltaToolCalls = choice.delta?.tool_calls
+        if (Array.isArray(deltaToolCalls)) {
+          for (const tc of deltaToolCalls) {
+            const idx = typeof tc.index === 'number' ? tc.index : 0
+            const cur = toolMap.get(idx) || {
+              id: tc.id || `call_${idx}_${Date.now()}`,
+              name: '',
+              arguments: ''
+            }
+            if (tc.id) cur.id = tc.id
+            if (tc.function?.name) cur.name += tc.function.name
+            if (tc.function?.arguments) cur.arguments += tc.function.arguments
+            toolMap.set(idx, cur)
+          }
+        }
+
+        const piece = choice.delta?.content ?? choice.message?.content ?? ''
+        if (piece) {
+          fullContent += piece
+          opts.onDelta?.(piece)
+        }
+      } catch (err) {
+        if (err instanceof SyntaxError) return false
+        throw err
+      }
+      return false
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      resetTimer()
+      lineBuffer += decoder.decode(value, { stream: true })
+      let nl = lineBuffer.indexOf('\n')
+      while (nl >= 0) {
+        const line = lineBuffer.slice(0, nl)
+        lineBuffer = lineBuffer.slice(nl + 1)
+        if (processLine(line)) {
+          await reader.cancel().catch(() => undefined)
+          lineBuffer = ''
+          break
+        }
+        nl = lineBuffer.indexOf('\n')
+      }
+    }
+    lineBuffer += decoder.decode()
+    if (lineBuffer.trim()) {
+      for (const rem of lineBuffer.split(/\r?\n/)) {
+        if (processLine(rem)) break
+      }
+    }
+
+    const toolCalls: OpenAiToolCall[] = Array.from(toolMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .filter(([, tc]) => tc.name.trim().length > 0)
+      .map(([, tc]) => ({
+        id: tc.id,
+        type: 'function',
+        function: { name: tc.name.trim(), arguments: tc.arguments || '{}' }
+      }))
+
+    return {
+      ok: true,
+      content: fullContent,
+      thinking: fullThinking,
+      toolCalls,
+      finishReason,
+      usage
+    }
+  } catch (err) {
+    if (opts.signal?.aborted) {
+      return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '已取消生成' }
+    }
+    if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
+      return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '模型响应超时，请稍后重试' }
+    }
+    return {
+      ok: false,
+      content: '',
+      thinking: '',
+      toolCalls: [],
+      finishReason: null,
+      error: err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    if (timer) clearTimeout(timer)
+    unlink()
+  }
+}
+
+function estimateWorkingMessagesTokens(messages: WorkingMessage[]): number {
+  let sum = 0
+  for (const m of messages) {
+    if (typeof m.content === 'string') sum += estimateTextTokens(m.content)
+    sum += 12
+  }
+  return sum
+}
+
+/** 运行一轮主页 Copilot Agent 对话（L0 自动只读 + L1 审批闸门 + 自动上下文压缩 + Token 计量） */
+export async function runCopilotAgentTurn(opts: {
+  endpointUrl: string
+  model: string
+  apiKey: string
+  deps: AppToolRuntimeDeps
+  approvalGate: ApprovalGate
+  questionGate?: QuestionGate
+  history: AiCopilotMessage[]
+  userMessage: string
+  compactedSummary?: string
+  compactedUpToMessageId?: string
+  customSystemPrompt?: string
+  signal?: AbortSignal
+  onStatus?: (status: string) => void
+  onThinking?: (chunk: string) => void
+  onToolTrace?: (trace: AiToolTrace) => void
+  onApprovalRequired?: (approval: AiPendingApproval) => void
+  onApprovalResolved?: (approval: AiPendingApproval) => void
+  onQuestionRequired?: (prompt: AiUserQuestionPrompt) => void
+  onQuestionResolved?: (prompt: AiUserQuestionPrompt) => void
+  onNavigate?: (target: PendingJumpTarget) => void
+  onDelta?: (chunk: string) => void
+  onCompacted?: (summary: string, upToMessageId: string) => void
+}): Promise<{
+  ok: boolean
+  content?: string
+  thinking?: string
+  thinkingSec?: number
+  toolTraces: AiToolTrace[]
+  approvals: AiPendingApproval[]
+  questions: AiUserQuestionPrompt[]
+  usage: AiTokenUsage
+  compactedSummary?: string
+  compactedUpToMessageId?: string
+  compactedJustNow?: boolean
+  error?: string
+}> {
+  let activeCompactedSummary = opts.compactedSummary
+  let activeCompactedUpToId = opts.compactedUpToMessageId
+  let compactedJustNow = false
+
+  // 1. 长对话自动压缩（复用 Pi / Hermes Compaction 策略）
+  if (shouldCompactSession(opts.history, activeCompactedUpToId)) {
+    opts.onStatus?.('正在整理较早对话记忆…')
+    const compacted = await compactLectureConversation({
+      endpointUrl: opts.endpointUrl,
+      model: opts.model,
+      apiKey: opts.apiKey,
+      messages: opts.history,
+      existingSummary: activeCompactedSummary,
+      existingUpToMessageId: activeCompactedUpToId,
+      signal: opts.signal
+    })
+    if (compacted.ok && compacted.summary && compacted.upToMessageId) {
+      activeCompactedSummary = compacted.summary
+      activeCompactedUpToId = compacted.upToMessageId
+      compactedJustNow = true
+      opts.onCompacted?.(compacted.summary, compacted.upToMessageId)
+    }
+  }
+
+  const activeWindow = selectActiveWindowMessages(opts.history, activeCompactedUpToId)
+  const workingMessages: WorkingMessage[] = [
+    {
+      role: 'system',
+      content: buildCopilotSystemPrompt(opts.deps, activeCompactedSummary, opts.customSystemPrompt)
+    },
+    ...activeWindow.map(m => ({ role: m.role, content: m.content })),
+    { role: 'user', content: opts.userMessage }
+  ]
+
+  const tools = getCopilotOpenAiTools()
+  let useTools = true
+  let includeStreamUsage = true
+  const startedAt = Date.now()
+  console.log(
+    `[copilot] 开始对话 model=${cleanLogValue(opts.model)} history=${opts.history.length} activeWindow=${activeWindow.length} compacted=${Boolean(activeCompactedSummary)}`
+  )
+  let firstContentAt: number | null = null
+  let totalThinking = ''
+  const toolTraces: AiToolTrace[] = []
+  const approvals: AiPendingApproval[] = []
+  const questions: AiUserQuestionPrompt[] = []
+  let accPromptTokens = 0
+  let accCompletionTokens = 0
+  let accCachedTokens = 0
+  let anyEstimated = false
+  const seenToolInvocations = new Set<string>()
+
+  const buildAccumulatedUsage = (): AiTokenUsage => ({
+    promptTokens: accPromptTokens,
+    completionTokens: accCompletionTokens,
+    totalTokens: accPromptTokens + accCompletionTokens,
+    ...(accCachedTokens > 0 ? { cachedTokens: accCachedTokens } : {}),
+    ...(anyEstimated ? { estimated: true } : {})
+  })
+
+  for (let step = 0; step <= MAX_TOOL_STEPS; step++) {
+    const allowToolsThisStep = useTools && step < MAX_TOOL_STEPS
+    if (!allowToolsThisStep && step === MAX_TOOL_STEPS) {
+      workingMessages.push({
+        role: 'system',
+        content: '本轮工具调用步数已达上限，请直接用简洁中文总结目前查到的结果或提示用户下一步，严禁输出任何工具调用标签或 DSML 代码。'
+      })
+    }
+    const stepRes = await callCopilotStreamStep({
+      endpointUrl: opts.endpointUrl,
+      model: opts.model,
+      apiKey: opts.apiKey,
+      messages: workingMessages,
+      tools: allowToolsThisStep ? tools : undefined,
+      includeStreamUsage,
+      signal: opts.signal,
+      onThinking: chunk => {
+        totalThinking += chunk
+        opts.onThinking?.(chunk)
+      },
+      onDelta: chunk => {
+        if (firstContentAt === null) firstContentAt = Date.now()
+        // 避免把正在流式吐出的裸 DSML 标记渲染到界面
+        if (/DSML\s*[|｜]/i.test(chunk)) return
+        opts.onDelta?.(chunk)
+      }
+    })
+
+    if (!stepRes.ok) {
+      if (includeStreamUsage && isStreamOptionsUnsupportedError(stepRes.httpStatus || 0, stepRes.error || '')) {
+        includeStreamUsage = false
+        step -= 1
+        continue
+      }
+      if (allowToolsThisStep && step === 0 && isToolUnsupportedError(stepRes.httpStatus || 0, stepRes.error || '')) {
+        console.warn(`[copilot] 当前模型不支持 tools，降级为纯对话模式: ${cleanLogValue(stepRes.error)}`)
+        useTools = false
+        step -= 1
+        continue
+      }
+      return {
+        ok: false,
+        toolTraces,
+        approvals,
+        questions,
+        usage: buildAccumulatedUsage(),
+        compactedSummary: activeCompactedSummary,
+        compactedUpToMessageId: activeCompactedUpToId,
+        compactedJustNow,
+        error: stepRes.error || 'AI 助手响应失败'
+      }
+    }
+
+    if (stepRes.usage && stepRes.usage.totalTokens > 0) {
+      accPromptTokens += stepRes.usage.promptTokens
+      accCompletionTokens += stepRes.usage.completionTokens
+      if (stepRes.usage.cachedTokens) accCachedTokens += stepRes.usage.cachedTokens
+    } else {
+      anyEstimated = true
+      accPromptTokens += estimateWorkingMessagesTokens(workingMessages)
+      accCompletionTokens += estimateTextTokens(stepRes.content + stepRes.thinking)
+    }
+
+    if (stepRes.toolCalls.length > 0 && allowToolsThisStep) {
+      workingMessages.push({
+        role: 'assistant',
+        content: stripLeakedToolMarkup(stepRes.content) || null,
+        tool_calls: stepRes.toolCalls
+      })
+
+      for (const tc of stepRes.toolCalls) {
+        let parsedArgs: Record<string, unknown> = {}
+        try {
+          const raw = JSON.parse(tc.function.arguments || '{}') as unknown
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            parsedArgs = raw as Record<string, unknown>
+          }
+        } catch {
+          parsedArgs = {}
+        }
+
+        const dedupKey = `${tc.function.name}:${JSON.stringify(parsedArgs)}`
+        if (
+          seenToolInvocations.has(dedupKey) &&
+          tc.function.name !== 'queue_download' &&
+          tc.function.name !== 'control_transfer' &&
+          tc.function.name !== 'ask_user_question'
+        ) {
+          workingMessages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: '本轮已使用完全相同的参数查询过该工具，请直接复用前文返回的数据，或直接调用 queue_download 发起审批 / 用自然语言回答用户。'
+          })
+          continue
+        }
+        seenToolInvocations.add(dedupKey)
+
+        const traceId = tc.id || `tool_${Date.now()}_${toolTraces.length}`
+        opts.onToolTrace?.({
+          id: traceId,
+          name: tc.function.name,
+          label: `正在执行 ${tc.function.name}…`,
+          status: 'running'
+        })
+
+        const exec = await executeCopilotToolCall({
+          name: tc.function.name,
+          args: parsedArgs,
+          deps: opts.deps,
+          approvalGate: opts.approvalGate,
+          questionGate: opts.questionGate,
+          signal: opts.signal,
+          onNavigate: opts.onNavigate,
+          onApprovalRequired: opts.onApprovalRequired,
+          onApprovalResolved: opts.onApprovalResolved,
+          onQuestionRequired: opts.onQuestionRequired,
+          onQuestionResolved: opts.onQuestionResolved
+        })
+
+        if (exec.approval) {
+          approvals.push(exec.approval)
+        }
+        if (exec.question) {
+          questions.push(exec.question)
+        }
+
+        const doneTrace: AiToolTrace = {
+          id: traceId,
+          name: tc.function.name,
+          label: exec.label,
+          status: exec.ok ? 'done' : 'error'
+        }
+        toolTraces.push(doneTrace)
+        opts.onToolTrace?.(doneTrace)
+
+        console.log(
+          `[copilot] tool=${cleanLogValue(tc.function.name)} ok=${exec.ok} label="${cleanLogValue(exec.label)}"`
+        )
+
+        workingMessages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: exec.output
+        })
+      }
+      continue
+    }
+
+    const cleanedContent = stripLeakedToolMarkup(stepRes.content)
+    const finalContent = normalizeMarkdownLatex(cleanedContent)
+    const usage = buildAccumulatedUsage()
+
+    if (!finalContent) {
+      // 如果模型刚才只吐出了裸 DSML 标记导致清洗后为空，自动给出友好兜底而不是报空错或漏乱码
+      if (/DSML\s*[|｜]/i.test(stepRes.content) && step < MAX_TOOL_STEPS) {
+        workingMessages.push({
+          role: 'system',
+          content: '请不要输出任何 DSML 或 XML 标记，直接用自然语言回答用户。'
+        })
+        continue
+      }
+      return {
+        ok: false,
+        toolTraces,
+        approvals,
+        questions,
+        usage,
+        compactedSummary: activeCompactedSummary,
+        compactedUpToMessageId: activeCompactedUpToId,
+        compactedJustNow,
+        error: '模型返回内容为空或格式异常，请重试或切换其他模型'
+      }
+    }
+
+    const thinkingSec =
+      totalThinking.length > 0 && firstContentAt !== null
+        ? Math.max(1, Math.round((firstContentAt - startedAt) / 1000))
+        : undefined
+
+    console.log(
+      `[copilot] 本轮完成 total=${Date.now() - startedAt}ms steps=${step + 1} tools=${toolTraces.length} approvals=${approvals.length} questions=${questions.length} tokens=${usage.totalTokens}${usage.cachedTokens ? `(cache=${usage.cachedTokens})` : ''}${usage.estimated ? '(est)' : ''}`
+    )
+
+    return {
+      ok: true,
+      content: finalContent,
+      thinking: totalThinking || undefined,
+      thinkingSec,
+      toolTraces,
+      approvals,
+      questions,
+      usage,
+      compactedSummary: activeCompactedSummary,
+      compactedUpToMessageId: activeCompactedUpToId,
+      compactedJustNow
+    }
+  }
+
+  return {
+    ok: false,
+    toolTraces,
+    approvals,
+    questions,
+    usage: buildAccumulatedUsage(),
+    compactedSummary: activeCompactedSummary,
+    compactedUpToMessageId: activeCompactedUpToId,
+    compactedJustNow,
+    error: '工具调用步数超出上限，请简化问题后重试'
+  }
+}
+
+/** 供用户从右下角上下文浮层手动触发一次对话记忆整理 */
+export async function compactCopilotSessionNow(opts: {
+  endpointUrl: string
+  model: string
+  apiKey: string
+  messages: AiCopilotMessage[]
+  existingSummary?: string
+  existingUpToMessageId?: string
+}): Promise<{ ok: boolean; summary?: string; upToMessageId?: string; error?: string }> {
+  const active = selectActiveWindowMessages(opts.messages, opts.existingUpToMessageId)
+  if (active.length <= 2) {
+    return { ok: false, error: '当前活动上下文较短，暂无需整理记忆' }
+  }
+  const toCompact = active.slice(0, Math.max(1, active.length - 2))
+  const syntheticRecent = active.slice(toCompact.length)
+  // 若活动消息足够长，复用标准 compactLectureConversation；若较短（3–6 条），保留最后 2 条压缩其余
+  if (active.length > 6) {
+    const r = await compactLectureConversation({
+      endpointUrl: opts.endpointUrl,
+      model: opts.model,
+      apiKey: opts.apiKey,
+      messages: opts.messages,
+      existingSummary: opts.existingSummary,
+      existingUpToMessageId: opts.existingUpToMessageId
+    })
+    return r.ok ? r : { ok: false, error: '记忆整理失败，请稍后重试' }
+  }
+  const transcript = toCompact
+    .map(m => `${m.role === 'user' ? '同学' : '助手'}：${m.content.slice(0, 2000)}`)
+    .join('\n\n')
+  const prompt = opts.existingSummary?.trim()
+    ? `【已有记忆】\n${opts.existingSummary.trim()}\n\n【新增待整理对话】\n${transcript}`
+    : transcript
+  const res = await callCopilotStreamStep({
+    endpointUrl: opts.endpointUrl,
+    model: opts.model,
+    apiKey: opts.apiKey,
+    includeStreamUsage: false,
+    messages: [
+      {
+        role: 'system',
+        content: '请将以下对话提炼为精炼的中文记忆摘要（不超过 500 字），保留关键课程、偏好、已查结论与待办。只输出摘要正文。'
+      },
+      { role: 'user', content: prompt }
+    ]
+  })
+  const clean = normalizeMarkdownLatex(stripLeakedToolMarkup(res.content))
+  if (!res.ok || !clean || syntheticRecent.length === 0) {
+    return { ok: false, error: res.error || '记忆整理失败' }
+  }
+  return {
+    ok: true,
+    summary: clean,
+    upToMessageId: toCompact[toCompact.length - 1].id
+  }
+}

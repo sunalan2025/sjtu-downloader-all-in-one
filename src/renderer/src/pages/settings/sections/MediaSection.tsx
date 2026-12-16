@@ -24,27 +24,23 @@ export function MediaSection({
   const canvasExportMarkdown = useAppStore(s => s.canvasExportMarkdown)
   const setCanvasExportMarkdown = useAppStore(s => s.setCanvasExportMarkdown)
   const aiAppendSummaryToNotes = useAppStore(s => s.aiAppendSummaryToNotes)
+  const autoAiSummaryForAudited = useAppStore(s => s.autoAiSummaryForAudited)
   const setAiConfig = useAppStore(s => s.setAiConfig)
   const canvasAssignmentOptions = useAppStore(s => s.canvasAssignmentOptions)
   const setCanvasAssignmentOptions = useAppStore(s => s.setCanvasAssignmentOptions)
 
   return (
               <section className="space-y-6">
-                <div>
-                  <h2 className="text-base font-bold text-text-1">课件与多媒体</h2>
-                  <p className="mt-1 text-xs text-text-3">针对 Canvas、旁听及 CNMOOC 的音视频偏好</p>
-                </div>
-
-                <div className="divide-y divide-bd border-t border-bd">
+                <div className="divide-y divide-bd">
                   {/* 仅下载原声音频 */}
-                  <div className="flex items-center justify-between gap-4 py-5">
+                  <div className="flex items-center justify-between gap-4 pb-5">
                     <div className="space-y-1 max-w-sm">
                       <div className="flex items-center gap-2">
                         <span className="text-sm font-medium text-text-1">仅下载原声音频</span>
                         <span className="rounded-md bg-accent/10 px-2 py-0.5 text-2xs font-semibold text-accent">省流 90%</span>
                       </div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        开启后所有课堂视频与录播均仅提取音频文件（MP3 / M4A），不下载视频画面，节省大量存储空间。
+                        仅保存 MP3 / M4A 音频，不下载视频画面。
                       </div>
                     </div>
                     <button
@@ -78,7 +74,7 @@ export function MediaSection({
                         <div className="space-y-1 max-w-sm">
                           <div className="text-sm font-medium text-text-1">默认录播镜头视角</div>
                           <div className="text-xs text-text-3 leading-relaxed">
-                            下载课堂实录录播时的默认视角。主界面与底栏动作岛将统一遵循此设置，无需逐门课程重复配置
+                            下载课堂录播时的默认机位视角。
                           </div>
                         </div>
                         <div className="shrink-0">
@@ -105,7 +101,7 @@ export function MediaSection({
 
                       </div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        下载课堂实录时，提取录播中台 AI 语音识别文本并生成同名 .srt 字幕，主流播放器双击视频自动加载。
+                        下载录播时自动生成同名 .srt 字幕文件。
                       </div>
                     </div>
                     <button
@@ -133,7 +129,7 @@ export function MediaSection({
 
                       </div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        生成包含精确时间戳跳转标记与段落纲要的 Markdown 复习讲义，便于全文搜索与知识回顾。
+                        生成带时间戳的 Markdown 课堂逐字稿笔记。
                       </div>
                     </div>
                     <button
@@ -160,7 +156,7 @@ export function MediaSection({
                         <span className="text-sm font-medium text-text-1">导出课堂笔记时附带概要与导图</span>
                       </div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        Canvas 课程优先直连学校原生概要与思维导图，下载逐字稿时自动写入讲义（无需消耗外部额度）。
+                        下载逐字稿时自动写入学校官方概要与思维导图。
                       </div>
                     </div>
                     <button
@@ -175,6 +171,33 @@ export function MediaSection({
                       <span
                         className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-150 mt-0.5 ml-0.5 ${
                           aiAppendSummaryToNotes ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* 下载旁听课程时自动附带 AI 总结 (.md) */}
+                  <div className="flex items-center justify-between gap-4 py-5">
+                    <div className="space-y-1 max-w-sm">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-text-1">下载旁听课程时自动附带 AI 总结 (.md)</span>
+                      </div>
+                      <div className="text-xs text-text-3 leading-relaxed">
+                        批量下载旁听课程时自动生成 AI 课堂总结（默认关闭）。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoAiSummaryForAudited}
+                      onClick={() => setAiConfig({ autoAiSummaryForAudited: !autoAiSummaryForAudited })}
+                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors duration-150 ${
+                        autoAiSummaryForAudited ? 'bg-accent' : 'bg-surface-4'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-150 mt-0.5 ml-0.5 ${
+                          autoAiSummaryForAudited ? 'translate-x-4' : 'translate-x-0'
                         }`}
                       />
                     </button>
@@ -284,7 +307,7 @@ export function MediaSection({
                         <span className="rounded-md bg-accent/10 px-2 py-0.5 text-2xs font-semibold text-accent">已就绪</span>
                       </div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        包含课堂录播的课程自动提取演示画面并去重整合为高清 PDF 电子讲义，适合导入 iPad / 平板无纸化批注。无需在每门课程内单独手动开启。
+                        自动提取课堂演示画面并合成为 PDF 讲义。
                       </div>
                     </div>
                     <button
@@ -309,7 +332,7 @@ export function MediaSection({
                     <div className="space-y-1 max-w-sm">
                       <div className="text-sm font-medium text-text-1">保留幻灯片高清原图</div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        生成 PDF 讲义的同时，在同名子文件夹中单独保留提取出的各页无损 PNG 原始幻灯片图片，方便提取关键图表或二次制作。
+                        生成 PDF 的同时保留各页原始幻灯片图片。
                       </div>
                     </div>
                     <button

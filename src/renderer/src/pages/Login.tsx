@@ -14,6 +14,7 @@ import { getJAccountEmbedCss } from './login/jaccount-embed-css'
 import { getAutofillScript } from './login/autofill-script'
 import { SaveCredentialModal } from './login/SaveCredentialModal'
 import { AutoLoginOverlay, LoginSuccessOverlay } from './login/AutoLoginOverlay'
+import { resolveStartupWizardTrigger } from '@shared/release-notes'
 
 // 向后兼容导出（供外部单测及模块直接引用）
 export { isAllowedNavDomain, isTrustedJAccountOrigin } from './login/login-security'
@@ -77,10 +78,11 @@ export function Login() {
 
   const navigateToBrowser = useCallback(() => {
     const currentVersion = window.api?.version || pkg.version
-    const lastVersion = useAppStore.getState().lastSetupVersion
-    const hasCompleted = useAppStore.getState().hasCompletedInitialSetup
-    if (!hasCompleted || !lastVersion || lastVersion !== currentVersion) {
-      useAppStore.getState().setShowSetupWizardModal(true)
+    const state = useAppStore.getState()
+    const trigger = resolveStartupWizardTrigger(state, currentVersion)
+    if (trigger !== 'none') {
+      state.setSetupWizardMode(trigger)
+      state.setShowSetupWizardModal(true)
     }
     const currentTab = useAppStore.getState().activeTab
     if (currentTab === 'settings') {

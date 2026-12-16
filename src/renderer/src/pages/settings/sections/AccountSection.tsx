@@ -61,13 +61,6 @@ export function AccountSection({
 
   return (
               <section className="space-y-6">
-                <div>
-                  <h2 className="text-base font-bold text-text-1">账号与云盘</h2>
-                  <p className="mt-1 text-xs text-text-3">
-                    管理 jAccount 登录状态、交大云盘连接与已保存的账号
-                  </p>
-                </div>
-
                 {/* 当前登录会话状态卡片 */}
                 {auth?.loggedIn && (
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-bd bg-surface-2/60 p-4 shadow-2xs">

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useToast } from '../../hooks/useToast'
 import { Toast } from '../../components/Toast'
 import { FileTypeBadge, formatBytes } from '../../components/DownloadUI'
-import { useAppStore } from '../../store/app'
+import { useAppStore, useEffectiveProgress } from '../../store/app'
 import type { DownloadMode } from '@shared/types'
 import { getDownloadActionLabels } from '@shared/utils'
 import { NetdiskCourseItem, NetdiskCategoryItem, NetdiskFileItem } from './model'
@@ -16,6 +16,10 @@ export interface FileDetailInspectorProps {
   onDownloadSingle?: (item: NetdiskFileItem, course?: NetdiskCourseItem, category?: NetdiskCategoryItem) => void
   hasSelection?: boolean
   downloadMode?: DownloadMode
+  /** 嵌入外层 Dialog 弹窗时隐藏重复标题栏与关闭按钮，并自适应全宽 */
+  inDialog?: boolean
+  /** 交由外层顶层预览弹窗打开（避免弹窗套弹窗） */
+  onOpenPreview?: (item: NetdiskFileItem) => void
 }
 
 export function FileDetailInspector({
@@ -25,10 +29,20 @@ export function FileDetailInspector({
   onClose,
   onDownloadSingle,
   hasSelection,
-  downloadMode: _downloadMode
+  downloadMode: _downloadMode,
+  inDialog = false,
+  onOpenPreview
 }: FileDetailInspectorProps) {
   const { toast, showToast, hideToast } = useToast(2500)
   const [previewOpen, setPreviewOpen] = useState(false)
+  const itemProgress = useEffectiveProgress(item.id)
+  const hasActiveProgress = Boolean(
+    itemProgress &&
+      (itemProgress.state === 'downloading' ||
+        itemProgress.state === 'pending' ||
+        itemProgress.state === 'error' ||
+        itemProgress.state === 'paused')
+  )
   const storeDownloadMode = useAppStore(s => s.downloadMode)
   const effectiveStoreMode = typeof useAppStore.getState === 'function' ? useAppStore.getState().downloadMode : storeDownloadMode
   const activeDownloadMode = _downloadMode ?? effectiveStoreMode ?? storeDownloadMode ?? 'local'
@@ -60,21 +74,27 @@ export function FileDetailInspector({
   return (
     <div
       data-testid="file-detail-inspector"
-      className={`flex w-80 md:w-96 shrink-0 flex-col bg-surface-1 p-5 overflow-y-auto border-l border-bd select-none h-full relative animate-fadeIn ${hasSelection ? 'pb-24' : ''}`}
+      className={
+        inDialog
+          ? 'flex w-full flex-col bg-surface-1 select-none relative'
+          : `flex w-80 md:w-96 shrink-0 flex-col bg-surface-1 p-5 overflow-y-auto border-l border-bd select-none h-full relative animate-fadeIn ${hasSelection ? 'pb-24' : ''}`
+      }
     >
-      {/* 顶部标题区与关闭按钮 */}
-      <div className="flex items-center justify-between pb-3 border-b border-bd shrink-0">
-        <span className="text-xs font-bold text-text-2">课件详情与预览</span>
-        <button
-          type="button"
-          onClick={onClose}
-          className="text-text-4 hover:text-text-1 text-xs p-1 rounded-md hover:bg-surface-3 transition-colors cursor-pointer"
-          title="关闭详情面板"
-          aria-label="关闭详情面板"
-        >
-          ✕
-        </button>
-      </div>
+      {/* 仅在分栏侧边面板模式下显示自身标题与关闭按钮；弹窗内由外层 Dialog 统一提供唯一出口 */}
+      {!inDialog && (
+        <div className="flex items-center justify-between pb-3 border-b border-bd shrink-0">
+          <span className="text-xs font-bold text-text-2">课件详情与预览</span>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-text-4 hover:text-text-1 text-xs p-1 rounded-md hover:bg-surface-3 transition-colors cursor-pointer"
+            title="关闭详情面板"
+            aria-label="关闭详情面板"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* 缩略图与大图标预览 */}
       <div className="my-4 shrink-0">
@@ -151,12 +171,12 @@ export function FileDetailInspector({
               </div>
             )}
           </>
-        ) : (
+        ) : item.size ? (
           <div className="flex justify-between py-1">
             <span className="text-text-3">文件大小</span>
-            <span className="font-mono font-bold text-accent">{item.size ? formatBytes(item.size) : '未知'}</span>
+            <span className="font-mono font-bold text-accent">{formatBytes(item.size)}</span>
           </div>
-        )}
+        ) : null}
         {item.date && (
           <div className="flex justify-between py-1">
             <span className="text-text-3">讲次/时间</span>
@@ -171,9 +191,9 @@ export function FileDetailInspector({
         </div>
       </div>
 
-      {item.renderExtra && (
+      {item.renderExtra && hasActiveProgress && (
         <div className="w-full mb-4 p-3 rounded-xl bg-surface-2/50 border border-bd text-xs shrink-0">
-          <div className="text-2xs font-semibold text-text-3 mb-1.5 uppercase tracking-wider">资源属性</div>
+          <div className="text-2xs font-semibold text-text-3 mb-1.5 uppercase tracking-wider">传输进度</div>
           {item.renderExtra}
         </div>
       )}
@@ -183,13 +203,18 @@ export function FileDetailInspector({
 
       {/* 底部操作区 */}
       <div className="flex flex-col gap-2 mt-auto shrink-0 pt-2">
-        {(isVideo || isAudio) && item.lecturePreview && (
+        {item.lecturePreview && (
           <button
             type="button"
-            onClick={() => setPreviewOpen(true)}
+            onClick={() => {
+              if (onOpenPreview) onOpenPreview(item)
+              else setPreviewOpen(true)
+            }}
             className="w-full flex items-center justify-center gap-2 rounded-xl border border-accent/40 bg-accent/10 px-4 py-2 text-xs font-semibold text-accent hover:bg-accent/20 transition-all cursor-pointer"
           >
-            <span>字幕与预览</span>
+            <span>
+              {item.lecturePreview.previewKind === 'document' ? '预览与 AI 总结' : '预览 · 字幕与 AI 总结'}
+            </span>
           </button>
         )}
 

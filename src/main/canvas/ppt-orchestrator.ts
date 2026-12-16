@@ -6,7 +6,7 @@ import { isWorkerDelegated, dispatchPrivateWorkerTask, queryPrivateWorkerTask } 
 import { cloudFileExists, uploadLocalFileToCloud } from '../cloudpan'
 import { resolveIvsVideoId } from './video-tokens'
 import { getSession } from './auth-sso'
-import { getCachedToken } from './scanner'
+import { ensureCanvasLtiToken, getCachedToken } from './scanner'
 import { emitToRenderer, emitCanvasTaskSnapshot } from './events'
 import {
   downloadPptAsPdf,
@@ -148,12 +148,17 @@ export async function handlePptDownload(opts: {
   try {
     const session = getSession()
     const source = opts.source ?? 'canvas'
-    const token =
+    let token =
       source === 'vsjtu'
         ? ''
         : (opts.ltiToken || (opts.courseId !== undefined ? getCachedToken(opts.courseId) : null) || '')
+    if (source === 'canvas' && !token && opts.courseId !== undefined) {
+      const ensured = await ensureCanvasLtiToken(session, { canvasCourseId: opts.courseId })
+      if (ensured.token) token = ensured.token
+      else return { ok: false, error: ensured.error || '获取课堂视频访问凭据失败，请稍后重试' }
+    }
     if (source === 'canvas' && !token) {
-      return { ok: false, error: '请先点击"课堂视频"扫描课程，以获取访问token' }
+      return { ok: false, error: '当前讲次缺少关联课程信息，请刷新课程列表后重试' }
     }
     const cPath = canvasCoursePath(opts.courseName, opts.term)
     if (opts.taskId) {
@@ -231,12 +236,17 @@ export async function handlePptDownloadBatch(opts: {
   try {
     const session = getSession()
     const source = opts.source ?? 'canvas'
-    const token =
+    let token =
       source === 'vsjtu'
         ? ''
         : (opts.ltiToken || (opts.courseId !== undefined ? getCachedToken(opts.courseId) : null) || '')
+    if (source === 'canvas' && !token && opts.courseId !== undefined) {
+      const ensured = await ensureCanvasLtiToken(session, { canvasCourseId: opts.courseId })
+      if (ensured.token) token = ensured.token
+      else return { ok: false, error: ensured.error || '获取课堂视频访问凭据失败，请稍后重试' }
+    }
     if (source === 'canvas' && !token) {
-      return { ok: false, error: '请先点击"课堂视频"扫描课程，以获取访问token' }
+      return { ok: false, error: '当前讲次缺少关联课程信息，请刷新课程列表后重试' }
     }
     const taskId = opts.taskId
     const total = opts.lectures.length

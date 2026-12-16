@@ -95,11 +95,28 @@ export async function ensureCnmoocLogin(): Promise<boolean> {
     }
 
     console.log('[cnmooc] 触发 jAccount SSO（隐藏窗口）…')
-    if (await completeCnmoocSso(session, false)) {
+    const firstOutcome = await completeCnmoocSso(session, false)
+    if (firstOutcome === 'ok') {
       _cnmoocLoginDone = true
       _lastSessionValidateTime = Date.now()
       void snapshotSjtuSessionCookies(session).catch(() => {})
       return true
+    }
+    if (firstOutcome === 'timeout') {
+      console.log('[cnmooc] 首次静默 SSO 超时，1.5s 后自动重试一次…')
+      await new Promise(r => setTimeout(r, 1500))
+      if (await isCnmoocSessionValid(session)) {
+        _cnmoocLoginDone = true
+        _lastSessionValidateTime = Date.now()
+        return true
+      }
+      const secondOutcome = await completeCnmoocSso(session, false)
+      if (secondOutcome === 'ok') {
+        _cnmoocLoginDone = true
+        _lastSessionValidateTime = Date.now()
+        void snapshotSjtuSessionCookies(session).catch(() => {})
+        return true
+      }
     }
     console.log('[cnmooc] 静默 SSO 失败，会话可能已失效')
     return false
@@ -118,7 +135,10 @@ export async function ensureCnmoocLogin(): Promise<boolean> {
  *  cnmooc → jaccount（检测 persist:sjtu 的 jAccount cookie）→ 回跳 cnmooc 落 cpstk。
  *  关 backgroundThrottling：隐藏窗口默认被节流，SSO 重定向链路会被拖慢甚至卡住（曾导致超时）。
  *  静默隐藏窗口自动 SSO，严禁弹出可见窗口打扰用户。 */
-async function completeCnmoocSso(session: Electron.Session, show: boolean): Promise<boolean> {
+async function completeCnmoocSso(
+  session: Electron.Session,
+  show: boolean
+): Promise<'ok' | 'expired' | 'timeout'> {
   const win = new BrowserWindow({
     show,
     width: 1000,
@@ -136,7 +156,7 @@ async function completeCnmoocSso(session: Electron.Session, show: boolean): Prom
   try {
     // 1. 加载 login.mooc 建立 cnmooc 会话（直接 loadURL jacAuth 会因缺 session 上下文 ERR_FAILED）
     await win.loadURL(`${CNMOOC_BASE_URL}/home/login.mooc`)
-    // 2. 在页面上下文点击 jAccount 入口（带 login.mooc 的 referer/cookie，触发 SSO 跳转）
+    // 2. 在页面上下文点击 jAccount 入口（若入口 DOM 尚未就绪则同源直跳 /oauth/jacAuth.mooc 保留 JSESSIONID 与 Referer）
     await win.webContents.executeJavaScript(`
       (() => {
         const el = document.querySelector('a.link-other[href="/oauth/jacAuth.mooc"]')
@@ -144,41 +164,41 @@ async function completeCnmoocSso(session: Electron.Session, show: boolean): Prom
           || document.querySelector('a.jaccount')
           || document.querySelector('#jaccount');
         if (el) { el.click(); return true; }
-        return false;
+        window.location.href = '/oauth/jacAuth.mooc';
+        return true;
       })();
-    `).catch(() => { /* 点击触发导航会 reject，忽略 */ })
+    `).catch(() => { /* 点击或跳转触发导航会 reject，忽略 */ })
 
     // 3. 轮询 cnmooc 会话是否生效（SSO 回跳落 cpstk 后 myCourseIndex 返回 200）
-    const timeoutMs = show ? 120_000 : 30_000
+    const timeoutMs = show ? 120_000 : 18_000
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 1000))
+      await new Promise(r => setTimeout(r, 900))
 
-      if (win.isDestroyed()) return false
+      if (win.isDestroyed()) return 'timeout'
       const currentUrl = win.webContents.getURL()
       if (currentUrl.includes('jaccount.sjtu.edu.cn/jaccount/jalogin') || currentUrl.includes('/qrcode')) {
         console.log('[cnmooc] SSO 重定向至 jAccount 登录页，会话已过期')
-        return false
+        return 'expired'
       }
 
       if (await isCnmoocSessionValid(session)) {
         await new Promise(r => setTimeout(r, 500)) // 等 cpstk cookie 完全落盘
         console.log('[cnmooc] SSO 完成')
-        return true
+        return 'ok'
       }
     }
-    // 超时排查：jaccount 会话不存在时 SSO 会停在 jaccount 登录页无法自动回跳，
-    // 提示用户先在应用内完成 jAccount 登录。
+    // 超时排查：jaccount 会话不存在时 SSO 会停在 jaccount 登录页无法自动回跳
     const jaCookies = await session.cookies.get({ domain: 'jaccount.sjtu.edu.cn' })
     const jaSession = jaCookies.some(c => c.name !== 'JATrustCookie')
     console.log(`[cnmooc] SSO 超时（jaccount 会话${jaSession ? '存在' : '不存在，请先在应用内登录'}）`)
-    return false
+    return jaSession ? 'timeout' : 'expired'
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     if (!msg.includes('ERR_FAILED (-2)')) {
       console.log('[cnmooc] SSO 异常:', e)
     }
-    return false
+    return 'timeout'
   } finally {
     if (!win.isDestroyed()) {
       win.destroy()

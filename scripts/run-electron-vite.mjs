@@ -48,6 +48,11 @@ if (process.argv.includes('dev')) {
     )
   }
   env.VITE_PORT = String(safePort)
+  // 屏蔽 Electron 内置 Node 22+ undici 探测 node:sqlite 时输出的良性 ExperimentalWarning，不影响报错与其他告警
+  const existingNodeOpts = env.NODE_OPTIONS || ''
+  if (!existingNodeOpts.includes('--no-warnings=ExperimentalWarning')) {
+    env.NODE_OPTIONS = `${existingNodeOpts} --no-warnings=ExperimentalWarning`.trim()
+  }
 }
 
 const electronViteJs = path.join(

@@ -29,15 +29,33 @@ export interface AssignmentItemMeta {
 
 export interface LecturePreviewMeta {
   platform: 'canvas' | 'audited' | 'cnmooc'
+  /** 预览类型：media=音视频讲次，ppt=讲次PPT课件，document=静态PDF/TXT/MD课件 */
+  previewKind?: 'media' | 'ppt' | 'document'
   courseName: string
   term?: string
   categoryName?: string
   taskId: string
   isAudio?: boolean
+  /** Canvas 课程 ID（用于按需静默换取 LTI 凭据，彻底消除重扫/重登提示） */
+  canvasCourseId?: number | string
   /** 交大录播中台 AI 逐字稿/概要接口所需的 courseId (如 session.courId) */
   videoCourseId?: number | string
-  /** 旁听课程 PPT 切片接口所需的 vodId (refId) */
+  /** Canvas 讲次视频的 ivsVideoId（用于在线预览和抓取该讲 PPT 切片） */
+  ivsVideoId?: string
+  /** 旁听课程资源 ID（课程级 resourceId，供语音转写与官方概要接口使用） */
+  auditedResourceId?: number
+  /** 旁听课程 PPT 切片 / 语音转写 / 官方导图接口所需的 vodId (refId) */
   auditedRefId?: number
+  /** 旁听课程讲次视频 ID（videoId，无 refId 时的语音转写回退标识） */
+  auditedVideoId?: number
+  /** Canvas 课程文件里的静态 PDF / TXT / MD 课件信息 */
+  documentFile?: {
+    fileId?: number
+    url: string
+    fileName: string
+  }
+  /** 批量 AI 总结时的讲次/文档去重键（同一讲次多个视角/PPT 只生成一份笔记） */
+  summaryDedupeKey?: string
   candidateFileNames: string[]
 }
 

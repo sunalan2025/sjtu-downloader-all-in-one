@@ -3,6 +3,9 @@ import { useAppStore, type Stage } from './store/app'
 import { TitleBar, applyTheme } from './components/TitleBar'
 import { WindowConfirmModal } from './components/WindowConfirmModal'
 import { SetupWizardModal } from './components/SetupWizardModal'
+import { FeedbackModal } from './components/FeedbackModal'
+import { CopilotSidebar } from './features/copilot/CopilotSidebar'
+import { resolveStartupWizardTrigger } from '@shared/release-notes'
 import pkg from '../../../package.json'
 import { Welcome } from './pages/Welcome'
 import { Login } from './pages/Login'
@@ -13,6 +16,11 @@ import {
   useTodoDeadlineNotifier
 } from './hooks/useSharedBrowserHooks'
 import { prefetchCanvasCourses, prefetchCnmoocCourses, prefetchCloudConnection } from './services/prefetch'
+import {
+  createBreadcrumbDeduplicator,
+  extractSafeClickBreadcrumb,
+  reportUiBreadcrumb
+} from './utils/ui-telemetry'
 import type { ActiveTab } from '@shared/types'
 
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
@@ -31,6 +39,8 @@ export default function App() {
   const stage = useAppStore(s => s.stage)
   const theme = useAppStore(s => s.theme)
   const activeTab = useAppStore(s => s.activeTab)
+  const feedbackModalOpen = useAppStore(s => s.feedbackModalOpen)
+  const showSetupWizardModal = useAppStore(s => s.showSetupWizardModal)
   const setStage = useAppStore(s => s.setStage)
   const setAuth = useAppStore(s => s.setAuth)
   const setActiveTab = useAppStore(s => s.setActiveTab)
@@ -39,6 +49,7 @@ export default function App() {
 
   // 记忆上一次所浏览的课程 Tab，供传输中心与设置页一键返回
   const [previousCourseTab, setPreviousCourseTab] = useState<ActiveTab>('canvas')
+  const [copilotOpen, setCopilotOpen] = useState(false)
 
   useEffect(() => {
     if (activeTab === 'canvas' || activeTab === 'audited' || activeTab === 'cnmooc' || activeTab === 'schedule') {
@@ -82,6 +93,99 @@ export default function App() {
   }, [setAuth, setStage, resetScanResults])
 
   useEffect(() => {
+    const onError = (ev: ErrorEvent): void => {
+      void window.api?.feedback
+        ?.reportRendererLog?.({
+          level: 'error',
+          scope: 'renderer',
+          message: ev.error?.stack || ev.message || '未知前端运行时异常'
+        })
+        .catch(() => undefined)
+    }
+    const onRejection = (ev: PromiseRejectionEvent): void => {
+      const reason = ev.reason instanceof Error ? ev.reason.stack || ev.reason.message : String(ev.reason)
+      void window.api?.feedback
+        ?.reportRendererLog?.({
+          level: 'error',
+          scope: 'renderer',
+          message: `UnhandledRejection: ${reason}`
+        })
+        .catch(() => undefined)
+    }
+    window.addEventListener('error', onError)
+    window.addEventListener('unhandledrejection', onRejection)
+
+    const shouldEmit = createBreadcrumbDeduplicator(250)
+    const onGlobalClick = (ev: MouseEvent): void => {
+      const target = ev.target as HTMLElement | null
+      if (target?.tagName === 'SELECT') return
+      const currentTab = useAppStore.getState().activeTab
+      const msg = extractSafeClickBreadcrumb(ev.target, currentTab)
+      if (msg && shouldEmit(msg)) {
+        reportUiBreadcrumb('ui:click', msg)
+      }
+    }
+    const onGlobalChange = (ev: Event): void => {
+      const target = ev.target as HTMLElement | null
+      if (!target || target.tagName !== 'SELECT') return
+      const currentTab = useAppStore.getState().activeTab
+      const msg = extractSafeClickBreadcrumb(target, currentTab)
+      if (msg && shouldEmit(msg)) {
+        reportUiBreadcrumb('ui:click', msg)
+      }
+    }
+    window.addEventListener('click', onGlobalClick, true)
+    window.addEventListener('change', onGlobalChange, true)
+
+    return () => {
+      window.removeEventListener('error', onError)
+      window.removeEventListener('unhandledrejection', onRejection)
+      window.removeEventListener('click', onGlobalClick, true)
+      window.removeEventListener('change', onGlobalChange, true)
+    }
+  }, [])
+
+  const prevStageRef = useRef<Stage | null>(null)
+  useEffect(() => {
+    if (prevStageRef.current && prevStageRef.current !== stage) {
+      reportUiBreadcrumb('ui:nav', `应用阶段切换: ${prevStageRef.current} -> ${stage}`)
+    }
+    prevStageRef.current = stage
+  }, [stage])
+
+  const prevTabRef = useRef<ActiveTab | null>(null)
+  useEffect(() => {
+    if (prevTabRef.current && prevTabRef.current !== activeTab) {
+      reportUiBreadcrumb('ui:nav', `切换页面: ${prevTabRef.current} -> ${activeTab}`)
+    }
+    prevTabRef.current = activeTab
+  }, [activeTab])
+
+  const prevCopilotRef = useRef(false)
+  useEffect(() => {
+    if (prevCopilotRef.current !== copilotOpen) {
+      reportUiBreadcrumb('ui:modal', copilotOpen ? '打开 AI 助手侧边栏' : '关闭 AI 助手侧边栏')
+      prevCopilotRef.current = copilotOpen
+    }
+  }, [copilotOpen])
+
+  const prevFeedbackModalRef = useRef(false)
+  useEffect(() => {
+    if (prevFeedbackModalRef.current !== feedbackModalOpen) {
+      reportUiBreadcrumb('ui:modal', feedbackModalOpen ? '打开反馈与建议弹窗' : '关闭反馈与建议弹窗')
+      prevFeedbackModalRef.current = feedbackModalOpen
+    }
+  }, [feedbackModalOpen])
+
+  const prevWizardRef = useRef(false)
+  useEffect(() => {
+    if (prevWizardRef.current !== showSetupWizardModal) {
+      reportUiBreadcrumb('ui:modal', showSetupWizardModal ? '打开引导与版本更新弹窗' : '关闭引导与版本更新弹窗')
+      prevWizardRef.current = showSetupWizardModal
+    }
+  }, [showSetupWizardModal])
+
+  useEffect(() => {
     applyTheme(theme)
     if (theme !== 'system') return
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
@@ -106,10 +210,11 @@ export default function App() {
         setAuth(a)
         if (a.loggedIn) {
           const currentVersion = window.api?.version || pkg.version
-          const lastVersion = useAppStore.getState().lastSetupVersion
-          const hasCompleted = useAppStore.getState().hasCompletedInitialSetup
-          if (!hasCompleted || !lastVersion || lastVersion !== currentVersion) {
-            useAppStore.getState().setShowSetupWizardModal(true)
+          const state = useAppStore.getState()
+          const trigger = resolveStartupWizardTrigger(state, currentVersion)
+          if (trigger !== 'none') {
+            state.setSetupWizardMode(trigger)
+            state.setShowSetupWizardModal(true)
           }
           setStage('browser')
           const cloudToken = await window.api.cloudpan.getCachedToken()
@@ -191,51 +296,55 @@ export default function App() {
         )}
         {stage === 'browser' && (
           <StagePane stage="browser">
-            <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden flex flex-col">
-              <Suspense fallback={<div className="flex-1 flex items-center justify-center text-text-3 text-xs animate-pulse">加载中…</div>}>
-                {activeTab === 'library' && <ResourceLibrary />}
-                {visitedTabs.has('audited') && (
-                  <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'audited' ? 'flex' : 'hidden'}`}>
-                    <AuditedCourses />
-                  </div>
-                )}
-                {visitedTabs.has('canvas') && (
-                  <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'canvas' ? 'flex' : 'hidden'}`}>
-                    <CanvasBrowser />
-                  </div>
-                )}
-                {visitedTabs.has('cnmooc') && (
-                  <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'cnmooc' ? 'flex' : 'hidden'}`}>
-                    <CnmoocBrowser />
-                  </div>
-                )}
-                {visitedTabs.has('schedule') && (
-                  <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'schedule' ? 'flex' : 'hidden'}`}>
-                    <ScheduleBrowser />
-                  </div>
-                )}
-                {visitedTabs.has('transfer') && (
-                  <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'transfer' ? 'flex' : 'hidden'}`}>
-                    <TransferCenter isActive={activeTab === 'transfer'} />
-                  </div>
-                )}
-                {visitedTabs.has('settings') && (
-                  <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'settings' ? 'flex' : 'hidden'}`}>
-                    <Settings onLogout={() => void handleLogout()} />
-                  </div>
-                )}
-                {visitedTabs.has('cloudpan') && (
-                  <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'cloudpan' ? 'flex' : 'hidden'}`}>
-                    <CloudPanExplorer />
-                  </div>
-                )}
-              </Suspense>
+            <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden flex flex-row">
+              <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden flex flex-col">
+                <Suspense fallback={<div className="flex-1 flex items-center justify-center text-text-3 text-xs animate-pulse">加载中…</div>}>
+                  {activeTab === 'library' && <ResourceLibrary />}
+                  {visitedTabs.has('audited') && (
+                    <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'audited' ? 'flex' : 'hidden'}`}>
+                      <AuditedCourses />
+                    </div>
+                  )}
+                  {visitedTabs.has('canvas') && (
+                    <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'canvas' ? 'flex' : 'hidden'}`}>
+                      <CanvasBrowser />
+                    </div>
+                  )}
+                  {visitedTabs.has('cnmooc') && (
+                    <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'cnmooc' ? 'flex' : 'hidden'}`}>
+                      <CnmoocBrowser />
+                    </div>
+                  )}
+                  {visitedTabs.has('schedule') && (
+                    <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'schedule' ? 'flex' : 'hidden'}`}>
+                      <ScheduleBrowser />
+                    </div>
+                  )}
+                  {visitedTabs.has('transfer') && (
+                    <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'transfer' ? 'flex' : 'hidden'}`}>
+                      <TransferCenter isActive={activeTab === 'transfer'} />
+                    </div>
+                  )}
+                  {visitedTabs.has('settings') && (
+                    <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'settings' ? 'flex' : 'hidden'}`}>
+                      <Settings onLogout={() => void handleLogout()} />
+                    </div>
+                  )}
+                  {visitedTabs.has('cloudpan') && (
+                    <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'cloudpan' ? 'flex' : 'hidden'}`}>
+                      <CloudPanExplorer />
+                    </div>
+                  )}
+                </Suspense>
+              </div>
+              <CopilotSidebar open={copilotOpen} onOpenChange={setCopilotOpen} />
             </div>
           </StagePane>
         )}
       </main>
       <WindowConfirmModal />
       <SetupWizardModal />
+      <FeedbackModal />
     </div>
   )
 }

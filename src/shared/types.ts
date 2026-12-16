@@ -28,7 +28,15 @@ export const V_SJTU_API = {
   /** GET: 用一节视频的 refId（=ivs 系统里的 courseId）取直链  query: courseId */
   vodInfoByCourseId: '/resmgr-ivs-res/vod-info-by-course-id',
   /** GET: 旁听课程单讲 PPT 切片列表  query: vodId (=refId) */
-  pptSliceList: '/vod-analysis/query-ppt-slice-es'
+  pptSliceList: '/vod-analysis/query-ppt-slice-es',
+  /** POST: 旁听课程单讲语音转写/逐字稿  body: { taskPlatform, resourceId, courseId, useOriginal } */
+  transcriptDetail: '/transfer/translate/front/detail',
+  /** GET: 旁听课程语音转写 AI+ 润色任务状态  query: courseId (=refId) */
+  transcriptOptimizeTasks: '/course/ai/transcript/optimize/tasks',
+  /** GET: 旁听课程单讲官方思维导图  path: /{refId} */
+  textSummary: '/course/ai/textSummary',
+  /** POST: 旁听课程单讲官方概要（可选合并）  body: { taskPlatform, resourceId, courseId } */
+  summaryDetail: '/course/summary/front/detail'
 } as const
 
 // ─────────────────────────────────────────────────────────────
@@ -744,6 +752,8 @@ export interface PptSlice {
   pptImgUrl: string
   /** OCR 识别结果 */
   ocr?: Array<{ word: string }>
+  /** 归一化后的整页 OCR 文本（用于 AI 总结融合） */
+  ocrText?: string
 }
 
 /** PPT 下载请求参数 */
@@ -899,6 +909,7 @@ export interface CanvasLectureTextSummary {
 }
 
 export type AiProviderPreset = 'qoder' | 'custom'
+export type AiSummaryStyle = 'study_guide' | 'detailed' | 'exam_cram'
 
 export interface QoderQuotaBucket {
   total: number
@@ -947,6 +958,8 @@ export interface QoderServiceStatus {
   apiBaseUrl: string
   port: number | null
   apiKey: string
+  mcpEnabled?: boolean
+  mcpUrl?: string
   lastError?: string | null
 }
 
@@ -959,6 +972,277 @@ export interface QoderAuthorizeResult {
   status?: QoderServiceStatus
   quota?: QoderQuotaSnapshot
   models?: string[]
+}
+
+export interface AiSummarizeStreamEvent {
+  requestId: string
+  type: 'status' | 'thinking' | 'delta' | 'done' | 'error'
+  status?: string
+  thinking?: string
+  delta?: string
+  markdown?: string
+  error?: string
+}
+
+export interface AiToolTrace {
+  id: string
+  name: string
+  label: string
+  status: 'running' | 'done' | 'error'
+}
+
+export interface AiChatMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  thinking?: string
+  thinkingSec?: number
+  toolTraces?: AiToolTrace[]
+  model?: string
+  createdAt: number
+}
+
+export interface AiLectureSession {
+  lectureKey: string
+  courseName: string
+  lectureTitle: string
+  messages: AiChatMessage[]
+  compactedSummary?: string
+  compactedUpToMessageId?: string
+  compactedCount?: number
+  updatedAt: number
+}
+
+export interface AiChatStreamEvent {
+  requestId: string
+  type: 'status' | 'thinking' | 'tool' | 'delta' | 'compacted' | 'done' | 'error'
+  status?: string
+  thinking?: string
+  tool?: AiToolTrace
+  delta?: string
+  message?: AiChatMessage
+  session?: AiLectureSession
+  error?: string
+}
+
+export type AiUsageSource = 'copilot' | 'lecture' | 'batch_summary'
+
+export interface AiTokenUsage {
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  cachedTokens?: number
+  estimated?: boolean
+}
+
+export interface AiUsageRecord {
+  id: string
+  ts: number
+  source: AiUsageSource
+  model: string
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  estimated?: boolean
+  toolCalls?: number
+  sessionId?: string
+}
+
+export interface AiUsageSummary {
+  todayTokens: number
+  last7DaysTokens: number
+  totalTokens: number
+  totalPromptTokens: number
+  totalCompletionTokens: number
+  totalCalls: number
+  byModel: Array<{
+    model: string
+    totalTokens: number
+    calls: number
+  }>
+  bySource: Record<AiUsageSource, { totalTokens: number; calls: number }>
+  recentRecords: AiUsageRecord[]
+}
+
+export type AiToolPermissionTier = 'L0_READ' | 'L0_NAV' | 'L1_CONFIRM'
+
+export interface AiUserQuestionPrompt {
+  questionId: string
+  question: string
+  options: string[]
+  allowCustom?: boolean
+  createdAt: number
+  status: 'pending' | 'answered' | 'canceled'
+  answer?: string
+}
+
+export interface AiPendingApproval {
+  approvalId: string
+  toolName: string
+  title: string
+  summary: string
+  details: string[]
+  editableDir?: string
+  queuedTaskIds?: string[]
+  rolledBack?: boolean
+  createdAt: number
+  status: 'pending' | 'approved' | 'rejected' | 'expired'
+}
+
+export interface AiCopilotMessage extends AiChatMessage {
+  usage?: AiTokenUsage
+  approvals?: AiPendingApproval[]
+  questions?: AiUserQuestionPrompt[]
+}
+
+export interface AiCopilotSession {
+  id: string
+  title: string
+  messages: AiCopilotMessage[]
+  compactedSummary?: string
+  compactedUpToMessageId?: string
+  compactedCount?: number
+  totalTokens: number
+  cachedTokens?: number
+  activeContextTokens?: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface AiCopilotSessionMeta {
+  id: string
+  title: string
+  messageCount: number
+  totalTokens: number
+  createdAt: number
+  updatedAt: number
+  previewText?: string
+}
+
+/** 渲染端向主进程同步的安全只读上下文快照（严格脱敏，绝不含任何密钥/Cookie/密码） */
+export interface AiCopilotAppSnapshot {
+  activeTab: ActiveTab
+  loggedIn: boolean
+  accountName?: string
+  studentId?: string
+  cloudConnected: boolean
+  cloudSpaceUsedBytes?: number
+  cloudSpaceCapacityBytes?: number
+  cloudDestRoot?: string
+  localDestRoot?: string
+  downloadMode?: DownloadMode
+  canvasCourses: Array<{
+    id: number | string
+    name: string
+    term?: string
+    teacher?: string
+  }>
+  auditedCourses: Array<{
+    resourceId: number
+    name: string
+    teacher?: string
+    term?: string
+  }>
+  cnmoocCourses: Array<{
+    courseId: string
+    name: string
+    teacher?: string
+    term?: string
+  }>
+  scheduleEvents: Array<{
+    id: string
+    title: string
+    type: ScheduleEvent['type']
+    startTime: string
+    endTime: string
+    location?: string
+    courseName?: string
+    teacher?: string
+    submissionStatus?: ScheduleEvent['submissionStatus']
+  }>
+  recentDownloads: Array<{
+    taskId: string
+    fileName: string
+    courseName?: string
+    status: string
+    filePath?: string
+  }>
+  updatedAt: number
+}
+
+export interface AiCopilotQueuedDownloadPayload {
+  platform: 'canvas' | 'audited' | 'cnmooc'
+  courseId?: number | string
+  courseName: string
+  items: Array<{
+    id: string
+    title: string
+    url: string
+    kind: 'file' | 'video' | 'ppt'
+    fileName?: string
+    size?: number
+  }>
+}
+
+export interface AiCopilotStreamEvent {
+  requestId: string
+  sessionId: string
+  type:
+    | 'status'
+    | 'thinking'
+    | 'tool'
+    | 'approval_required'
+    | 'approval_resolved'
+    | 'question_required'
+    | 'question_resolved'
+    | 'navigate'
+    | 'delta'
+    | 'compacted'
+    | 'usage'
+    | 'done'
+    | 'error'
+  status?: string
+  thinking?: string
+  tool?: AiToolTrace
+  approval?: AiPendingApproval
+  question?: AiUserQuestionPrompt
+  jumpTarget?: PendingJumpTarget
+  delta?: string
+  usage?: AiTokenUsage
+  message?: AiCopilotMessage
+  session?: AiCopilotSession
+  error?: string
+}
+
+export type AppLogLevel = 'info' | 'warn' | 'error'
+
+export interface AppLogEntry {
+  ts: number
+  level: AppLogLevel
+  scope: string
+  message: string
+}
+
+export type FeedbackType = 'bug' | 'feature' | 'auth' | 'ai' | 'other'
+
+export interface FeedbackSubmitPayload {
+  type: FeedbackType
+  description: string
+  steps?: string
+  contact?: string
+  attachLogs: boolean
+  screenshotName?: string
+  screenshotDataUrl?: string
+}
+
+export interface FeedbackSubmitResult {
+  ok: boolean
+  mode?: 'direct' | 'unconfigured'
+  ticketId?: string
+  message?: string
+  error?: string
+  fallbackAvailable?: boolean
+  reportMarkdown?: string
 }
 
 /** 全局搜索跨页跳转定位目标 */

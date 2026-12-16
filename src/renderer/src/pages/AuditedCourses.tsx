@@ -6,8 +6,9 @@ import { useDownloadCompletion, useRelogin, usePendingCourseJump } from '../hook
 import { isAuthSessionError } from '@shared/utils'
 import { submitDownloadBatch } from '../download/submit'
 import { resolveLocalDestination } from '../download/destination'
-import { auditedTaskId, auditedPptItemTaskId, auditedPptPdfBatchTaskId } from '../download/taskIds'
+import { auditedTaskId, auditedPptItemTaskId, auditedPptPdfBatchTaskId, auditedTranscriptBatchTaskId } from '../download/taskIds'
 import { computeBatchStats } from '../download/progress'
+import { runBatchAiSummaries, type BatchAiSummaryTarget } from '../download/batch-ai-summary'
 import type {
   AuditCourseDetail,
   AuditCourseItem,
@@ -288,6 +289,108 @@ export function AuditedCourses() {
     toggleSelectMany(ids, on)
   }, [downloading, toggleSelectMany])
 
+  const exportAuditedTranscripts = useCallback(async (videoTasks: VideoTask[]): Promise<void> => {
+    const snap = useAppStore.getState()
+    const exportSrt = snap.canvasExportSrt
+    const exportMarkdown = snap.canvasExportMarkdown
+    const needsLocal = snap.downloadMode === 'local' || snap.downloadMode === 'both'
+    if ((!exportSrt && !exportMarkdown) || !needsLocal || videoTasks.length === 0) return
+    if (!window.api?.canvas?.downloadTranscriptBatch) return
+
+    const localDestRoot = await resolveLocalDestination(snap.downloadMode, snap.localDestRoot)
+    const isAudioOnly = snap.videoQualityOption === 'audio_only'
+    const byCourse = new Map<number, VideoTask[]>()
+    for (const t of videoTasks) {
+      const list = byCourse.get(t.courseId) ?? []
+      list.push(t)
+      byCourse.set(t.courseId, list)
+    }
+
+    for (const [cid, list] of byCourse) {
+      // 同一讲次若同时勾选教师视角与 PPT 视角，优先保留教师视角以便 .srt 与主视频同名挂载
+      const sorted = [...list].sort((a, b) => a.angle - b.angle)
+      const dedupByRef: VideoTask[] = []
+      const seenRef = new Set<number>()
+      for (const t of sorted) {
+        const key = t.refId || t.videoId
+        if (seenRef.has(key)) continue
+        seenRef.add(key)
+        dedupByRef.push(t)
+      }
+      if (dedupByRef.length === 0) continue
+
+      const first = dedupByRef[0]
+      const transcriptTaskId = auditedTranscriptBatchTaskId(cid)
+      snap.addBatchTaskIds([transcriptTaskId])
+      snap.applyProgress({
+        taskId: transcriptTaskId,
+        state: 'pending',
+        received: 0,
+        total: dedupByRef.length,
+        unit: 'count',
+        fileName: `${first.courseName} 语音逐字稿 (${dedupByRef.length}讲)`,
+        courseName: first.courseName,
+        transferKind: 'course-download',
+        message: `正在导出 AI 字幕与逐字稿 (${dedupByRef.length} 讲)…`
+      })
+      try {
+        const trRes = await window.api.canvas.downloadTranscriptBatch({
+          source: 'vsjtu',
+          taskId: transcriptTaskId,
+          courseName: first.courseName,
+          term: first.term,
+          destRoot: localDestRoot,
+          namingTemplate: snap.namingTemplate,
+          exportSrt,
+          exportMarkdown,
+          includeOfficialSummary: snap.aiAppendSummaryToNotes,
+          lectures: dedupByRef.map(t => ({
+            lectureName: t.lectureLabel,
+            videoBaseName: t.fileName.replace(/\.(mp4|m4a)$/i, ''),
+            resourceId: t.courseId,
+            refId: t.refId,
+            videoId: t.videoId,
+            category: isAudioOnly ? '教师原声音频' : (t.angle === 3 ? '课堂PPT实录' : '教师实录'),
+            videoSession: {
+              beginTime: t.lectureDate || '',
+              teacher: t.teacher || '',
+              classroom: ''
+            }
+          }))
+        })
+        const totalCount = dedupByRef.length
+        const successCount = trRes.results?.filter(x => x.ok).length ?? 0
+        const failCount = totalCount - successCount
+        const hasPartialOrTotalFail = !trRes.ok || failCount > 0
+        snap.applyProgress({
+          taskId: transcriptTaskId,
+          state: hasPartialOrTotalFail ? 'error' : 'done',
+          received: successCount,
+          total: totalCount,
+          unit: 'count',
+          fileName: `${first.courseName} 语音逐字稿 (${totalCount}讲)`,
+          courseName: first.courseName,
+          message: !trRes.ok
+            ? (trRes.error || '字幕导出失败')
+            : failCount > 0
+              ? `AI 字幕：成功 ${successCount} 讲，失败 ${failCount} 讲`
+              : `AI 字幕：全部 ${totalCount} 讲导出完成`
+        })
+      } catch {
+        snap.applyProgress({
+          taskId: transcriptTaskId,
+          state: 'error',
+          received: 0,
+          total: dedupByRef.length,
+          unit: 'count',
+          fileName: `${first.courseName} 语音逐字稿 (${dedupByRef.length}讲)`,
+          courseName: first.courseName,
+          message: '字幕导出异常'
+        })
+      }
+    }
+  }, [])
+
   const onDownload = async (overrideSelected?: Set<string>): Promise<void> => {
     const activeSelection = overrideSelected ?? selected
     if (activeSelection.size === 0 || downloading) return
@@ -368,6 +471,9 @@ export function AuditedCourses() {
         existingCloudLinkedIds: curLinked
       })
       videoBatchStarted = result.ok
+      if (videoBatchStarted && chosen.length > 0) {
+        void exportAuditedTranscripts(chosen)
+      }
     }
 
     if (selectedPptByCourse.size > 0) {
@@ -451,6 +557,57 @@ export function AuditedCourses() {
 
     if (!videoBatchStarted) {
       setDownloading(false)
+    }
+
+    // 若用户开启了「下载旁听课程时自动附带 AI 总结 (.md)」，同步对本次已选讲次去重生成 AI 总结
+    if (useAppStore.getState().autoAiSummaryForAudited) {
+      const seenRef = new Set<number>()
+      const autoTargets: BatchAiSummaryTarget[] = []
+      for (const t of chosen) {
+        if (seenRef.has(t.refId)) continue
+        seenRef.add(t.refId)
+        autoTargets.push({
+          title: `${t.courseName} - ${t.lectureLabel}`,
+          preview: {
+            platform: 'audited',
+            previewKind: 'ppt',
+            courseName: t.courseName,
+            term: t.term,
+            categoryName: 'AI课堂总结',
+            taskId: t.taskId,
+            auditedResourceId: t.courseId,
+            auditedRefId: t.refId,
+            auditedVideoId: t.videoId,
+            summaryDedupeKey: `audited_auto_${t.refId}`,
+            candidateFileNames: [t.fileName]
+          }
+        })
+      }
+      for (const { course, lectures } of selectedPptByCourse.values()) {
+        for (const l of lectures) {
+          if (seenRef.has(l.refId)) continue
+          seenRef.add(l.refId)
+          autoTargets.push({
+            title: `${course.name} - ${l.lectureLabel}`,
+            preview: {
+              platform: 'audited',
+              previewKind: 'ppt',
+              courseName: course.name,
+              term: course.term,
+              categoryName: 'AI课堂总结',
+              taskId: l.taskId,
+              auditedResourceId: course.id,
+              auditedRefId: l.refId,
+              auditedVideoId: l.videoId,
+              summaryDedupeKey: `audited_auto_${l.refId}`,
+              candidateFileNames: [l.fileName]
+            }
+          })
+        }
+      }
+      if (autoTargets.length > 0) {
+        void runBatchAiSummaries(autoTargets)
+      }
     }
   }
 
@@ -556,9 +713,11 @@ export function AuditedCourses() {
       })
       if (!result.ok) {
         setDownloading(false)
+      } else {
+        void exportAuditedTranscripts([task])
       }
     },
-    [downloadMode, setDownloading]
+    [downloadMode, exportAuditedTranscripts, setDownloading]
   )
 
   // 单任务 / 全局 控制
@@ -617,12 +776,16 @@ export function AuditedCourses() {
         onDownloadSingle: () => { void handleSingleDownloadTask(t) },
         lecturePreview: {
           platform: 'audited',
+          previewKind: 'media',
           courseName: c.name,
           term: c.term,
           categoryName: isAudioOnly ? '教师原声音频 (M4A)' : '教师实录 (MP4)',
           taskId: t.taskId,
           isAudio: isAudioOnly,
+          auditedResourceId: c.id,
           auditedRefId: t.refId,
+          auditedVideoId: t.videoId,
+          summaryDedupeKey: `audited_lec_${c.id}_${t.refId}`,
           candidateFileNames: [t.fileName]
         },
         renderExtra: (
@@ -657,12 +820,16 @@ export function AuditedCourses() {
           ? undefined
           : {
               platform: 'audited',
+              previewKind: 'media',
               courseName: c.name,
               term: c.term,
               categoryName: '课堂PPT实录 (MP4)',
               taskId: t.taskId,
               isAudio: false,
+              auditedResourceId: c.id,
               auditedRefId: t.refId,
+              auditedVideoId: t.videoId,
+              summaryDedupeKey: `audited_lec_${c.id}_${t.refId}`,
               candidateFileNames: [t.fileName]
             },
         renderExtra: (
@@ -685,6 +852,19 @@ export function AuditedCourses() {
           selected: selected.has(pid),
           onToggle: () => onToggle(pid),
           onDownloadSingle: () => { void handleSingleAuditedPpt(c, t) },
+          lecturePreview: {
+            platform: 'audited',
+            previewKind: 'ppt',
+            courseName: c.name,
+            term: c.term,
+            categoryName: 'PPT课件 (PDF/图片)',
+            taskId: pid,
+            auditedResourceId: c.id,
+            auditedRefId: t.refId,
+            auditedVideoId: t.videoId,
+            summaryDedupeKey: `audited_lec_${c.id}_${t.refId}`,
+            candidateFileNames: [`${c.name} - ${t.lectureLabel} PPT课件.pdf`]
+          },
           renderExtra: (
             <AuditedItemProgress
               tid={pid}

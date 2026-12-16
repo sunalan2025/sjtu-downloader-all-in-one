@@ -10,12 +10,14 @@ import type {
   QoderQuotaSnapshot,
   QoderServiceStatus
 } from '../../shared/types'
+import { pickPreferredLiveModel } from '../../shared/utils'
 import { getAccountName, getStudentId } from '../auth'
 import { sessionRequest } from '../canvas/safe-fetch'
 import { getQoderPat, saveQoderPat } from '../credentials'
 import { sjtuSession } from '../session'
 import {
   getLocalProtocolProxyPort,
+  setLocalProxyMcpEnabled,
   startLocalProtocolProxy,
   stopLocalProtocolProxy,
   updateLocalProtocolProxyUpstream
@@ -50,6 +52,7 @@ interface QoderDataFile {
 
 interface QoderPrefsFile {
   enabled: boolean
+  mcpEnabled?: boolean
   lastPatCreatedAtByAccount?: Record<string, number>
   quotaWarmupPatFingerprints?: string[]
   explicitlyLoggedOutByAccount?: Record<string, boolean>
@@ -140,16 +143,7 @@ export function parseLiveQoderModels(payload: unknown): string[] {
   return result
 }
 
-/** 从实时模型列表中动态挑选初始选中项（优先轻量快速档位，否则取服务端首位，不写死任何具体模型名） */
-export function pickPreferredLiveModel(models: string[], currentModel?: string): string {
-  if (models.length === 0) return ''
-  const trimmed = (currentModel || '').trim()
-  if (trimmed && models.includes(trimmed)) return trimmed
-  const qwenFast = models.find(m => /qwen.*flash/i.test(m))
-  if (qwenFast) return qwenFast
-  const fastCandidate = models.find(m => /flash|mini|lite/i.test(m))
-  return fastCandidate || models[0]
-}
+export { pickPreferredLiveModel }
 
 function formatResetTimestamp(
   resetMs: unknown,
@@ -398,6 +392,7 @@ function readQoderPrefs(): QoderPrefsFile {
     const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<QoderPrefsFile>
     return {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+      mcpEnabled: parsed.mcpEnabled === true,
       lastPatCreatedAtByAccount:
         parsed.lastPatCreatedAtByAccount && typeof parsed.lastPatCreatedAtByAccount === 'object'
           ? parsed.lastPatCreatedAtByAccount
@@ -428,6 +423,20 @@ function writeQoderPrefs(next: QoderPrefsFile): void {
 /** 读取用户是否启用交大 Qoder 自动托管服务（默认开启） */
 export function isQoderServiceEnabled(): boolean {
   return readQoderPrefs().enabled
+}
+
+/** 读取用户是否主动开放本机只读 MCP 工具接口（默认关闭） */
+export function isQoderMcpEnabled(): boolean {
+  return readQoderPrefs().mcpEnabled === true
+}
+
+/** 开启或关闭本机只读 MCP 接口（仅开放 L0 只读工具） */
+export async function setQoderMcpEnabled(enabled: boolean): Promise<QoderServiceStatus> {
+  const prefs = readQoderPrefs()
+  prefs.mcpEnabled = Boolean(enabled)
+  writeQoderPrefs(prefs)
+  setLocalProxyMcpEnabled(Boolean(enabled))
+  return getQoderServiceStatus()
 }
 
 /** 查询当前交大账号是否曾主动点击「退出授权」（主动退出后启动不再擅自后台静默重签） */
@@ -839,6 +848,7 @@ export async function ensureManagedQoderRunning(): Promise<{
         return { ok: false, error: managedLastError }
       }
       if (await probeQoderHttp(internalBaseUrl, 800)) {
+        setLocalProxyMcpEnabled(isQoderMcpEnabled())
         const proxyRes = await startLocalProtocolProxy({
           port: publicPort,
           upstreamBaseUrl: internalBaseUrl,
@@ -1031,6 +1041,8 @@ export async function getQoderServiceStatus(): Promise<QoderServiceStatus> {
     apiBaseUrl: `${baseUrl}/v1`,
     port,
     apiKey,
+    mcpEnabled: isQoderMcpEnabled(),
+    mcpUrl: `${baseUrl}/mcp`,
     lastError: managedLastError
   }
 }

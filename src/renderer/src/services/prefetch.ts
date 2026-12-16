@@ -35,7 +35,13 @@ export async function prefetchCnmoocCourses(): Promise<void> {
   const store = useAppStore.getState()
   store.setCnmoocScanState('scanning', '正在连接好大学在线…')
   try {
-    const r = await window.api.cnmooc.scan()
+    let r = await window.api.cnmooc.scan()
+    if (!r.ok) {
+      // 启动阶段多平台并发 SSO 偶发抢占或网络抖动时自动静默重试一次，避免用户手动点击重试
+      store.setCnmoocScanState('scanning', '好大学在线连接波动，正在自动重试…')
+      await new Promise(resolve => setTimeout(resolve, 1500))
+      r = await window.api.cnmooc.scan()
+    }
     if (!r.ok) { store.setCnmoocScanState('error', r.error || '扫描失败'); return }
     const list = r.courses ?? []
     store.setCnmoocCourses(list)

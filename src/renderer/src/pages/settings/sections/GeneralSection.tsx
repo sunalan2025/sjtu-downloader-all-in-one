@@ -19,17 +19,12 @@ export function GeneralSection() {
 
   return (
               <section className="space-y-6">
-                <div>
-                  <h2 className="text-base font-bold text-text-1">常规偏好</h2>
-                  <p className="mt-1 text-xs text-text-3">界面色彩主题、网盘排版视图与客户端关闭响应策略</p>
-                </div>
-
-                <div className="divide-y divide-bd border-t border-bd">
+                <div className="divide-y divide-bd">
                   {/* 行 1：主题切换 */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5">
                     <div className="space-y-1">
                       <div className="text-sm font-medium text-text-1">界面外观模式</div>
-                      <div className="text-xs text-text-3">支持跟随操作系统色彩自适应，亦可固定浅色或深色</div>
+                      <div className="text-xs text-text-3">跟随系统或固定浅色 / 深色</div>
                     </div>
                     <div className="shrink-0">
                       <Segmented
@@ -50,7 +45,7 @@ export function GeneralSection() {
                     <div className="space-y-1 max-w-sm">
                       <div className="text-sm font-medium text-text-1">Canvas 默认展示方式</div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        进入 Canvas 时默认的分组方式（在课程列表右上角也可随时一键切换）。
+                        进入 Canvas 时的默认分组方式。
                       </div>
                     </div>
                     <div className="shrink-0">
@@ -71,7 +66,7 @@ export function GeneralSection() {
                     <div className="space-y-1 max-w-sm">
                       <div className="text-sm font-medium text-text-1">关闭主窗口动作</div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        点击窗口右上角关闭按钮或按快捷键时的响应动作。选择最小化到托盘可后台无感驻留。
+                        点击窗口关闭按钮时的默认行为。
                       </div>
                     </div>
                     <div className="shrink-0">
@@ -93,7 +88,7 @@ export function GeneralSection() {
                     <div className="space-y-1 max-w-sm">
                       <div className="text-sm font-medium text-text-1">正在下载时关闭策略</div>
                       <div className="text-xs text-text-3 leading-relaxed">
-                        当有未完成的课件或视频传输时触发关闭的应对机制；选择取消任务将自动中止下载并清理未完成的临时文件。
+                        仍有任务传输时关闭窗口的处理方式。
                       </div>
                     </div>
                     <div className="shrink-0">

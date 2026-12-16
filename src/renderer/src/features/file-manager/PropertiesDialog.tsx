@@ -11,11 +11,12 @@ export function PropertiesDialog({ files, onClose }: { files: FileInfo[]; onClos
         <dd>
           {files.length} 项 · {summary.files} 个文件 · {summary.folders} 个文件夹
         </dd>
-        <dt className="text-text-3">已知大小</dt>
-        <dd>
-          {formatBytes(summary.knownBytes)}
-          {summary.unknown > 0 && ` · ${summary.unknown} 个文件大小未知`}
-        </dd>
+        {summary.knownBytes > 0 && (
+          <>
+            <dt className="text-text-3">已统计大小</dt>
+            <dd>{formatBytes(summary.knownBytes)}</dd>
+          </>
+        )}
       </dl>
       {summary.folders > 0 && <p className="text-xs text-text-3">文件夹内部大小未统计，不会为此扫描子目录。</p>}
       <div className="max-h-64 space-y-3 overflow-auto">

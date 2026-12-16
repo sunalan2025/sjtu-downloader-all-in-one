@@ -255,14 +255,9 @@ export function NetworkSection() {
 
   return (
     <section className="space-y-6">
-      <div>
-        <h2 className="text-base font-bold text-text-1">传输与网络</h2>
-        <p className="mt-1 text-xs text-text-3">精细控制网络吞吐与多任务并行数，支持自定义并发、下载限速与校内远端加速节点</p>
-      </div>
-
-      <div className="divide-y divide-bd border-t border-bd">
+      <div className="divide-y divide-bd">
         {/* 并发数 */}
-        <div className="py-5 space-y-4">
+        <div className="pb-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="space-y-1">
               <div className="text-sm font-medium text-text-1">最大并发任务数</div>
@@ -583,7 +578,7 @@ export function NetworkSection() {
               )}
 
               {/* 节点目标存储模式单选组 */}
-              <div className="space-y-2 pt-1 border-t border-bd/60">
+              <div className="space-y-2 pt-1 border-t border-bd">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-text-2">节点目标存储模式</span>
                   <span className="text-3xs text-text-4">决定校内主机下载完成后的课件保存位置</span>
@@ -687,7 +682,7 @@ export function NetworkSection() {
                 </button>
 
                 {tunnelAccordionOpen && (
-                  <div className="pt-2 space-y-3.5 border-t border-bd/60 animate-in fade-in duration-150">
+                  <div className="pt-2 space-y-3.5 border-t border-bd animate-in fade-in duration-150">
                     <div className="flex items-center justify-between gap-4">
                       <div className="space-y-0.5">
                         <div className="text-xs font-medium text-text-1">启用 SSH 端口转发与远端托管</div>

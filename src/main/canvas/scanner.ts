@@ -35,13 +35,18 @@ import {
   fetchLegacyVodVideoList
 } from './legacy-video'
 
-/** 按课程隔离缓存的 LTI token（由 classVideoScan 流程写入，防止跨课程串用凭据） */
+/** 按课程隔离缓存的 LTI token（由 classVideoScan 或按需静默换票写入，防止跨课程串用凭据） */
 const _cachedLtiTokensByCourse = new Map<string, string>()
+/** 录像/讲次 ID -> Canvas 课程 ID 反查表，便于只传 videoCourseId 时自动定位课程并静默换票 */
+const _videoToCanvasCourseMap = new Map<string, number>()
+/** 同课程并发按需换票去重锁 */
+const _inFlightLtiRefresh = new Map<string, Promise<{ token: string | null; authExpired?: boolean; error?: string }>>()
 
 export function setCachedLtiToken(token: string | null, courseId?: string | number | null): void {
   const key = courseId !== undefined && courseId !== null ? String(courseId).trim() : ''
   if (token === null && !key) {
     _cachedLtiTokensByCourse.clear()
+    _videoToCanvasCourseMap.clear()
     return
   }
   if (!key) return
@@ -54,12 +59,86 @@ export function setCachedLtiToken(token: string | null, courseId?: string | numb
 
 export function clearLtiTokenCache(): void {
   _cachedLtiTokensByCourse.clear()
+  _videoToCanvasCourseMap.clear()
 }
 
 export function getCachedToken(courseId?: string | number | null): string | null {
   const key = courseId !== undefined && courseId !== null ? String(courseId).trim() : ''
   if (!key) return null
   return _cachedLtiTokensByCourse.get(key) || null
+}
+
+/**
+ * 按需获取或静默刷新 Canvas 课堂视频 LTI 凭据：
+ * 1. 优先命中内存缓存（同时兼容 videoCourseId 与 canvasCourseId）
+ * 2. 若缓存缺失（如重启恢复后）或强制刷新（如 401 过期），复用已登录的 jAccount/Canvas 会话自动静默换票
+ * 3. 同课程并发调用自动合并为一次网络请求，不再提示“请先进入课程完成扫描”
+ */
+export async function ensureCanvasLtiToken(
+  session: Electron.Session,
+  opts: {
+    canvasCourseId?: string | number | null
+    videoCourseId?: string | number | null
+    forceRefresh?: boolean
+  }
+): Promise<{ token: string | null; authExpired?: boolean; error?: string }> {
+  const vKey = opts.videoCourseId !== undefined && opts.videoCourseId !== null ? String(opts.videoCourseId).trim() : ''
+  const cKey = opts.canvasCourseId !== undefined && opts.canvasCourseId !== null ? String(opts.canvasCourseId).trim() : ''
+
+  if (!opts.forceRefresh) {
+    const cached = (vKey ? getCachedToken(vKey) : null) || (cKey ? getCachedToken(cKey) : null)
+    if (cached) return { token: cached }
+  }
+
+  const resolvedCanvasIdNum =
+    cKey && Number.isFinite(Number(cKey))
+      ? Number(cKey)
+      : (vKey ? _videoToCanvasCourseMap.get(vKey) : undefined)
+
+  if (!resolvedCanvasIdNum) {
+    return { token: null, error: '当前讲次缺少所属课程信息，请刷新课程列表后重试' }
+  }
+
+  const lockKey = `${resolvedCanvasIdNum}:${opts.forceRefresh ? 'refresh' : 'ensure'}`
+  const existingPromise = _inFlightLtiRefresh.get(lockKey)
+  if (existingPromise) return existingPromise
+
+  const refreshTask = (async (): Promise<{ token: string | null; authExpired?: boolean; error?: string }> => {
+    try {
+      const tabs = await fetchCourseTabs(session, resolvedCanvasIdNum)
+      const legacyTab = tabs.find(t => isLegacyClassVideoTab(t.label, t.htmlUrl))
+      const newTab = tabs.find(t => isNewClassVideoTab(t.label, t.htmlUrl) && t !== legacyTab)
+      if (!newTab) {
+        return { token: null, error: '当前课程未开通新版课堂实录服务' }
+      }
+      const tokenData = await extractLtiToken(session, newTab.htmlUrl)
+      if (!tokenData?.token) {
+        return { token: null, error: '自动获取课堂视频凭据失败，请稍后重试' }
+      }
+      setCachedLtiToken(tokenData.token, resolvedCanvasIdNum)
+      if (tokenData.canvasCourseId) {
+        setCachedLtiToken(tokenData.token, tokenData.canvasCourseId)
+      }
+      if (vKey) {
+        setCachedLtiToken(tokenData.token, vKey)
+        _videoToCanvasCourseMap.set(vKey, resolvedCanvasIdNum)
+      }
+      return { token: tokenData.token }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const isAuthErr = /401|NEED_LOGIN|未登录|登录.*失效|会话.*过期/i.test(msg)
+      return {
+        token: null,
+        authExpired: isAuthErr,
+        error: isAuthErr ? '交大登录状态已失效，请重新登录' : msg
+      }
+    } finally {
+      _inFlightLtiRefresh.delete(lockKey)
+    }
+  })()
+
+  _inFlightLtiRefresh.set(lockKey, refreshTask)
+  return refreshTask
 }
 
 /** 批量取文件 meta（并发 5），把补漏 fileId 列表转成完整 CanvasFileItem[] */
@@ -265,6 +344,16 @@ export async function scanCanvasClassVideos(courseId: number): Promise<{
           setCachedLtiToken(tokenData.token, tokenData.canvasCourseId)
         }
         newSessions = await fetchVodVideoList(session, tokenData.token, tokenData.canvasCourseId)
+        for (const s of newSessions) {
+          if (s.courId !== undefined && s.courId !== null) {
+            setCachedLtiToken(tokenData.token, s.courId)
+            _videoToCanvasCourseMap.set(String(s.courId), courseId)
+          }
+          if (s.videoId) {
+            setCachedLtiToken(tokenData.token, s.videoId)
+            _videoToCanvasCourseMap.set(String(s.videoId), courseId)
+          }
+        }
         successfulSources++
         console.log('[canvas] 新版课堂视频列表:', newSessions.length, '条记录')
       } catch {

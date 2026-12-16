@@ -74,7 +74,7 @@ export function RecoverableTransfers({ tasks, onChanged }: { tasks: BackupTask[]
                       {shortCourse}
                     </span>
                   )}
-                  <span className="shrink-0 rounded-md bg-surface-3 px-1.5 py-0.5 text-2xs font-medium text-text-2 border border-bd/60">
+                  <span className="shrink-0 rounded-md bg-surface-3 px-1.5 py-0.5 text-2xs font-medium text-text-2 border border-bd">
                     {destLabel}
                   </span>
                 </div>

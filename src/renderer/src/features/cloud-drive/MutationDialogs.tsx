@@ -8,7 +8,7 @@ export interface NameTarget {
   type: 'dir' | 'file'
   create: boolean
 }
-export function NameDialog({ target, onClose, onDone }: { target: NameTarget; onClose: () => void; onDone: () => void }) {
+export function NameDialog({ target, onClose, onDone }: { target: NameTarget; onClose: () => void; onDone: (newName?: string) => void }) {
   const [name, setName] = useState(target.name)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -25,7 +25,7 @@ export function NameDialog({ target, onClose, onDone }: { target: NameTarget; on
         ? await window.api.cloudpan.createFolder([...target.path, clean])
         : await window.api.cloudpan.renameItem(target.path, clean, target.type === 'dir')
       if (!result.ok) throw new Error(result.error || '保存失败')
-      onDone()
+      onDone(clean)
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败')
@@ -85,7 +85,7 @@ export function DeleteDialog({
 }: {
   entries: CloudEntry[]
   onClose: () => void
-  onDone: (message: string, error: boolean) => void
+  onDone: (message: string, error: boolean, deletedEntries: CloudEntry[]) => void
 }) {
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
@@ -94,6 +94,7 @@ export function DeleteDialog({
     lock.current = true
     setBusy(true)
     const errors: string[] = []
+    const deletedEntries: CloudEntry[] = []
     let done = 0
     // The token is not sent back through IPC; it only detects switching accounts between requests.
     const owner = await window.api.cloudpan.getCachedToken().catch(() => null)
@@ -105,12 +106,13 @@ export function DeleteDialog({
         }
         const res = await window.api.cloudpan.deleteItem(entry.path, entry.type === 'dir')
         if (!res.ok) throw new Error(res.error || '删除失败')
+        deletedEntries.push(entry)
         done++
       } catch (err) {
         errors.push(`${entry.path.at(-1)}：${err instanceof Error ? err.message : '删除失败'}`)
       }
     }
-    onDone(`已删除 ${done} 项。${errors.join('；')}`, !!errors.length)
+    onDone(`已删除 ${done} 项。${errors.join('；')}`, !!errors.length, deletedEntries)
     onClose()
   }
   return (

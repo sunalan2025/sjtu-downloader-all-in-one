@@ -382,6 +382,23 @@ export function formatDate(
   }
 }
 
+/** 极简相对时间格式化（用于 AI 对话消息底栏，如「刚刚」「3 分钟前」「2 小时前」「05-12」） */
+export function formatRelativeTime(ts?: number | null, nowMs = Date.now()): string {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000))
+  if (diffSec < 60) return '刚刚'
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `${diffMin} 分钟前`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `${diffHr} 小时前`
+  const diffDay = Math.floor(diffHr / 24)
+  if (diffDay < 7) return `${diffDay} 天前`
+  const d = new Date(ts)
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${m}-${day}`
+}
+
 /** 交大云盘常用根目录预设 */
 export const CLOUD_DEST_PRESETS = [
   { label: '/SJTU课程备份 (默认)', value: '/SJTU课程备份' },
@@ -912,6 +929,30 @@ export function formatTimelineMs(ms: number): string {
   return hours > 0 ? `${String(hours).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`
 }
 
+/** 将毫秒时间戳格式化为标准 SRT 时间码: HH:mm:ss,SSS */
+export function formatSrtTimestamp(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(Number.isFinite(ms) ? ms : 0))
+  const hours = Math.floor(safeMs / 3_600_000)
+  const minutes = Math.floor((safeMs % 3_600_000) / 60_000)
+  const seconds = Math.floor((safeMs % 60_000) / 1000)
+  const millis = safeMs % 1000
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(millis).padStart(3, '0')}`
+}
+
+/** 将语音逐字稿片段编译为标准 SubRip (.srt) 字幕文本（全项目唯一实现） */
+export function formatTranscriptAsSrt(
+  items: Array<{ startTime: number; endTime: number; text: string }>
+): string {
+  if (!Array.isArray(items) || items.length === 0) return ''
+  const blocks: string[] = []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    const timecode = `${formatSrtTimestamp(item.startTime)} --> ${formatSrtTimestamp(item.endTime)}`
+    blocks.push(`${i + 1}\r\n${timecode}\r\n${item.text}\r\n`)
+  }
+  return blocks.join('\r\n')
+}
+
 export interface MindmapOutlineNode {
   label: string
   timeRanges?: Array<{ start: number; end: number }>
@@ -937,4 +978,36 @@ export function formatMindmapOutlineMarkdown(nodes: MindmapOutlineNode[], depth 
     }
   }
   return lines.join('\n')
+}
+
+/**
+ * 清洗课程讲次标题中的冗余视角/格式后缀（如 "(PPT MP4)"、"(教师 MP4)"、"PPT课件"），
+ * 让导出的 Markdown 总结文件名整洁易归档。
+ */
+export function cleanSummaryFileBaseName(raw: string): string {
+  let name = (raw || '').trim()
+  name = name.replace(/\.(mp4|m4a|mp3|pdf|txt|md|markdown)$/i, '').trim()
+  name = name
+    .replace(
+      /\s*[（(]\s*(?:PPT\s*MP4|教师\s*MP4|教师音频\s*M4A|PPT\s*纯画面[^）)]*|MP4|M4A|PDF)\s*[）)]\s*/gi,
+      ' '
+    )
+    .replace(/\s+(?:PPT课件|教师视角|PPT投影视角|原声音频|音频)\s*$/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/[-–—_\s]+$/, '')
+    .trim()
+  return name || '课堂总结'
+}
+
+/** 从实时模型列表中动态挑选初始选中项（全项目唯一事实来源：优先 DeepSeek Flash，其次其他轻量档位） */
+export function pickPreferredLiveModel(models: string[], currentModel?: string): string {
+  if (!Array.isArray(models) || models.length === 0) return ''
+  const trimmed = (currentModel || '').trim()
+  if (trimmed && models.includes(trimmed)) return trimmed
+  const deepseekFast = models.find(m => /deepseek.*flash/i.test(m))
+  if (deepseekFast) return deepseekFast
+  const qwenFast = models.find(m => /qwen.*flash/i.test(m))
+  if (qwenFast) return qwenFast
+  const fastCandidate = models.find(m => /flash|mini|lite/i.test(m))
+  return fastCandidate || models[0]
 }
