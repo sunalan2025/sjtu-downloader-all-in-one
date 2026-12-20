@@ -107,7 +107,7 @@ async function verifyCopies(resources: BackupResource[]): Promise<number> {
     })
   )
   store().markDirty()
-  store().flush()
+  await store().flushAsync()
   notifyBackupChanged()
   return copies.length
 }
@@ -557,28 +557,33 @@ export function initializeBackupService(): void {
   })
   handle('cancel-recovery', async ids => {
     let count = 0
-    for (const id of checkedStrings(ids)) {
-      const task = catalog.data.tasks[id]
-      if (!task || task.owner !== currentBackupOwner() || ['done', 'skipped', 'cancelled'].includes(task.progress.state)) continue
-      if (isLive(task.spec.taskId)) throw Error('任务已经运行，请在正在传输列表中取消')
-      if (task.backend === 'worker') throw Error('请先恢复远端任务状态，再从传输列表取消')
-      if (task.backend === 'local' && task.partPath) {
-        const root = task.options.localDestRoot
-        if (!root || task.partPath !== task.filePath + '.part' || !inside(root, task.partPath)) throw Error('分片保存位置校验失败')
-        try {
-          const [realRoot, realParent] = await Promise.all([realpath(root), realpath(dirname(task.partPath))])
-          if (!inside(realRoot, realParent)) throw Error('分片目录指向保存目录之外，未清理文件')
-          await unlink(task.partPath)
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    try {
+      for (const id of checkedStrings(ids)) {
+        const task = catalog.data.tasks[id]
+        if (!task || task.owner !== currentBackupOwner() || ['done', 'skipped', 'cancelled'].includes(task.progress.state)) continue
+        if (isLive(task.spec.taskId)) throw Error('任务已经运行，请在正在传输列表中取消')
+        if (task.backend === 'worker') throw Error('请先恢复远端任务状态，再从传输列表取消')
+        if (task.backend === 'local' && task.partPath) {
+          const root = task.options.localDestRoot
+          if (!root || task.partPath !== task.filePath + '.part' || !inside(root, task.partPath)) throw Error('分片保存位置校验失败')
+          try {
+            const [realRoot, realParent] = await Promise.all([realpath(root), realpath(dirname(task.partPath))])
+            if (!inside(realRoot, realParent)) throw Error('分片目录指向保存目录之外，未清理文件')
+            await unlink(task.partPath)
+          } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+        }
+        task.progress = { ...task.progress, state: 'cancelled', message: '已取消，未完成分片已清理' }
+        task.recovered = false
+        count++
       }
-      task.progress = { ...task.progress, state: 'cancelled', message: '已取消，未完成分片已清理' }
-      task.recovered = false
-      count++
+      return { ok: true, count }
+    } finally {
+      if (count > 0) {
+        catalog.markDirty()
+        await catalog.flushAsync()
+        notifyBackupChanged()
+      }
     }
-    catalog.markDirty()
-    catalog.flush()
-    notifyBackupChanged()
-    return { ok: true, count }
   })
   const startupOwners = new Set<string>()
   timer = setInterval(() => {

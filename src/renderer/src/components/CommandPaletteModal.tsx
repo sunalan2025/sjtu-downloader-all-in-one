@@ -45,6 +45,7 @@ function useUnifiedSearchData(
     activeTab,
     canvasCourses,
     canvasCourseData,
+    canvasLectures,
     auditedCourses,
     tasksByCourse,
     cnmoocCourses,
@@ -52,6 +53,7 @@ function useUnifiedSearchData(
     scheduleEventsCache,
     manualTodos,
     todoCompletedIds,
+    journalByDate,
     activeExplorerContext,
     cloudSearchDirectory,
     librarySearchEntries,
@@ -62,6 +64,7 @@ function useUnifiedSearchData(
       activeTab: s.activeTab,
       canvasCourses: s.canvasCourses,
       canvasCourseData: s.canvasCourseData,
+      canvasLectures: s.canvasLectures,
       auditedCourses: s.courses,
       tasksByCourse: s.tasksByCourse,
       cnmoocCourses: s.cnmoocCourses,
@@ -69,6 +72,7 @@ function useUnifiedSearchData(
       scheduleEventsCache: s.scheduleEventsCache,
       manualTodos: s.manualTodos,
       todoCompletedIds: s.todoCompletedIds,
+      journalByDate: s.journalByDate,
       activeExplorerContext: s.activeExplorerContext,
       cloudSearchDirectory: s.cloudSearchDirectory,
       librarySearchEntries: s.librarySearchEntries,
@@ -103,17 +107,21 @@ function useUnifiedSearchData(
     return out
   }, [progress, downloadHistory])
 
+  const journalEntries = useMemo(() => Object.values(journalByDate), [journalByDate])
+
   const allItems = useMemo(() => {
     const todos = buildMergedTodoItems(scheduleEventsCache, manualTodos, todoCompletedIds)
     return buildGlobalSearchItems({
       activeTab,
       canvasCourses,
       canvasCourseData,
+      canvasLectures,
       auditedCourses,
       tasksByCourse,
       cnmoocCourses,
       cnmoocCourseData,
       todos,
+      journalEntries,
       scheduleEvents: scheduleEventsCache,
       activeExplorerContext,
       cloudSearchDirectory,
@@ -125,6 +133,7 @@ function useUnifiedSearchData(
     activeTab,
     canvasCourses,
     canvasCourseData,
+    canvasLectures,
     auditedCourses,
     tasksByCourse,
     cnmoocCourses,
@@ -132,6 +141,7 @@ function useUnifiedSearchData(
     scheduleEventsCache,
     manualTodos,
     todoCompletedIds,
+    journalEntries,
     activeExplorerContext,
     cloudSearchDirectory,
     cloudGlobalSearchItems,
@@ -393,7 +403,8 @@ export function UnifiedSearchBar() {
           target.courseId !== undefined ||
           target.cloudPath !== undefined ||
           target.settingsNav ||
-          target.scheduleOverviewTab
+          target.scheduleOverviewTab ||
+          target.selectedDate
         ) {
           setPendingJumpTarget({ ...target, ts: Date.now() })
         } else if (target.query !== undefined) {

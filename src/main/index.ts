@@ -25,6 +25,7 @@ import {
   invalidateCnmoocLogin
 } from './cnmooc/orchestrator'
 import { registerScheduleHandlers } from './schedule/orchestrator'
+import { registerPlannerHandlers } from './ipc/planner-handlers'
 import { invalidateCalendarLogin } from './schedule/schedule-fetcher'
 import { cancelUpdate } from './updater'
 import { cleanupStaleDownloads } from './cleanup'
@@ -75,10 +76,9 @@ import {
   cloudFullRetries,
   sharedActiveCount,
   destroyLocalHandles,
-  destroyCloudHandles
+  destroyCloudHandles,
+  rescheduleAllQueues
 } from './download-engine/shared'
-import { scheduleNext } from './download-engine/local'
-import { cloudScheduleNext } from './download-engine/cloud'
 import { cancelAllWorkerTasks } from './download-engine/worker-dispatch'
 import { isSafeExternalUrl } from '../shared/utils'
 
@@ -195,8 +195,7 @@ app.whenReady().then(async () => {
     getMainWindow()?.webContents.send(channel, data)
   })
   setRescheduleCallback(() => {
-    scheduleNext()
-    cloudScheduleNext()
+    rescheduleAllQueues()
   })
   setIsQuittingGetter(() => getIsQuitting())
   setConcurrencyProvider(() => ({ active: sharedActiveCount(), concurrency: getConcurrency() }))
@@ -227,6 +226,7 @@ app.whenReady().then(async () => {
   registerAuthHandlers()
   registerCloudPanHandlers()
   registerDownloadHandlers()
+  registerPlannerHandlers(getMainWindow)
 
   createMainWindow()
   createTray()

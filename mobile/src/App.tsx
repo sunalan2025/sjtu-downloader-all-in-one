@@ -337,8 +337,16 @@ export default function App() {
         typeof item.uri === 'string').slice(0, 150)
     } catch { return [] }
   })
+  const finishedJobsSignature = useMemo(
+    () => jobs
+      .filter(job => job.state === 'done' && job.uri && job.savedPath)
+      .slice(0, 150)
+      .map(job => `${job.taskId}\0${job.savedPath}\0${job.uri}`)
+      .join('\n'),
+    [jobs]
+  )
   useEffect(() => {
-    // Only persist completed files, not queued tasks that cannot survive a restart.
+    // Only persist completed files when the finished set changes (never on running progress ticks).
     try {
       const finished = jobs.filter(job => job.state === 'done' && job.uri && job.savedPath)
         .slice(0, 150).map(({taskId,fileName,uri,savedPath})=>({
@@ -348,7 +356,8 @@ export default function App() {
       if(window.localStorage.getItem('sjtu-downloaded-files-v1')!==serialized)
         window.localStorage.setItem('sjtu-downloaded-files-v1',serialized)
     } catch { /* Disabled WebView storage must not prevent downloads. */ }
-  }, [jobs])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [finishedJobsSignature])
   const [events, setEvents] = useState<CalendarEvent[]>([])
   const [examEvents,setExamEvents]=useState<CalendarEvent[]>([])
   const [examConnected,setExamConnected]=useState(false)

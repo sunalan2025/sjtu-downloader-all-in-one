@@ -11,8 +11,13 @@ import {
 } from '../canvas/video-tokens'
 import { clearLtiTokenCache } from '../canvas/scanner'
 import { invalidateCnmoocLogin } from '../cnmooc/orchestrator'
-import { invalidateCanvasLogin } from '../canvas/orchestrator'
+import { invalidateCanvasLogin, cancelAllHlsDownloads } from '../canvas/orchestrator'
 import { invalidateCalendarLogin } from '../schedule/schedule-fetcher'
+import { invalidateExamEventsCache } from '../schedule/exam-service'
+import { cancelAll } from '../download-engine/local'
+import { cloudCancelAll } from '../download-engine/cloud'
+import { cancelAllWorkerTasks } from '../download-engine/worker-dispatch'
+import { clearAiRuntimeCaches } from './app-handlers'
 import {
   getAuthInfo,
   vsjtuFetch,
@@ -36,6 +41,8 @@ export async function clearSjtuSession(): Promise<void> {
   invalidateCnmoocLogin()
   invalidateCanvasLogin()
   invalidateCalendarLogin()
+  invalidateExamEventsCache()
+  clearAiRuntimeCaches()
 }
 
 /**
@@ -59,6 +66,11 @@ export function registerAuthHandlers(): void {
   })
 
   handle('auth:logout', async () => {
+    // [P1-12 / P2-17 Fix] 退出登录时中止所有后台进行中的本地/云盘/HLS/中转下载并清空 AI 与考试缓存
+    try { cancelAll() } catch { /* ignore */ }
+    try { cloudCancelAll() } catch { /* ignore */ }
+    try { cancelAllHlsDownloads() } catch { /* ignore */ }
+    try { cancelAllWorkerTasks() } catch { /* ignore */ }
     clearAuthState()
     clearCachedCredentials()
     await suspendQoderForLogout().catch(() => undefined)

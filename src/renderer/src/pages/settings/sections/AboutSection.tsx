@@ -5,18 +5,42 @@ import pkg from '../../../../../../package.json'
 export interface AboutSectionProps {
   updateChecking: boolean
   updateMessage: string | null
+  updateMessageError?: boolean
   handleManualCheckUpdate: () => Promise<void>
 }
 
 export function AboutSection({
   updateChecking,
   updateMessage,
+  updateMessageError = false,
   handleManualCheckUpdate
 }: AboutSectionProps) {
   const autoDownloadUpdate = useAppStore(s => s.autoDownloadUpdate)
   const setAutoDownloadUpdate = useAppStore(s => s.setAutoDownloadUpdate)
   const openFeedbackModal = useAppStore(s => s.openFeedbackModal)
+  const updateInfo = useAppStore(s => s.updateInfo)
+  const updatePhase = useAppStore(s => s.updatePhase)
+  const updateProgress = useAppStore(s => s.updateProgress)
+  const updateError = useAppStore(s => s.updateError)
+  const setUpdateRuntime = useAppStore(s => s.setUpdateRuntime)
   const [logsActionError, setLogsActionError] = useState<string | null>(null)
+
+  const hasAvailableUpdate = Boolean(updateInfo?.hasUpdate && updateInfo?.latestVersion)
+  const hasAsset = Boolean(updateInfo?.asset)
+
+  const handleStartDownload = (): void => {
+    setUpdateRuntime({ updateProgress: null, updateError: null, updatePhase: 'downloading' })
+    void window.api.downloadUpdate().then(res => {
+      if (res && !res.ok && res.error) {
+        setUpdateRuntime({ updatePhase: 'failed', updateError: res.error })
+      }
+    }).catch(err => {
+      setUpdateRuntime({
+        updatePhase: 'failed',
+        updateError: err instanceof Error ? err.message : '下载启动失败'
+      })
+    })
+  }
 
   return (
               <section className="space-y-6">
@@ -29,25 +53,74 @@ export function AboutSection({
                         <span className="rounded-md bg-accent/10 px-2 py-0.5 text-2xs font-semibold text-accent font-mono">
                           v{window.api?.version || pkg.version}
                         </span>
+                        {hasAvailableUpdate && (
+                          <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-2xs font-semibold text-emerald-600 dark:text-emerald-400 font-mono">
+                            新版 v{updateInfo?.latestVersion}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-text-3">
                         上海交通大学课程一站式转存与同步套件 · Canvas / 录播 / 慕课 / 交大云盘
                       </div>
                       {updateMessage && (
-                        <div className="text-xs text-accent font-medium mt-1">
+                        <div className={`text-xs font-medium mt-1 ${updateMessageError ? 'text-danger' : 'text-accent'}`}>
                           {updateMessage}
+                        </div>
+                      )}
+                      {updatePhase === 'failed' && updateError && (
+                        <div className="text-xs text-danger mt-1">
+                          更新下载失败：{updateError}
                         </div>
                       )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleManualCheckUpdate()}
-                        disabled={updateChecking}
-                        className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed"
-                      >
-                        {updateChecking ? '正在检查…' : '🔄 检查更新'}
-                      </button>
+                      {hasAvailableUpdate ? (
+                        updatePhase === 'ready' ? (
+                          <button
+                            type="button"
+                            onClick={() => { void window.api.installUpdate() }}
+                            className="rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-light transition-all cursor-pointer shadow-2xs"
+                          >
+                            安装并重启
+                          </button>
+                        ) : updatePhase === 'downloading' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void window.api.cancelUpdate()
+                              setUpdateRuntime({ updatePhase: 'idle', updateProgress: null })
+                            }}
+                            className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs"
+                          >
+                            {updateProgress?.percent ? `下载中 ${Math.round(updateProgress.percent)}% · 取消` : '下载中… 取消'}
+                          </button>
+                        ) : hasAsset ? (
+                          <button
+                            type="button"
+                            onClick={handleStartDownload}
+                            className="rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-light transition-all cursor-pointer shadow-2xs"
+                          >
+                            {updatePhase === 'failed' ? '重试下载' : '下载更新'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => { if (updateInfo?.releaseUrl) void window.api.openExternal(updateInfo.releaseUrl) }}
+                            className="rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-light transition-all cursor-pointer shadow-2xs"
+                          >
+                            前往发布页
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleManualCheckUpdate()}
+                          disabled={updateChecking}
+                          className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {updateChecking ? '正在检查…' : '检查更新'}
+                        </button>
+                      )}
                     </div>
                   </div>
 

@@ -1,10 +1,13 @@
 import type { ScheduleEvent } from '@shared/types'
+import { isWeekInZcd, parseWeekNumber } from '@shared/schedule-zcd'
 import type {
   TimeSlotDef,
   SlotRangeInfo,
   PlacedEvent,
   DayEventCluster
 } from './schedule-types'
+
+export { isWeekInZcd, parseWeekNumber }
 
 export const SJTU_TIME_SLOTS: TimeSlotDef[] = [
   {
@@ -248,50 +251,7 @@ export function clusterDayEvents(events: PlacedEvent[]): DayEventCluster[] {
   return clusters
 }
 
-/** 判定给定教学周是否落在周次描述字符串中（如 "1-16周", "1-15周(单)", "2-16周(双)", "第12周"） */
-export function isWeekInZcd(weekNum: number, zcd: string): boolean {
-  if (!zcd) return true
-  const parts = zcd.split(',')
-  for (const rawPart of parts) {
-    const part = rawPart.trim()
-    if (!part) continue
-
-    if (part.includes('(单)')) {
-      const m = part.match(/(\d+)-(\d+)/)
-      if (m) {
-        const start = parseInt(m[1], 10)
-        const end = parseInt(m[2], 10)
-        if (weekNum >= start && weekNum <= end && weekNum % 2 === 1) return true
-      }
-      continue
-    }
-
-    if (part.includes('(双)')) {
-      const m = part.match(/(\d+)-(\d+)/)
-      if (m) {
-        const start = parseInt(m[1], 10)
-        const end = parseInt(m[2], 10)
-        if (weekNum >= start && weekNum <= end && weekNum % 2 === 0) return true
-      }
-      continue
-    }
-
-    const rangeMatch = part.match(/(\d+)-(\d+)/)
-    if (rangeMatch) {
-      const start = parseInt(rangeMatch[1], 10)
-      const end = parseInt(rangeMatch[2], 10)
-      if (weekNum >= start && weekNum <= end) return true
-      continue
-    }
-
-    const singleMatch = part.match(/(?:第)?(\d+)周?/)
-    if (singleMatch) {
-      const w = parseInt(singleMatch[1], 10)
-      if (weekNum === w) return true
-    }
-  }
-  return false
-}
+// 周次匹配与解析统一复用 @shared/schedule-zcd 导出
 
 /** 获取作业 4 态个人提交状态信息（标签文字、徽标样式与卡片样式） */
 export function getAssignmentStatusInfo(
@@ -310,7 +270,7 @@ export function getAssignmentStatusInfo(
         label: `✓ 已评分${score != null ? ` ${score}分` : ''}`,
         badgeClass: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/25',
         cardBorderClass: 'border-blue-500/25 dark:border-blue-500/30',
-        cardBgClass: 'bg-blue-500/5 dark:bg-[#142332]',
+        cardBgClass: 'bg-blue-500/8 dark:bg-blue-500/12',
         cardTextClass: 'text-blue-800 dark:text-blue-300'
       }
     case 'submitted':
@@ -318,7 +278,7 @@ export function getAssignmentStatusInfo(
         label: '✓ 已提交',
         badgeClass: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25',
         cardBorderClass: 'border-emerald-500/25 dark:border-emerald-500/25',
-        cardBgClass: 'bg-emerald-500/5 dark:bg-[#1a2920]',
+        cardBgClass: 'bg-emerald-500/8 dark:bg-emerald-500/12',
         cardTextClass: 'text-emerald-700 dark:text-emerald-400'
       }
     case 'missing':
@@ -326,7 +286,7 @@ export function getAssignmentStatusInfo(
         label: '✕ 已逾期',
         badgeClass: 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/25',
         cardBorderClass: 'border-rose-500/25 dark:border-rose-500/25',
-        cardBgClass: 'bg-rose-500/10 dark:bg-[#2b1b1b]',
+        cardBgClass: 'bg-rose-500/10 dark:bg-rose-500/14',
         cardTextClass: 'text-rose-700 dark:text-rose-400'
       }
     case 'unsubmitted':
@@ -335,40 +295,13 @@ export function getAssignmentStatusInfo(
         label: '⏳ 待提交',
         badgeClass: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/25',
         cardBorderClass: 'border-amber-500/25 dark:border-amber-500/25',
-        cardBgClass: 'bg-amber-500/10 dark:bg-[#2b241b]',
+        cardBgClass: 'bg-amber-500/10 dark:bg-amber-500/14',
         cardTextClass: 'text-amber-700 dark:text-amber-400'
       }
   }
 }
 
-/** 辅助从周次文本或英文解析阿拉伯数字周次 (如 "第五周", "Week 5" -> 5) */
-export function parseWeekNumber(weekStr: string, weekEn?: string): number | null {
-  if (weekEn) {
-    const m = weekEn.match(/\d+/)
-    if (m) return parseInt(m[0], 10)
-  }
-  const digitMatch = weekStr.match(/\d+/)
-  if (digitMatch) return parseInt(digitMatch[0], 10)
-
-  // 先提取 "第X周" 中的中文字符
-  const chMatch = weekStr.match(/第([一二三四五六七八九十]+)周/)
-  const token = chMatch ? chMatch[1] : weekStr
-
-  // 按照字符串长度倒序排列，确保 "十六" 优先于 "六" 和 "十" 匹配
-  const chMap: Record<string, number> = {
-    二十: 20, 十九: 19, 十八: 18, 十七: 17, 十六: 16, 十五: 15, 十四: 14, 十三: 13, 十二: 12, 十一: 11,
-    十: 10, 九: 9, 八: 8, 七: 7, 六: 6, 五: 5, 四: 4, 三: 3, 二: 2, 一: 1
-  }
-
-  if (token && chMap[token]) {
-    return chMap[token]
-  }
-
-  for (const [ch, num] of Object.entries(chMap)) {
-    if (weekStr.includes(`第${ch}周`) || weekStr.includes(ch)) return num
-  }
-  return null
-}
+// parseWeekNumber 由 @shared/schedule-zcd 统一提供并已在文件顶部重导出
 
 /** 将周次数组聚合格式化为交大标准周次描述 (如 [1..16] -> "1-16周", [1,3,5..] -> "1-15周(单)") */
 export function formatWeeksRange(rawWeeks: number[]): string {

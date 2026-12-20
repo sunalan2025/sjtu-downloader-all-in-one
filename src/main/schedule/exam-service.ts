@@ -18,18 +18,23 @@ import {
 
 let _cachedExamEvents: ScheduleEvent[] | null = null
 let _cachedExamEventsTime = 0
+let _cachedExamKey = ''
+let _examCacheEpoch = 0
 let _fetchExamEventsPromise: Promise<ScheduleEvent[]> | null = null
 
-/** 清除考试日程内存缓存 */
+/** 清除考试日程内存缓存（递增 epoch 防止已失效的在途请求写回陈旧数据，P2-14） */
 export function invalidateExamEventsCache(): void {
+  _examCacheEpoch++
   _cachedExamEvents = null
   _cachedExamEventsTime = 0
+  _cachedExamKey = ''
   _fetchExamEventsPromise = null
 }
 
-/** 为考试事件标注与其时段重叠的日常排课，保证学生在排考期间知晓停上/冲突课程 */
+/** 为考试事件标注与其时段重叠的日常排课，每次重算先清旧标记防止残留（P2-14） */
 export function tagExamCourseConflicts(examEvents: ScheduleEvent[], courseEvents: ScheduleEvent[]): void {
   for (const exam of examEvents) {
+    exam.conflictCourseTitle = undefined
     if (!exam.startTime || !exam.endTime) continue
     const examStart = new Date(exam.startTime.replace(/-/g, '/')).getTime()
     const examEnd = new Date(exam.endTime.replace(/-/g, '/')).getTime()
@@ -58,23 +63,32 @@ export async function fetchExamEvents(
   force = false
 ): Promise<ScheduleEvent[]> {
   const now = Date.now()
-  if (!force && _cachedExamEvents && now - _cachedExamEventsTime < 5 * 60 * 1000) {
-    return _cachedExamEvents
+  const reqKey = `${year || ''}|${semester || ''}`
+  if (!force && _cachedExamEvents && _cachedExamKey === reqKey && now - _cachedExamEventsTime < 5 * 60 * 1000) {
+    return _cachedExamEvents.map(e => ({ ...e }))
   }
-  if (_fetchExamEventsPromise) return _fetchExamEventsPromise
+  if (_fetchExamEventsPromise && _cachedExamKey === reqKey) return _fetchExamEventsPromise
 
-  _fetchExamEventsPromise = (async () => {
+  const epoch = _examCacheEpoch
+  _cachedExamKey = reqKey
+  let job: Promise<ScheduleEvent[]> | null = null
+  job = (async () => {
     try {
       const res = await doFetchExamEvents(ses, year, semester)
-      _cachedExamEvents = res
-      _cachedExamEventsTime = Date.now()
-      return res
+      if (epoch === _examCacheEpoch) {
+        _cachedExamEvents = res
+        _cachedExamEventsTime = Date.now()
+      }
+      return res.map(e => ({ ...e }))
     } finally {
-      _fetchExamEventsPromise = null
+      if (_fetchExamEventsPromise === job) {
+        _fetchExamEventsPromise = null
+      }
     }
   })()
+  _fetchExamEventsPromise = job
 
-  return _fetchExamEventsPromise
+  return job
 }
 
 async function doFetchExamEvents(
@@ -108,7 +122,7 @@ async function doFetchExamEvents(
         const now = new Date()
         const y = now.getFullYear()
         const m = now.getMonth() + 1
-        if (m >= 2 && m <= 7) {
+        if (m >= 2 && m <= 6) {
           targetYear = `${y - 1}-${y}`
           targetSem = '2'
         } else if (m >= 7 && m <= 8) {
@@ -154,7 +168,7 @@ async function doFetchExamEvents(
       const m = now.getMonth() + 1
       let xnm = String(y)
       let xqm = '3'
-      if (m >= 2 && m <= 7) {
+      if (m >= 2 && m <= 6) {
         xnm = String(y - 1)
         xqm = '12'
       } else if (m >= 7 && m <= 8) {

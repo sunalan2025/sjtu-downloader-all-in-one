@@ -1,6 +1,14 @@
 import { useAppStore, type Theme, type WindowCloseAction, type ExitWhenDownloadingPolicy } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
+import { DropdownSelect, type DropdownOption } from '../../../components/widgets'
 import { applyTheme } from '../../../components/TitleBar'
+
+const DDL_REMINDER_OPTIONS: DropdownOption<number>[] = [
+  { value: 2, label: '提前 2 小时' },
+  { value: 12, label: '提前 12 小时' },
+  { value: 24, label: '提前 24 小时' },
+  { value: 48, label: '提前 48 小时' }
+]
 
 export function GeneralSection() {
   const theme = useAppStore(s => s.theme)
@@ -11,6 +19,10 @@ export function GeneralSection() {
   const setWindowCloseAction = useAppStore(s => s.setWindowCloseAction)
   const exitWhenDownloading = useAppStore(s => s.exitWhenDownloading)
   const setExitWhenDownloading = useAppStore(s => s.setExitWhenDownloading)
+  const ddlReminderEnabled = useAppStore(s => s.ddlReminderEnabled)
+  const setDdlReminderEnabled = useAppStore(s => s.setDdlReminderEnabled)
+  const ddlReminderHoursBefore = useAppStore(s => s.ddlReminderHoursBefore)
+  const setDdlReminderHoursBefore = useAppStore(s => s.setDdlReminderHoursBefore)
 
   const onSelectTheme = (t: Theme): void => {
     setTheme(t)
@@ -102,6 +114,35 @@ export function GeneralSection() {
                           { key: 'pause_quit', label: '退出时自动取消任务' }
                         ]}
                       />
+                    </div>
+                  </div>
+
+                  {/* 行 6：作业与考试临期桌面提醒 */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5">
+                    <div className="space-y-1 max-w-sm">
+                      <div className="text-sm font-medium text-text-1">临期桌面提醒</div>
+                      <div className="text-xs text-text-3 leading-relaxed">
+                        Canvas 作业截止、考试安排或个人待办临近时发送系统通知。
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <Segmented
+                        size="md"
+                        value={ddlReminderEnabled ? 'on' : 'off'}
+                        onChange={(v) => setDdlReminderEnabled(v === 'on')}
+                        options={[
+                          { key: 'on', label: '开启提醒' },
+                          { key: 'off', label: '关闭' }
+                        ]}
+                      />
+                      {ddlReminderEnabled && (
+                        <DropdownSelect
+                          value={ddlReminderHoursBefore}
+                          options={DDL_REMINDER_OPTIONS}
+                          onChange={(val) => setDdlReminderHoursBefore(val)}
+                          className="min-w-[116px]"
+                        />
+                      )}
                     </div>
                   </div>
                 </div>

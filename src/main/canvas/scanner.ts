@@ -228,6 +228,8 @@ export async function scanCourse(
       }
     }
 
+    const partialWarnings: string[] = warning ? [warning] : []
+
     if (folderMapRes.status === 'fulfilled') {
       folderMap = folderMapRes.value
     } else {
@@ -235,6 +237,7 @@ export async function scanCourse(
         folderMap = new Map<number, string>()
       } else {
         console.warn(`[canvas] 课程 ${courseId} fetchFolderMap 失败:`, folderMapRes.reason)
+        partialWarnings.push('目录结构获取失败')
         folderMap = new Map<number, string>()
       }
     }
@@ -244,6 +247,7 @@ export async function scanCourse(
       modules = modulesRes.value
     } else {
       console.warn(`[canvas] 课程 ${courseId} fetchCourseModules 失败:`, modulesRes.reason)
+      partialWarnings.push('模块列表获取失败')
       modules = []
     }
 
@@ -252,6 +256,7 @@ export async function scanCourse(
       syllabusHtml = syllabusRes.value
     } else {
       console.warn(`[canvas] 课程 ${courseId} fetchSyllabusBody 失败:`, syllabusRes.reason)
+      partialWarnings.push('课程大纲获取失败')
       syllabusHtml = ''
     }
 
@@ -260,8 +265,11 @@ export async function scanCourse(
       assignments = assignmentsRes.value
     } else {
       console.warn(`[canvas] 课程 ${courseId} fetchCourseAssignments 失败:`, assignmentsRes.reason)
+      partialWarnings.push('课程作业获取失败')
       assignments = []
     }
+
+    const finalWarning = partialWarnings.length > 0 ? partialWarnings.join('；') : undefined
 
     const knownFileIds = new Set(files.filter(f => f.url).map(f => f.fileId))
     const moduleFileIds: number[] = []
@@ -290,7 +298,7 @@ export async function scanCourse(
       moduleFiles,
       syllabusFiles,
       assignments,
-      warning
+      warning: finalWarning
     }
   } catch (err) {
     return {

@@ -1,9 +1,10 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import {pathToFileURL} from 'node:url'
+import {fileURLToPath,pathToFileURL} from 'node:url'
 import {channelForRelease,newerVersion,normalizeRelease} from '../src/utils/release-model.mjs'
 
 const defaultTarget=new URL('../src/data/release-metadata.json',import.meta.url)
+const defaultPublicTarget=new URL('../public/release-metadata.json',import.meta.url)
 const repository='https://api.github.com/repos/sunalan2025/sjtu-downloader-all-in-one'
 
 function buildHeaders(){
@@ -19,20 +20,28 @@ async function defaultRequest(url,json=true){
 
 /**
  * Sync desktop and android release metadata from GitHub Releases.
- * @param {{target?: string | URL, request?: (url: string, json?: boolean) => Promise<any>, strict?: boolean}} [options]
+ * @param {{target?: string | URL, publicTarget?: string | URL | null, request?: (url: string, json?: boolean) => Promise<any>, strict?: boolean}} [options]
  */
 export async function syncReleaseMetadata({
   target=defaultTarget,
+  publicTarget=target===defaultTarget?defaultPublicTarget:null,
   request=defaultRequest,
   strict=process.argv.includes('--strict')||process.env.CI==='true'||process.env.STRICT_RELEASE_SYNC==='1'
 }={}){
   const existing=JSON.parse(await fs.readFile(target,'utf8'))
+  const writePublic=async data=>{
+    if(!publicTarget)return
+    const fsPath=publicTarget instanceof URL?fileURLToPath(publicTarget):path.resolve(publicTarget)
+    await fs.mkdir(path.dirname(fsPath),{recursive:true})
+    await fs.writeFile(fsPath,JSON.stringify(data,null,2)+'\n')
+  }
   let releases
   try{
     releases=await request(repository+'/releases?per_page=100')
   }catch(error){
     if(strict)throw new Error(`Failed to fetch release list in strict mode: ${error.message}`)
     console.warn(`[release] Offline: keeping checked-in platform metadata (${error.message})`)
+    await writePublic(existing)
     return existing
   }
   for(const channel of ['desktop','android']){
@@ -52,6 +61,7 @@ export async function syncReleaseMetadata({
     }
   }
   await fs.writeFile(target,JSON.stringify(existing,null,2)+'\n')
+  await writePublic(existing)
   return existing
 }
 

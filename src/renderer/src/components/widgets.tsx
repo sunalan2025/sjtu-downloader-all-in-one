@@ -580,7 +580,7 @@ export function DropdownSelect<T extends string | number = string>({
             align === 'right' ? 'right-0' : 'left-0'
           } top-[calc(100%+6px)] z-50 ${
             fullWidth ? 'w-full min-w-full' : 'min-w-full w-max max-w-[340px]'
-          } max-h-72 overflow-y-auto rounded-2xl border border-black/[0.08] dark:border-bd-strong bg-surface-1 dark:bg-[#1e1e22] p-1.5 shadow-2xl ${menuClassName}`}
+          } max-h-72 overflow-y-auto rounded-2xl border border-bd dark:border-bd-strong bg-surface-1 p-1.5 shadow-2xl ${menuClassName}`}
         >
           {groups && groups.length > 0 ? (
             groups.map((group, gIdx) => (

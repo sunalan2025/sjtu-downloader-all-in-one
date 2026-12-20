@@ -93,7 +93,6 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
   const storeLocalDestRoot = useAppStore(s => s.localDestRoot)
   const storeProgress = useAppStore(s => s.progress)
   const storeCloudLinkedIds = useAppStore(s => s.cloudLinkedIds)
-  const storeDownloadMode = useAppStore(s => s.downloadMode)
   const storeCanvasCourses = useAppStore(s => s.canvasCourses)
   const storeGlobalSearchQuery = useAppStore(s => s.globalSearchQuery)
 
@@ -103,7 +102,6 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
   const localDestRoot = snapshot?.localDestRoot ?? storeLocalDestRoot
   const progress = snapshot?.progress ?? storeProgress
   const cloudLinkedIds = snapshot?.cloudLinkedIds ?? storeCloudLinkedIds
-  const downloadMode = snapshot?.downloadMode ?? storeDownloadMode
   const canvasCourses = snapshot?.canvasCourses ?? storeCanvasCourses
   const searchQuery = isActiveView ? (snapshot?.globalSearchQuery ?? storeGlobalSearchQuery ?? '').trim().toLowerCase() : ''
 
@@ -210,7 +208,8 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
 
     for (const [id, local] of Object.entries(progress)) {
       if (id.endsWith('_cloud') || id.includes('_scan_')) continue
-      const cloudId = downloadMode === 'both' ? cloudLinkedIds[id] : undefined
+      // 只要存在已链接的 _cloud 镜像（且由 pruneSettledLinks 维护），即按双端聚合，不因设置页中途切换模式而丢失云端上传进度
+      const cloudId = cloudLinkedIds[id]
       const cloud = cloudId ? progress[cloudId] : undefined
       const aggregate = aggregateTaskState(local, cloud)
       const st = aggregate.state
@@ -242,7 +241,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
     }
 
     return { activeEntries, failedEntries, finishedEntries }
-  }, [progress, cloudLinkedIds, downloadMode])
+  }, [progress, cloudLinkedIds])
 
   const activeTasks = bucketedTasks.activeEntries
 

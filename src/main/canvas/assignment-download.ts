@@ -11,7 +11,8 @@
  * 4. 支持 Local、CloudPan 直传及 Both 模式。
  */
 import type Electron from 'electron'
-import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { writeFile as writeFileAsync } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as cheerio from 'cheerio'
@@ -199,27 +200,47 @@ export function extractTeacherAttachmentsFromHtml(html?: string): CanvasAssignme
   }
 }
 
-/** 获取单门课程的全部作业列表（包含题目描述、附件、学生本人提交、打分与评语） */
+/** 解析 Canvas HTTP Link 响应头中的下一页链接 */
+function parseCanvasNextLink(linkHeader: string | null): string | null {
+  if (!linkHeader) return null
+  for (const part of linkHeader.split(',')) {
+    const m = part.match(/<([^>]+)>\s*;\s*rel="next"/i)
+    if (m?.[1]) return m[1]
+  }
+  return null
+}
+
+/** 获取单门课程的全部作业列表（支持 Link 分页，包含题目描述、附件、学生本人提交、打分与评语） */
 export async function fetchCourseAssignments(
   ses: Electron.Session,
   courseId: number
 ): Promise<CanvasAssignmentItem[]> {
   try {
-    const url = `${CANVAS_BASE_URL}/api/v1/courses/${courseId}/assignments?include[]=submission&include[]=submission_comments&include[]=attachments&per_page=100`
-    const resp = await safeFetch(ses, url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Referer: `${CANVAS_BASE_URL}/`
+    const items: Array<Record<string, unknown>> = []
+    let nextUrl: string | null =
+      `${CANVAS_BASE_URL}/api/v1/courses/${courseId}/assignments?include[]=submission&include[]=submission_comments&include[]=attachments&per_page=100`
+    let pageCount = 0
+    while (nextUrl && pageCount < 20) {
+      pageCount++
+      const resp = await safeFetch(ses, nextUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Referer: `${CANVAS_BASE_URL}/`
+        }
+      })
+
+      if (!resp.ok) {
+        throw new Error(`获取课程作业列表失败: HTTP ${resp.status}`)
       }
-    })
 
-    if (!resp.ok) {
-      throw new Error(`获取课程作业列表失败: HTTP ${resp.status}`)
+      const pageItems = (await resp.json()) as Array<Record<string, unknown>>
+      if (Array.isArray(pageItems)) {
+        items.push(...pageItems)
+      }
+      nextUrl = typeof resp.headers?.get === 'function' ? parseCanvasNextLink(resp.headers.get('link')) : null
     }
-
-    const items = (await resp.json()) as Array<Record<string, unknown>>
-    if (!Array.isArray(items)) return []
+    if (items.length === 0) return []
 
     const mapped: CanvasAssignmentItem[] = items.map(raw => {
       const sub = (raw.submission || {}) as Record<string, unknown>
@@ -309,7 +330,9 @@ export async function fetchCourseAssignments(
   }
 }
 
-/** 通过 ses.fetch 下载单个文件到本地 */
+/** 通过 ses.fetch 流式下载单个附件到本地临时文件再原子转正（防内存峰值与阻塞主进程，P2-12） */
+const MAX_ASSIGNMENT_ATTACHMENT_BYTES = 512 * 1024 * 1024 // 512MB 硬上限
+
 async function downloadSingleFile(
   ses: Electron.Session,
   url: string,
@@ -320,20 +343,59 @@ async function downloadSingleFile(
     return true // 已存在跳过
   }
   const MAX_ATTEMPTS = 3
+  const partPath = `${destPath}.part`
   let lastErr: unknown
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 30_000)
+    const timer = setTimeout(() => controller.abort(), 60_000)
     try {
       const resp = await ses.fetch(url, { signal: controller.signal })
       if (!resp.ok) {
         throw new Error(`下载文件失败: HTTP ${resp.status}`)
       }
-      const arrayBuffer = await resp.arrayBuffer()
-      writeFileSync(destPath, Buffer.from(arrayBuffer))
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader()
+        const ws = createWriteStream(partPath)
+        let written = 0
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value || value.byteLength === 0) continue
+            written += value.byteLength
+            if (written > MAX_ASSIGNMENT_ATTACHMENT_BYTES) {
+              controller.abort()
+              throw new Error('附件大小超过安全上限（512MB）')
+            }
+            const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+            if (!ws.write(chunk)) {
+              await new Promise<void>((resolve, reject) => {
+                ws.once('drain', resolve)
+                ws.once('error', reject)
+              })
+            }
+          }
+          await new Promise<void>((resolve, reject) => {
+            ws.end((err?: Error | null) => (err ? reject(err) : resolve()))
+          })
+        } catch (streamErr) {
+          try { ws.destroy() } catch { /* ignore */ }
+          try { unlinkSync(partPath) } catch { /* ignore */ }
+          throw streamErr
+        }
+        renameSync(partPath, destPath)
+      } else {
+        const arrayBuffer = await resp.arrayBuffer()
+        if (arrayBuffer.byteLength > MAX_ASSIGNMENT_ATTACHMENT_BYTES) {
+          throw new Error('附件大小超过安全上限（512MB）')
+        }
+        await writeFileAsync(partPath, Buffer.from(arrayBuffer))
+        renameSync(partPath, destPath)
+      }
       return false
     } catch (err) {
       lastErr = err
+      try { unlinkSync(partPath) } catch { /* ignore */ }
       if (attempt < MAX_ATTEMPTS) {
         const msg = err instanceof Error ? err.message : ''
         if (/HTTP 4\d\d/.test(msg) && !/HTTP 429|HTTP 408/.test(msg)) break
@@ -487,22 +549,21 @@ export async function downloadAssignmentArchive(
       }
     }
 
-    // 仅云盘转存模式下清理本地临时目录
+    // 仅云盘转存模式下：仅全部成功时清理临时目录；上传失败保留临时目录以便重试/取证（P2-02）
     const cloudOnly = !destRoot && !!cloudUserToken
-    if (cloudOnly && existsSync(outDir)) {
-      try {
-        const { rmSync } = await import('node:fs')
-        rmSync(base, { recursive: true, force: true })
-      } catch {}
-    }
-
     if (failures.length > 0) {
       return {
         ok: false,
-        path: cloudOnly ? undefined : outDir,
+        path: existsSync(outDir) ? outDir : undefined,
         cloudPath,
         error: failures.slice(0, 3).join('；') + (failures.length > 3 ? `（共 ${failures.length} 项失败）` : '')
       }
+    }
+
+    if (cloudOnly && existsSync(base)) {
+      try {
+        rmSync(base, { recursive: true, force: true })
+      } catch { /* ignore */ }
     }
 
     return { ok: true, path: cloudOnly ? undefined : outDir, cloudPath }

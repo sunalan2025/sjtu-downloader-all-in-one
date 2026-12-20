@@ -474,7 +474,7 @@ export function WeekScheduleView({
                           onClick={() => handleOpenCourseModal(item.title)}
                           onMouseEnter={e => handleCardMouseEnter(item, e)}
                           onMouseLeave={handleCardMouseLeave}
-                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-rose-500/40 dark:border-rose-500/50 bg-rose-500/10 dark:bg-[#2b181c] p-2 text-2xs hover:border-rose-500 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
+                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-rose-500/40 dark:border-rose-500/50 bg-rose-500/12 p-2 text-2xs hover:border-rose-500 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
                           title="点击查看考试与课程详情"
                         >
                           <div className="absolute left-0 top-1.5 bottom-1.5 w-1.5 rounded-r bg-rose-500 animate-pulse shadow-sm" />
@@ -526,7 +526,7 @@ export function WeekScheduleView({
                           onClick={() => handleOpenCourseModal(item.title)}
                           onMouseEnter={e => handleCardMouseEnter(item, e)}
                           onMouseLeave={handleCardMouseLeave}
-                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-purple-500/20 dark:border-purple-500/25 bg-purple-500/5 dark:bg-[#231e2b] p-2 text-2xs hover:border-purple-500/40 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
+                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-purple-500/20 dark:border-purple-500/25 bg-purple-500/8 p-2 text-2xs hover:border-purple-500/40 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
                           title="点击查看详情"
                         >
                           <div className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r bg-purple-500" />
@@ -562,7 +562,7 @@ export function WeekScheduleView({
                           onClick={() => handleOpenCourseModal(item.title)}
                           onMouseEnter={e => handleCardMouseEnter(item, e)}
                           onMouseLeave={handleCardMouseLeave}
-                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-teal-500/30 dark:border-teal-500/35 bg-surface-1 dark:bg-[#182622] p-2.5 text-2xs hover:border-teal-500/60 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
+                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-teal-500/30 dark:border-teal-500/35 bg-surface-1 dark:bg-teal-500/8 p-2.5 text-2xs hover:border-teal-500/60 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
                           title="点击查看课程全学期课表明细与教学信息"
                         >
                           <div className="absolute left-0 top-1.5 bottom-1.5 w-1.5 rounded-r bg-teal-500 shadow-sm" />
@@ -625,7 +625,7 @@ export function WeekScheduleView({
                           onClick={() => handleOpenCourseModal(item.title)}
                           onMouseEnter={e => handleCardMouseEnter(item, e)}
                           onMouseLeave={handleCardMouseLeave}
-                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-sky-500/30 dark:border-sky-500/35 bg-surface-1 dark:bg-[#1a232b] p-2.5 text-2xs hover:border-sky-500/60 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
+                          className={`group relative h-full flex flex-col justify-between rounded-xl border border-sky-500/30 dark:border-sky-500/35 bg-surface-1 dark:bg-sky-500/8 p-2.5 text-2xs hover:border-sky-500/60 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
                           title="点击查看课程全学期课表明细与教学信息"
                         >
                           <div className="absolute left-0 top-1.5 bottom-1.5 w-1.5 rounded-r bg-sky-500 shadow-sm" />
@@ -671,7 +671,7 @@ export function WeekScheduleView({
                         onClick={() => handleOpenCourseModal(item.title)}
                         onMouseEnter={e => handleCardMouseEnter(item, e)}
                         onMouseLeave={handleCardMouseLeave}
-                        className={`group relative h-full flex flex-col justify-between rounded-xl border border-bd bg-surface-1 dark:bg-[#232326] p-2 text-2xs hover:border-accent dark:hover:border-accent/60 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
+                        className={`group relative h-full flex flex-col justify-between rounded-xl border border-bd bg-surface-1 dark:bg-surface-2 p-2 text-2xs hover:border-accent dark:hover:border-accent/60 hover:shadow-2xs transition-all overflow-hidden flex-1 min-w-0 cursor-pointer ${dimClass}`}
                         title="点击查看课程全学期课表明细与教学信息"
                       >
                         <div className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r bg-accent" />

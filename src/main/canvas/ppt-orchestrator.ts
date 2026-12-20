@@ -111,7 +111,7 @@ export async function runPptLecture(
     }
     return { ok: true, path: baseOpts.destRoot ? result.path : undefined, cloudPath }
   } catch (err) {
-    if (err instanceof Error && err.name === 'FileExistsError') {
+    if (err instanceof Error && err.name === 'FileExistsError' && (cloudOpts.conflictStrategy ?? 'skip') === 'skip') {
       if (!baseOpts.destRoot) {
         try { unlinkSync(result.path) } catch { /* ignore */ }
       }

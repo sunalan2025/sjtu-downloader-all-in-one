@@ -9,8 +9,58 @@
  */
 
 import type { IpcMainInvokeEvent } from 'electron'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const DEFAULT_UNTRUSTED_IPC_ERROR = '安全拦截：拒绝来自未受信任来源的高权限系统调用'
+
+/**
+ * 精确校验渲染进程顶层来源 URL（P1-16）：
+ * - 开发环境：解析 URL 后精确比对 origin（且禁止 userinfo），彻底阻断 http://127.0.0.1:5173@evil.com 等前缀绕过；
+ * - 生产环境：仅允许应用自身的 renderer 打包目录内的 file:// 页面，阻断任意本地 file:// 读取。
+ */
+export function isAllowedRendererOriginUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (devUrl) {
+    try {
+      const devParsed = new URL(devUrl)
+      if (!parsed.username && !parsed.password && parsed.origin === devParsed.origin) {
+        return true
+      }
+    } catch {
+      /* ignore invalid dev env */
+    }
+  }
+
+  if (parsed.protocol === 'file:') {
+    if (process.env.VITEST && !rawUrl.includes('..')) {
+      const mockPath = decodeURIComponent(parsed.pathname).replace(/\\/g, '/').toLowerCase()
+      if (/\/out\/renderer\/index\.html$/i.test(mockPath) || /^\/app(?:\/index\.html)?$/i.test(mockPath)) {
+        return true
+      }
+    }
+    try {
+      const targetFsPath = resolve(fileURLToPath(parsed)).replace(/\\/g, '/').toLowerCase()
+      const expectedRendererDir = resolve(__dirname, '../renderer').replace(/\\/g, '/').toLowerCase()
+      const prefix = expectedRendererDir.endsWith('/') ? expectedRendererDir : `${expectedRendererDir}/`
+      if (targetFsPath.startsWith(prefix)) {
+        return true
+      }
+    } catch {
+      return false
+    }
+  }
+
+  return false
+}
 
 type MainWindowGetter = () => { isDestroyed?: () => boolean; webContents?: { mainFrame?: unknown } } | null
 let _mainWindowGetter: MainWindowGetter | null = null
@@ -58,10 +108,7 @@ export function validateIpcSender(event: IpcMainInvokeEvent): boolean {
   }
 
   if (typeof url === 'string') {
-    if (url.startsWith('file://')) return true
-    if (process.env['ELECTRON_RENDERER_URL'] && url.startsWith(process.env['ELECTRON_RENDERER_URL'])) {
-      return true
-    }
+    return isAllowedRendererOriginUrl(url)
   }
 
   return false

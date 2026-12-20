@@ -229,6 +229,35 @@ async function runQoderAuthorizationFlow(
     closedByUser = true
   })
 
+  // [P2-18 安全加固] Qoder 授权窗共享 sjtuSession，严格限定导航域与弹窗拦截
+  const isAllowedQoderAuthNav = (rawUrl: string): boolean => {
+    try {
+      const u = new URL(rawUrl)
+      if (u.protocol !== 'https:') return false
+      const h = u.hostname.toLowerCase()
+      return (
+        h === 'qoder.cn' ||
+        h.endsWith('.qoder.cn') ||
+        h === 'qoder.com' ||
+        h.endsWith('.qoder.com') ||
+        h === 'sjtu.edu.cn' ||
+        h.endsWith('.sjtu.edu.cn') ||
+        h.endsWith('.aliyun.com') ||
+        h.endsWith('.alicdn.com') ||
+        h.endsWith('.alibabacloud.com')
+      )
+    } catch {
+      return false
+    }
+  }
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (event, navUrl) => {
+    if (!isAllowedQoderAuthNav(navUrl)) {
+      event.preventDefault()
+      console.warn('[qoder-auth] 拦截未授权导航目标:', navUrl)
+    }
+  })
+
   const revealForManual = (reason: string): boolean => {
     if (silentOnly) {
       console.log('[qoder-auth] 后台静默授权需人工交互，已安全退让:', reason)
@@ -268,13 +297,21 @@ async function runQoderAuthorizationFlow(
       }
 
       const currentUrl = win.webContents.getURL()
+      let parsedCurrent: URL | null = null
+      try {
+        parsedCurrent = new URL(currentUrl)
+      } catch {
+        parsedCurrent = null
+      }
+      const currentHost = parsedCurrent?.hostname.toLowerCase() || ''
+      const currentPath = parsedCurrent?.pathname.toLowerCase() || ''
 
       // 1. 若落到 jAccount 登录/扫码或安全验证页：非静默模式弹窗由用户完成，静默模式直接退让
       if (
-        currentUrl.includes('jaccount.sjtu.edu.cn/jaccount/jalogin') ||
-        currentUrl.includes('/qrcode') ||
-        currentUrl.includes('sec.aliyun') ||
-        currentUrl.includes('captcha')
+        (currentHost === 'jaccount.sjtu.edu.cn' && currentPath.startsWith('/jaccount/jalogin')) ||
+        currentPath.includes('/qrcode') ||
+        currentHost.endsWith('.aliyun.com') ||
+        currentPath.includes('captcha')
       ) {
         if (!revealForManual('jAccount 登录或安全验证')) {
           return { ok: false, manualRequired: true, error: '需登录或安全验证，请在设置页点击「授权交大账号」' }
@@ -282,8 +319,12 @@ async function runQoderAuthorizationFlow(
         continue
       }
 
-      // 2. Qoder 登录页：温和节奏执行企业邮箱提交与 SSO 跳转
-      if (currentUrl.includes(`${QODER_SIGNIN_HOST}/users/sign-in`)) {
+      // 2. Qoder 登录页：精确校验主机与路径，避免宽松子串匹配（P2-18）
+      if (
+        parsedCurrent?.protocol === 'https:' &&
+        currentHost === QODER_SIGNIN_HOST &&
+        currentPath.startsWith('/users/sign-in')
+      ) {
         if (!signInEnteredAt) {
           signInEnteredAt = Date.now()
           continue // 首次进入先自然停留一个周期再操作

@@ -137,6 +137,21 @@ export function useScheduleSemesterGrid(
     }
 
     if (isCurrentMode) {
+      // 锁定当前活跃学期教学周（剔除假期与跨学期周次，杜绝春季预选课混入秋季学期）
+      const activeTitle =
+        weeks.find(w => {
+          if (w.title && (w.title.includes('假') || !w.startTime || !w.endTime)) return false
+          const todayMs = Date.now()
+          const s = new Date(w.startTime.replace(/-/g, '/')).getTime()
+          const e = new Date(w.endTime.replace(/-/g, '/')).getTime()
+          return todayMs >= s && todayMs <= e
+        })?.title ||
+        weeks.find(w => w.title && !w.title.includes('假'))?.title
+
+      const activeWeeks = weeks.filter(
+        w => !w.title?.includes('假') && (!activeTitle || !w.title || w.title === activeTitle)
+      )
+
       const courseMap = new Map<
         string,
         {
@@ -159,6 +174,15 @@ export function useScheduleSemesterGrid(
         if (!e.startTime) continue
         const dateStr = getEventDateStr(e.startTime)
         if (!dateStr) continue
+
+        let matchedWeek: ScheduleWeek | undefined
+        if (activeWeeks.length > 0) {
+          matchedWeek = activeWeeks.find(
+            w => dateStr >= w.startTime.slice(0, 10) && dateStr <= w.endTime.slice(0, 10)
+          )
+          // 若存在明确学期周次边界但本排课不属于本学期活跃周（如跨学期预选课），直接剔除
+          if (!matchedWeek) continue
+        }
 
         const d = new Date(e.startTime.replace(/-/g, '/'))
         const dayOfWeek = (d.getDay() + 6) % 7 // Monday = 0
@@ -184,9 +208,6 @@ export function useScheduleSemesterGrid(
 
         const entry = courseMap.get(key)!
 
-        const matchedWeek = weeks.find(
-          w => dateStr >= w.startTime.slice(0, 10) && dateStr <= w.endTime.slice(0, 10)
-        )
         if (matchedWeek) {
           const wNum = parseWeekNumber(matchedWeek.week, matchedWeek.weekEn)
           if (wNum !== null) entry.weekNums.add(wNum)

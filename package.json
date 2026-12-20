@@ -1,6 +1,6 @@
 {
   "name": "sjtu-course-downloader",
-  "version": "2.5.6",
+  "version": "2.5.7",
   "description": "上海交通大学 (SJTU) 课程下载器，批量下载旁听课程视频、Canvas 课件录播与好大学在线，支持交大云盘备份",
   "keywords": [
     "sjtu",
@@ -70,7 +70,7 @@
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.62.1",
-    "vite": "^7.0.0",
+    "vite": "^7.3.8",
     "vitest": "^4.1.12",
     "zustand": "^5.0.2"
   },

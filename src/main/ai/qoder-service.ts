@@ -1,7 +1,7 @@
 import { app } from 'electron'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { dirname, join } from 'node:path'
 import type {
@@ -53,10 +53,14 @@ interface QoderDataFile {
 interface QoderPrefsFile {
   enabled: boolean
   mcpEnabled?: boolean
+  managedApiKey?: string
+  managedAdminPassword?: string
   lastPatCreatedAtByAccount?: Record<string, number>
   quotaWarmupPatFingerprints?: string[]
   explicitlyLoggedOutByAccount?: Record<string, boolean>
 }
+
+type QoderBackendVersion = 'v1' | 'v2'
 
 let managedChild: ChildProcess | null = null
 let managedPort: number | null = null
@@ -73,6 +77,7 @@ let invalidPatFingerprint: string | null = null
 const failedWarmupUntilByFp = new Map<string, number>()
 let authoringFlagGetter: () => boolean = () => false
 const adminCookieByBase = new Map<string, string>()
+const backendVersionByBase = new Map<string, QoderBackendVersion>()
 
 export function setQoderAuthorizingGetter(getter: () => boolean): void {
   authoringFlagGetter = getter
@@ -114,30 +119,44 @@ export function isValidQoderPat(pat: string): boolean {
   return /^pt-[A-Za-z0-9_-]{12,}$/.test(trimmed)
 }
 
-/** 从 /v1/models 或 /admin/api/models 实时响应中提取去重后的模型清单（零硬编码） */
+/** 从 /v1/models 或 /admin/api/models（含 v1 models[] 与 v2 regions.{cn,global}.models[]）实时提取去重模型清单 */
 export function parseLiveQoderModels(payload: unknown): string[] {
   if (!payload || typeof payload !== 'object') return []
-  const obj = payload as { data?: unknown; models?: unknown }
-  const rawList = Array.isArray(obj.data)
-    ? obj.data
-    : Array.isArray(obj.models)
-      ? obj.models
-      : []
+  const obj = payload as {
+    data?: unknown
+    models?: unknown
+    regions?: Record<string, { models?: unknown } | undefined>
+  }
+
+  const candidateLists: unknown[][] = []
+  if (Array.isArray(obj.data)) candidateLists.push(obj.data)
+  if (Array.isArray(obj.models)) candidateLists.push(obj.models)
+  if (obj.regions && typeof obj.regions === 'object') {
+    for (const regionKey of ['cn', 'global', ...Object.keys(obj.regions)]) {
+      const reg = obj.regions[regionKey]
+      if (reg && Array.isArray(reg.models) && !candidateLists.includes(reg.models)) {
+        candidateLists.push(reg.models)
+      }
+    }
+  }
+
   const result: string[] = []
   const seen = new Set<string>()
-  for (const item of rawList) {
-    let id = ''
-    if (typeof item === 'string') {
-      id = item.trim()
-    } else if (item && typeof item === 'object') {
-      const rec = item as { id?: unknown; name?: unknown; model?: unknown }
-      if (typeof rec.id === 'string') id = rec.id.trim()
-      else if (typeof rec.model === 'string') id = rec.model.trim()
-      else if (typeof rec.name === 'string') id = rec.name.trim()
-    }
-    if (id && !seen.has(id.toLowerCase())) {
-      seen.add(id.toLowerCase())
-      result.push(id)
+  for (const list of candidateLists) {
+    for (const item of list) {
+      let id = ''
+      if (typeof item === 'string') {
+        id = item.trim()
+      } else if (item && typeof item === 'object') {
+        const rec = item as { id?: unknown; name?: unknown; model?: unknown }
+        if (typeof rec.id === 'string') id = rec.id.trim()
+        else if (typeof rec.model === 'string') id = rec.model.trim()
+        else if (typeof rec.name === 'string') id = rec.name.trim()
+      }
+      if (id && !seen.has(id.toLowerCase())) {
+        seen.add(id.toLowerCase())
+        result.push(id)
+      }
     }
   }
   return result
@@ -176,12 +195,104 @@ function roundQuota(n: number): number {
   return Math.round(n * 100) / 100
 }
 
-/** 解析 qoder2api /admin/api/stats 响应为前端统一的多额度池结构 */
+/** 解析 qoder2api /admin/api/stats (v1) 或 /admin/api/accounts (v2) 响应为统一多额度池结构 */
 export function parseQoderQuotaResponse(payload: unknown, nowMs = Date.now()): QoderQuotaSnapshot {
   if (!payload || typeof payload !== 'object') {
     return { ok: false, error: '配额响应格式无效' }
   }
   const data = payload as Record<string, unknown>
+
+  // v2 (/admin/api/accounts): { accounts: [...] }
+  if (Array.isArray(data.accounts)) {
+    const accounts = data.accounts.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+    const acc = accounts.find(a => !a.manual_disabled) || accounts[0]
+    if (!acc) {
+      return { ok: true, pendingSync: true, pools: [], nextResetAt: null, nextResetMmdd: null, nextResetLabel: null, nextResetDays: null }
+    }
+    const accReset = formatResetTimestamp(acc.next_reset_at_ms, nowMs)
+    const userTotal = Number(acc.user_total) || 0
+    const userRemaining = Math.max(Number(acc.user_remaining) || 0, 0)
+    const orgCapRaw = Number(acc.org_cap) || 0
+    const orgRemaining = Math.max(Number(acc.org_remaining) || 0, 0)
+    const orgAvailable = Boolean(acc.org_available) || orgRemaining > 0
+    const addonTotal = Number(acc.addon_total) || 0
+    const addonRemaining = Math.max(Number(acc.addon_remaining) || 0, 0)
+    const totalCap = Number(acc.total_cap) || 0
+    const totalRemaining = Number(acc.total_remaining) || 0
+    const checkedAt = Number(acc.checked_at) || 0
+    const lastProbeOk = Boolean(acc.last_probe_ok)
+    const planText =
+      (typeof acc.user_tag === 'string' && acc.user_tag.trim()) ||
+      (typeof acc.plan === 'string' && acc.plan.trim()) ||
+      ''
+    const orgName = typeof acc.org_name === 'string' && acc.org_name.trim() ? acc.org_name.trim() : null
+
+    const hasAnyPool =
+      userTotal > 0 ||
+      userRemaining > 0 ||
+      orgAvailable ||
+      orgCapRaw !== 0 ||
+      orgRemaining > 0 ||
+      addonTotal > 0 ||
+      addonRemaining > 0 ||
+      totalCap > 0 ||
+      totalRemaining > 0
+
+    if (!hasAnyPool && !checkedAt && !lastProbeOk) {
+      return {
+        ok: true,
+        pendingSync: true,
+        pools: [],
+        nextResetAt: accReset.iso,
+        nextResetMmdd: accReset.mmdd,
+        nextResetLabel: accReset.label,
+        nextResetDays: accReset.days
+      }
+    }
+
+    const syntheticAccount: Record<string, unknown> = {
+      tag: planText || undefined,
+      plan: typeof acc.plan === 'string' ? acc.plan : undefined,
+      org_name: orgName,
+      is_quota_exceeded: Boolean(acc.is_exceeded),
+      user_quota:
+        userTotal > 0 || userRemaining > 0
+          ? {
+              total: userTotal > 0 ? userTotal : userRemaining,
+              used: Math.max(userTotal - userRemaining, 0),
+              remaining: userRemaining,
+              unit: 'credits'
+            }
+          : undefined,
+      add_on_quota:
+        addonTotal > 0 || addonRemaining > 0
+          ? {
+              total: addonTotal > 0 ? addonTotal : addonRemaining,
+              used: Math.max(addonTotal - addonRemaining, 0),
+              remaining: addonRemaining,
+              unit: 'credits'
+            }
+          : undefined,
+      org_resource_package:
+        orgAvailable || orgCapRaw !== 0 || orgRemaining > 0
+          ? {
+              cap: orgCapRaw,
+              used: orgCapRaw > 0 ? Math.max(orgCapRaw - orgRemaining, 0) : 0,
+              remaining: orgRemaining,
+              available: orgAvailable,
+              unit: 'credits'
+            }
+          : undefined
+    }
+    return parseQoderQuotaResponse(
+      {
+        next_reset_ms: acc.next_reset_at_ms,
+        account: syntheticAccount
+      },
+      nowMs
+    )
+  }
+
   const reset = formatResetTimestamp(data.next_reset_ms, nowMs)
   const rawAccount = data.account
 
@@ -346,16 +457,21 @@ export function resolveQoderBinaryPath(): string | null {
   const fileName = process.platform === 'win32' ? 'qoder2api.exe' : 'qoder2api'
   const candidates: string[] = []
   try {
-    if (app?.isPackaged && process.resourcesPath) {
-      candidates.push(join(process.resourcesPath, 'qoder', fileName))
-    }
-    if (app && typeof app.getAppPath === 'function') {
-      candidates.push(join(app.getAppPath(), 'resources', 'qoder', process.platform, fileName))
+    if (app?.isPackaged) {
+      // [P2-18 安全加固] 打包态仅信任受保护的 resourcesPath，严禁回退到可写的 process.cwd()
+      if (process.resourcesPath) {
+        candidates.push(join(process.resourcesPath, 'qoder', fileName))
+      }
+    } else {
+      if (app && typeof app.getAppPath === 'function') {
+        candidates.push(join(app.getAppPath(), 'resources', 'qoder', process.platform, fileName))
+      }
+      candidates.push(join(process.cwd(), 'resources', 'qoder', process.platform, fileName))
     }
   } catch {
     /* ignore in unit tests */
+    candidates.push(join(process.cwd(), 'resources', 'qoder', process.platform, fileName))
   }
-  candidates.push(join(process.cwd(), 'resources', 'qoder', process.platform, fileName))
 
   for (const p of candidates) {
     if (existsSync(p)) {
@@ -393,6 +509,11 @@ function readQoderPrefs(): QoderPrefsFile {
     return {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
       mcpEnabled: parsed.mcpEnabled === true,
+      managedApiKey: typeof parsed.managedApiKey === 'string' && parsed.managedApiKey.trim() ? parsed.managedApiKey.trim() : undefined,
+      managedAdminPassword:
+        typeof parsed.managedAdminPassword === 'string' && parsed.managedAdminPassword.trim()
+          ? parsed.managedAdminPassword.trim()
+          : undefined,
       lastPatCreatedAtByAccount:
         parsed.lastPatCreatedAtByAccount && typeof parsed.lastPatCreatedAtByAccount === 'object'
           ? parsed.lastPatCreatedAtByAccount
@@ -480,21 +601,90 @@ export function recordQoderPatCreated(accountKey?: string, nowMs = Date.now()): 
   writeQoderPrefs(prefs)
 }
 
+function getQoderConfigPath(): string {
+  return join(getQoderDir(), 'config.json')
+}
+
+function getQoderDataBakPath(): string {
+  return join(getQoderDir(), 'data.json.bak')
+}
+
+function readDataFileSafe(filePath: string): QoderDataFile | null {
+  if (!existsSync(filePath)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
+    return parsed && typeof parsed === 'object' ? (parsed as QoderDataFile) : null
+  } catch {
+    return null
+  }
+}
+
+function extractInternalApiKey(data: QoderDataFile | null): string {
+  if (!data || !Array.isArray(data.api_keys)) return ''
+  const entry = data.api_keys.find(
+    k =>
+      k &&
+      typeof k.key === 'string' &&
+      k.key.trim() &&
+      (k.id === MANAGED_KEY_ID || k.note === 'SJTU Course Downloader local API key')
+  ) || data.api_keys.find(k => k && typeof k.key === 'string' && k.key.trim())
+  return entry?.key?.trim() || ''
+}
+
+function extractAdminPasswordCandidates(): string[] {
+  const prefs = readQoderPrefs()
+  const candidates = [
+    managedAdminPassword,
+    prefs.managedAdminPassword,
+    readDataFileSafe(getQoderDataPath())?.password,
+    readDataFileSafe(getQoderDataBakPath())?.password
+  ]
+  const out: string[] = []
+  for (const raw of candidates) {
+    const v = typeof raw === 'string' ? raw.trim() : ''
+    if (v && v !== 'admin' && !out.includes(v)) out.push(v)
+  }
+  return out
+}
+
+function persistManagedSecretsToPrefs(apiKey: string, adminPassword: string): void {
+  const prefs = readQoderPrefs()
+  if (prefs.managedApiKey === apiKey && prefs.managedAdminPassword === adminPassword) return
+  prefs.managedApiKey = apiKey
+  prefs.managedAdminPassword = adminPassword
+  writeQoderPrefs(prefs)
+}
+
+function resetDriftedV2StorageFiles(): void {
+  const dir = getQoderDir()
+  for (const name of ['config.json', 'qoder2api.db', 'qoder2api.db-shm', 'qoder2api.db-wal', 'data.json.bak']) {
+    const p = join(dir, name)
+    if (existsSync(p)) {
+      try {
+        unlinkSync(p)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 function readExistingManagedApiKey(): string {
   if (managedApiKey) return managedApiKey
-  const dataPath = getQoderDataPath()
-  if (!existsSync(dataPath)) return ''
-  try {
-    const parsed = JSON.parse(readFileSync(dataPath, 'utf8')) as QoderDataFile
-    const entry = Array.isArray(parsed?.api_keys)
-      ? parsed.api_keys.find(k => k && k.id === MANAGED_KEY_ID && typeof k.key === 'string' && k.key.trim())
-      : null
-    if (entry?.key) {
-      managedApiKey = entry.key.trim()
-      return managedApiKey
-    }
-  } catch {
-    /* ignore */
+  const prefsKey = readQoderPrefs().managedApiKey
+  if (prefsKey) {
+    managedApiKey = prefsKey
+    return prefsKey
+  }
+  const fromData = extractInternalApiKey(readDataFileSafe(getQoderDataPath()))
+  if (fromData) {
+    managedApiKey = fromData
+    return fromData
+  }
+  const fromBak = extractInternalApiKey(readDataFileSafe(getQoderDataBakPath()))
+  if (fromBak) {
+    managedApiKey = fromBak
+    return fromBak
   }
   return ''
 }
@@ -511,34 +701,31 @@ function ensureManagedDataFile(
   const dataPath = getQoderDataPath()
   mkdirSync(dirname(dataPath), { recursive: true })
 
-  let data: QoderDataFile = {}
-  if (existsSync(dataPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(dataPath, 'utf8')) as unknown
-      if (parsed && typeof parsed === 'object') {
-        data = parsed as QoderDataFile
-      }
-    } catch {
-      data = {}
-    }
-  }
+  const existingData = readDataFileSafe(dataPath)
+  const existingBak = readDataFileSafe(getQoderDataBakPath())
+  const data: QoderDataFile = existingData ? { ...existingData } : {}
+  const prefs = readQoderPrefs()
 
-  let password =
-    typeof data.password === 'string' && data.password.trim() && data.password !== 'admin'
-      ? data.password.trim()
-      : randomBytes(16).toString('hex')
-  if (managedAdminPassword) {
-    password = managedAdminPassword
-  }
+  const password =
+    managedAdminPassword ||
+    prefs.managedAdminPassword ||
+    (typeof existingData?.password === 'string' && existingData.password.trim() && existingData.password !== 'admin'
+      ? existingData.password.trim()
+      : '') ||
+    (typeof existingBak?.password === 'string' && existingBak.password.trim() && existingBak.password !== 'admin'
+      ? existingBak.password.trim()
+      : '') ||
+    randomBytes(16).toString('hex')
 
   const keys = Array.isArray(data.api_keys)
     ? data.api_keys.filter(k => k && typeof k.key === 'string' && k.key.trim())
     : []
+  const inheritedKey = readExistingManagedApiKey()
   let internalEntry = keys.find(k => k.id === MANAGED_KEY_ID)
   if (!internalEntry) {
     internalEntry = {
       id: MANAGED_KEY_ID,
-      key: `sk-sjtu-qoder-${randomBytes(18).toString('hex')}`,
+      key: forceRotateKey || !inheritedKey ? `sk-sjtu-qoder-${randomBytes(18).toString('hex')}` : inheritedKey,
       note: 'SJTU Course Downloader local API key',
       created_at: Math.floor(Date.now() / 1000)
     }
@@ -561,6 +748,7 @@ function ensureManagedDataFile(
   writeFileSync(dataPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 })
   managedApiKey = internalEntry.key
   managedAdminPassword = password
+  persistManagedSecretsToPrefs(internalEntry.key, password)
   return { dataPath, apiKey: internalEntry.key, adminPassword: password }
 }
 
@@ -597,20 +785,58 @@ async function findAvailablePort(startPort = DEFAULT_QODER_PORT, endPort = MAX_Q
   return null
 }
 
-async function probeQoderHttp(baseUrl: string, timeoutMs = 1500): Promise<boolean> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const resp = await fetch(`${baseUrl}/admin/api/auth`, {
-      method: 'GET',
-      signal: controller.signal
-    })
-    return resp.status === 200 || resp.status === 401
-  } catch {
-    return false
-  } finally {
-    clearTimeout(timer)
+/** 兼容探测 qoder2api v1 与 v2 健康/就绪状态：优先 /health (v1/v2 通用)，兜底 /admin/api/auth/status (v2) 与 /admin/api/auth (v1) */
+export async function probeQoderHttp(baseUrl: string, timeoutMs = 1500): Promise<boolean> {
+  const tryEndpoint = async (path: string, accept401: boolean): Promise<boolean> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const resp = await fetch(`${baseUrl}${path}`, {
+        method: 'GET',
+        signal: controller.signal
+      })
+      return resp.status === 200 || (accept401 && resp.status === 401)
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
   }
+
+  if (await tryEndpoint('/health', false)) return true
+  if (await tryEndpoint('/admin/api/auth/status', true)) return true
+  return tryEndpoint('/admin/api/auth', true)
+}
+
+async function detectQoderBackendVersion(baseUrl: string): Promise<QoderBackendVersion> {
+  const cached = backendVersionByBase.get(baseUrl)
+  if (cached) return cached
+
+  const checkStatus = async (path: string): Promise<number> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 1500)
+    try {
+      const resp = await fetch(`${baseUrl}${path}`, { method: 'GET', signal: controller.signal })
+      return resp.status
+    } catch {
+      return 0
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const v2Status = await checkStatus('/admin/api/auth/status')
+  if (v2Status === 200 || v2Status === 401) {
+    backendVersionByBase.set(baseUrl, 'v2')
+    return 'v2'
+  }
+  const v1Status = await checkStatus('/admin/api/auth')
+  if (v1Status === 200 || v1Status === 401) {
+    backendVersionByBase.set(baseUrl, 'v1')
+    return 'v1'
+  }
+  backendVersionByBase.set(baseUrl, 'v2')
+  return 'v2'
 }
 
 function extractCookieHeader(resp: Response): string {
@@ -676,10 +902,34 @@ async function fetchQoderAdminJson(
     let cookie: string | null = adminCookieByBase.get(baseUrl) ?? null
     if (!cookie) {
       cookie = await loginQoderAdmin(baseUrl, password)
+      if (cookie === null) {
+        for (const altPw of extractAdminPasswordCandidates()) {
+          if (altPw === password) continue
+          const altCookie = await loginQoderAdmin(baseUrl, altPw)
+          if (altCookie !== null) {
+            cookie = altCookie
+            managedAdminPassword = altPw
+            persistManagedSecretsToPrefs(managedApiKey || readExistingManagedApiKey(), altPw)
+            break
+          }
+        }
+      }
     }
     let resp = await attempt(cookie)
     if (resp.status === 401) {
       cookie = await loginQoderAdmin(baseUrl, password)
+      if (cookie === null) {
+        for (const altPw of extractAdminPasswordCandidates()) {
+          if (altPw === password) continue
+          const altCookie = await loginQoderAdmin(baseUrl, altPw)
+          if (altCookie !== null) {
+            cookie = altCookie
+            managedAdminPassword = altPw
+            persistManagedSecretsToPrefs(managedApiKey || readExistingManagedApiKey(), altPw)
+            break
+          }
+        }
+      }
       if (cookie === null) {
         return { ok: false, status: 401, error: '本地服务鉴权失败，请稍后重试' }
       }
@@ -705,6 +955,117 @@ async function fetchQoderAdminJson(
       ok: false,
       status: 0,
       error: err instanceof Error ? err.message : String(err)
+    }
+  }
+}
+
+async function syncV2RuntimeState(
+  internalBaseUrl: string,
+  pat: string,
+  apiKey: string,
+  adminPassword: string,
+  forceRotateKey = false
+): Promise<{ ok: boolean; needsReset?: boolean; error?: string }> {
+  const version = await detectQoderBackendVersion(internalBaseUrl)
+  if (version !== 'v2') {
+    return { ok: true }
+  }
+
+  // 1. 校验并同步本地 API Key，确保外部客户端与本应用代理使用同一把持久密钥
+  const keysRes = await fetchQoderAdminJson(internalBaseUrl, '/admin/api/keys', adminPassword)
+  if (!keysRes.ok) {
+    return {
+      ok: false,
+      needsReset: keysRes.status === 401 && existsSync(getQoderConfigPath()),
+      error: keysRes.error || '同步本地 API 密钥失败'
+    }
+  }
+  const keyRows = Array.isArray((keysRes.data as { keys?: unknown })?.keys)
+    ? ((keysRes.data as { keys: Array<{ id?: string; key?: string; note?: string }> }).keys)
+    : []
+  if (apiKey && !keyRows.some(k => k?.key === apiKey)) {
+    const createKeyRes = await fetchQoderAdminJson(internalBaseUrl, '/admin/api/keys', adminPassword, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: apiKey, note: 'SJTU Course Downloader local API key' })
+    })
+    if (!createKeyRes.ok) {
+      return { ok: false, error: createKeyRes.error || '写入本地 API 密钥失败' }
+    }
+  }
+  if (forceRotateKey) {
+    for (const k of keyRows) {
+      const isManaged = k?.id === MANAGED_KEY_ID || k?.note === 'SJTU Course Downloader local API key'
+      if (isManaged && k?.id && k.key !== apiKey) {
+        await fetchQoderAdminJson(
+          internalBaseUrl,
+          `/admin/api/keys?id=${encodeURIComponent(k.id)}`,
+          adminPassword,
+          { method: 'DELETE' }
+        )
+      }
+    }
+  }
+
+  // 2. 校验并同步当前交大账号的 Qoder PAT 到 SQLite（杜绝更新令牌或换号后残留旧默认账号）
+  const accRes = await fetchQoderAdminJson(internalBaseUrl, '/admin/api/accounts', adminPassword)
+  if (!accRes.ok) {
+    return { ok: false, error: accRes.error || '同步账号状态失败' }
+  }
+  const accRows = Array.isArray((accRes.data as { accounts?: unknown })?.accounts)
+    ? ((accRes.data as { accounts: Array<{ id?: string; note?: string; manual_disabled?: boolean }> }).accounts)
+    : []
+  const targetNote = pat ? `sjtu:${patFingerprint(pat)}` : ''
+  const matched = targetNote ? accRows.find(a => a?.note === targetNote) : undefined
+
+  if (pat) {
+    if (!matched) {
+      const addRes = await fetchQoderAdminJson(internalBaseUrl, '/admin/api/accounts', adminPassword, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pat, note: targetNote, region: 'cn' })
+      })
+      if (!addRes.ok) {
+        return { ok: false, error: addRes.error || '同步 Qoder 授权账号失败' }
+      }
+    } else if (matched.manual_disabled && matched.id) {
+      await fetchQoderAdminJson(internalBaseUrl, '/admin/api/accounts/toggle', adminPassword, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: matched.id, disabled: false })
+      })
+    }
+    for (const a of accRows) {
+      if (a?.id && a.note !== targetNote) {
+        await fetchQoderAdminJson(
+          internalBaseUrl,
+          `/admin/api/accounts?id=${encodeURIComponent(a.id)}`,
+          adminPassword,
+          { method: 'DELETE' }
+        )
+      }
+    }
+  }
+  return { ok: true }
+}
+
+async function purgeRunningV2Accounts(): Promise<void> {
+  if (!managedChild || managedChild.killed || managedChild.exitCode !== null || !managedInternalPort) return
+  const internalBaseUrl = `http://127.0.0.1:${managedInternalPort}`
+  if ((await detectQoderBackendVersion(internalBaseUrl)) !== 'v2') return
+  const accRes = await fetchQoderAdminJson(internalBaseUrl, '/admin/api/accounts', managedAdminPassword)
+  if (!accRes.ok) return
+  const accRows = Array.isArray((accRes.data as { accounts?: unknown })?.accounts)
+    ? ((accRes.data as { accounts: Array<{ id?: string }> }).accounts)
+    : []
+  for (const a of accRows) {
+    if (a?.id) {
+      await fetchQoderAdminJson(
+        internalBaseUrl,
+        `/admin/api/accounts?id=${encodeURIComponent(a.id)}`,
+        managedAdminPassword,
+        { method: 'DELETE' }
+      )
     }
   }
 }
@@ -776,101 +1137,121 @@ export async function ensureManagedQoderRunning(): Promise<{
       return { ok: false, error: managedLastError }
     }
 
-    const internalPort = await findAvailablePort(INTERNAL_QODER_PORT_START, INTERNAL_QODER_PORT_END)
-    if (lifecycleEpoch !== myEpoch) {
-      return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
-    }
-    if (!internalPort) {
-      managedLastError = `本机内部端口 ${INTERNAL_QODER_PORT_START}-${INTERNAL_QODER_PORT_END} 均被占用，请释放后重试`
+    const spawnAndProbeOnce = async (allowSelfHealReset: boolean): Promise<{
+      ok: boolean
+      baseUrl?: string
+      apiKey?: string
+      error?: string
+    }> => {
+      const internalPort = await findAvailablePort(INTERNAL_QODER_PORT_START, INTERNAL_QODER_PORT_END)
+      if (lifecycleEpoch !== myEpoch) {
+        return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
+      }
+      if (!internalPort) {
+        managedLastError = `本机内部端口 ${INTERNAL_QODER_PORT_START}-${INTERNAL_QODER_PORT_END} 均被占用，请释放后重试`
+        return { ok: false, error: managedLastError }
+      }
+
+      await stopManagedQoderService()
+      if (lifecycleEpoch !== myEpoch) {
+        return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
+      }
+
+      const { dataPath, apiKey, adminPassword } = ensureManagedDataFile(pat, internalPort)
+      if (lifecycleEpoch !== myEpoch) {
+        blankRuntimeDataFilePat()
+        return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
+      }
+
+      const child = spawn(binPath, [], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: {
+          ...process.env,
+          QODER_HOST: '127.0.0.1',
+          QODER_PORT: String(internalPort),
+          QODER_DATA_PATH: dataPath,
+          TZ: 'Asia/Shanghai'
+        }
+      })
+
+      if (lifecycleEpoch !== myEpoch) {
+        try {
+          if (child.exitCode === null) child.kill('SIGKILL')
+        } catch {
+          /* ignore */
+        }
+        blankRuntimeDataFilePat()
+        return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
+      }
+
+      managedChild = child
+      managedPort = publicPort
+      managedInternalPort = internalPort
+      managedLastError = null
+
+      let stderrBuf = ''
+      child.stderr?.on('data', chunk => {
+        stderrBuf = (stderrBuf + String(chunk)).slice(-500)
+      })
+      child.once('exit', code => {
+        if (managedChild === child) {
+          managedChild = null
+          managedPort = null
+          managedInternalPort = null
+          void stopLocalProtocolProxy()
+          if (code && code !== 0) {
+            managedLastError = `本地交大 AI 服务异常退出 (code ${code})`
+          }
+        }
+      })
+
+      const internalBaseUrl = `http://127.0.0.1:${internalPort}`
+      const publicBaseUrl = `http://127.0.0.1:${publicPort}`
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline) {
+        if (!managedChild || managedChild.exitCode !== null) {
+          managedLastError = stderrBuf.trim() || '本地交大 AI 服务启动后意外退出'
+          return { ok: false, error: managedLastError }
+        }
+        if (await probeQoderHttp(internalBaseUrl, 800)) {
+          const syncRes = await syncV2RuntimeState(internalBaseUrl, pat, apiKey, managedAdminPassword || adminPassword)
+          if (!syncRes.ok) {
+            await stopManagedQoderService()
+            if (syncRes.needsReset && allowSelfHealReset) {
+              console.warn('[qoder] 检测到历史 v2 管理密码与本地状态不一致，自动重建运行时库并重试')
+              resetDriftedV2StorageFiles()
+              return spawnAndProbeOnce(false)
+            }
+            managedLastError = syncRes.error || '同步本地 AI 服务配置失败'
+            return { ok: false, error: managedLastError }
+          }
+          setLocalProxyMcpEnabled(isQoderMcpEnabled())
+          const proxyRes = await startLocalProtocolProxy({
+            port: publicPort,
+            upstreamBaseUrl: internalBaseUrl,
+            apiKey: managedApiKey || apiKey
+          })
+          if (!proxyRes.ok) {
+            await stopManagedQoderService()
+            managedLastError = proxyRes.error || '本地多协议网关启动失败'
+            return { ok: false, error: managedLastError }
+          }
+          return { ok: true, baseUrl: publicBaseUrl, apiKey: managedApiKey || apiKey }
+        }
+        if (lifecycleEpoch !== startPromiseEpoch) {
+          await stopManagedQoderService()
+          return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
+        }
+        await new Promise(r => setTimeout(r, 200))
+      }
+
+      await stopManagedQoderService()
+      managedLastError = '本地交大 AI 服务启动超时，请稍后重试'
       return { ok: false, error: managedLastError }
     }
 
-    await stopManagedQoderService()
-    if (lifecycleEpoch !== myEpoch) {
-      return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
-    }
-
-    const { dataPath, apiKey } = ensureManagedDataFile(pat, internalPort)
-    if (lifecycleEpoch !== myEpoch) {
-      blankRuntimeDataFilePat()
-      return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
-    }
-
-    const child = spawn(binPath, [], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: {
-        ...process.env,
-        QODER_HOST: '127.0.0.1',
-        QODER_PORT: String(internalPort),
-        QODER_DATA_PATH: dataPath,
-        TZ: 'Asia/Shanghai'
-      }
-    })
-
-    if (lifecycleEpoch !== myEpoch) {
-      try {
-        if (child.exitCode === null) child.kill('SIGKILL')
-      } catch {
-        /* ignore */
-      }
-      blankRuntimeDataFilePat()
-      return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
-    }
-
-    managedChild = child
-    managedPort = publicPort
-    managedInternalPort = internalPort
-    managedLastError = null
-
-    let stderrBuf = ''
-    child.stderr?.on('data', chunk => {
-      stderrBuf = (stderrBuf + String(chunk)).slice(-500)
-    })
-    child.once('exit', code => {
-      if (managedChild === child) {
-        managedChild = null
-        managedPort = null
-        managedInternalPort = null
-        void stopLocalProtocolProxy()
-        if (code && code !== 0) {
-          managedLastError = `本地交大 AI 服务异常退出 (code ${code})`
-        }
-      }
-    })
-
-    const internalBaseUrl = `http://127.0.0.1:${internalPort}`
-    const publicBaseUrl = `http://127.0.0.1:${publicPort}`
-    const deadline = Date.now() + 10_000
-    while (Date.now() < deadline) {
-      if (!managedChild || managedChild.exitCode !== null) {
-        managedLastError = stderrBuf.trim() || '本地交大 AI 服务启动后意外退出'
-        return { ok: false, error: managedLastError }
-      }
-      if (await probeQoderHttp(internalBaseUrl, 800)) {
-        setLocalProxyMcpEnabled(isQoderMcpEnabled())
-        const proxyRes = await startLocalProtocolProxy({
-          port: publicPort,
-          upstreamBaseUrl: internalBaseUrl,
-          apiKey
-        })
-        if (!proxyRes.ok) {
-          await stopManagedQoderService()
-          managedLastError = proxyRes.error || '本地多协议网关启动失败'
-          return { ok: false, error: managedLastError }
-        }
-        return { ok: true, baseUrl: publicBaseUrl, apiKey }
-      }
-      if (lifecycleEpoch !== startPromiseEpoch) {
-        await stopManagedQoderService()
-        return { ok: false, error: 'Qoder 服务已被停止或注销，取消启动' }
-      }
-      await new Promise(r => setTimeout(r, 200))
-    }
-
-    await stopManagedQoderService()
-    managedLastError = '本地交大 AI 服务启动超时，请稍后重试'
-    return { ok: false, error: managedLastError }
+    return spawnAndProbeOnce(true)
   })()
   }
 
@@ -895,7 +1276,9 @@ export async function stopManagedQoderService(): Promise<void> {
   managedInternalPort = null
   await stopLocalProtocolProxy()
   if (prevInternalPort) {
-    adminCookieByBase.delete(`http://127.0.0.1:${prevInternalPort}`)
+    const base = `http://127.0.0.1:${prevInternalPort}`
+    adminCookieByBase.delete(base)
+    backendVersionByBase.delete(base)
   }
   if (!child || child.killed || child.exitCode !== null) return
   try {
@@ -946,12 +1329,25 @@ export async function rotateQoderLocalApiKey(): Promise<{
   const wasRunning = Boolean(managedChild && !managedChild.killed && managedChild.exitCode === null)
   const internalPort = managedInternalPort || INTERNAL_QODER_PORT_START
   const { apiKey } = ensureManagedDataFile(pat, internalPort, true)
-  if (wasRunning) {
-    updateLocalProtocolProxyUpstream(`http://127.0.0.1:${internalPort}`, apiKey)
-    await stopManagedQoderService()
-    const started = await ensureManagedQoderRunning()
-    if (!started.ok) {
-      return { ok: false, error: started.error }
+  if (wasRunning && managedInternalPort) {
+    const internalBaseUrl = `http://127.0.0.1:${managedInternalPort}`
+    const version = await detectQoderBackendVersion(internalBaseUrl)
+    if (version === 'v2') {
+      const syncRes = await syncV2RuntimeState(internalBaseUrl, pat, apiKey, managedAdminPassword, true)
+      if (syncRes.ok) {
+        updateLocalProtocolProxyUpstream(internalBaseUrl, apiKey)
+      } else {
+        await stopManagedQoderService()
+        const started = await ensureManagedQoderRunning()
+        if (!started.ok) return { ok: false, error: started.error }
+      }
+    } else {
+      updateLocalProtocolProxyUpstream(`http://127.0.0.1:${internalPort}`, apiKey)
+      await stopManagedQoderService()
+      const started = await ensureManagedQoderRunning()
+      if (!started.ok) {
+        return { ok: false, error: started.error }
+      }
     }
   }
   const status = await getQoderServiceStatus()
@@ -975,18 +1371,25 @@ export async function applyQoderPat(pat: string): Promise<{ ok: boolean; error?:
 
   if (managedChild && !managedChild.killed && managedChild.exitCode === null && managedInternalPort) {
     const internalBaseUrl = `http://127.0.0.1:${managedInternalPort}`
-    const res = await fetchQoderAdminJson(internalBaseUrl, '/admin/api/pat', managedAdminPassword, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pat: trimmed })
-    })
-    if (!res.ok) {
-      ensureManagedDataFile(trimmed, managedInternalPort)
-      await stopManagedQoderService()
-      const started = await ensureManagedQoderRunning()
-      if (!started.ok) return { ok: false, error: started.error }
+    const version = await detectQoderBackendVersion(internalBaseUrl)
+    if (version === 'v2') {
+      const apiKey = readExistingManagedApiKey() || ensureManagedDataFile(trimmed, managedInternalPort).apiKey
+      const syncRes = await syncV2RuntimeState(internalBaseUrl, trimmed, apiKey, managedAdminPassword)
+      if (syncRes.ok) {
+        return { ok: true }
+      }
+    } else {
+      const res = await fetchQoderAdminJson(internalBaseUrl, '/admin/api/pat', managedAdminPassword, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pat: trimmed })
+      })
+      if (res.ok) return { ok: true }
     }
-    return { ok: true }
+    ensureManagedDataFile(trimmed, managedInternalPort)
+    await stopManagedQoderService()
+    const started = await ensureManagedQoderRunning()
+    return started.ok ? { ok: true } : { ok: false, error: started.error }
   }
 
   const started = await ensureManagedQoderRunning()
@@ -994,13 +1397,15 @@ export async function applyQoderPat(pat: string): Promise<{ ok: boolean; error?:
 }
 
 /**
- * 退出 jAccount 时调用：立即停止本地服务并清空运行时 data.json 中的令牌（彻底隔离多用户），
+ * 退出 jAccount 时调用：立即停止本地服务并清空运行时数据中的令牌（彻底隔离多用户），
  * 但保留加密保险库中按交大账号归档的令牌，同一账号再次登录直接复用、绝不重复建令牌。
  */
 export async function suspendQoderForLogout(): Promise<void> {
   lifecycleEpoch += 1
+  await purgeRunningV2Accounts().catch(() => undefined)
   await stopManagedQoderService()
   adminCookieByBase.clear()
+  backendVersionByBase.clear()
   managedLastError = null
   invalidPatFingerprint = null
   blankRuntimeDataFilePat()
@@ -1010,12 +1415,14 @@ export async function suspendQoderForLogout(): Promise<void> {
 export async function clearQoderAuthData(): Promise<void> {
   lifecycleEpoch += 1
   const accountKey = resolveActiveSjtuAccountKey()
+  await purgeRunningV2Accounts().catch(() => undefined)
   await stopManagedQoderService()
   if (accountKey) {
     await saveQoderPat('', accountKey)
     setQoderAccountExplicitlyLoggedOut(accountKey, true)
   }
   adminCookieByBase.clear()
+  backendVersionByBase.clear()
   managedLastError = null
   invalidPatFingerprint = null
   blankRuntimeDataFilePat()
@@ -1076,7 +1483,26 @@ export async function resolveQoderRuntimeConnection(): Promise<{
   }
 }
 
-/** 实时拉取 Qoder 可用模型列表（优先 /v1/models，兜底 /admin/api/models，绝不返回写死列表） */
+function extractV2CatalogState(payload: unknown): { inflight: boolean; authError: string; lastError: string } {
+  if (!payload || typeof payload !== 'object') return { inflight: false, authError: '', lastError: '' }
+  const regions = (payload as { regions?: Record<string, { inflight?: boolean; last_error?: string } | undefined> }).regions
+  if (!regions || typeof regions !== 'object') return { inflight: false, authError: '', lastError: '' }
+  let inflight = false
+  let authError = ''
+  let lastError = ''
+  for (const reg of Object.values(regions)) {
+    if (!reg) continue
+    if (reg.inflight) inflight = true
+    const err = typeof reg.last_error === 'string' ? reg.last_error.trim() : ''
+    if (err) {
+      if (!lastError) lastError = err
+      if (!authError && isPatAuthInvalidMessage(0, err)) authError = err
+    }
+  }
+  return { inflight, authError, lastError }
+}
+
+/** 实时拉取 Qoder 可用模型列表（优先 /v1/models，兜底 /admin/api/models 及 v2 主动刷新，绝不返回写死列表） */
 export async function fetchQoderModels(): Promise<{ ok: boolean; models: string[]; error?: string }> {
   const conn = await resolveQoderRuntimeConnection()
   if (!conn.ok || !conn.baseUrl) {
@@ -1106,14 +1532,40 @@ export async function fetchQoderModels(): Promise<{ ok: boolean; models: string[
     clearTimeout(timer)
   }
 
-  const adminRes = await fetchQoderAdminJson(
-    conn.adminBaseUrl || conn.baseUrl,
-    '/admin/api/models',
-    managedAdminPassword
-  )
+  const adminBase = conn.adminBaseUrl || conn.baseUrl
+  const version = await detectQoderBackendVersion(adminBase)
+  let adminRes = await fetchQoderAdminJson(adminBase, '/admin/api/models', managedAdminPassword)
   if (adminRes.ok) {
-    const models = parseLiveQoderModels(adminRes.data)
-    return { ok: true, models }
+    let models = parseLiveQoderModels(adminRes.data)
+    if (models.length > 0) {
+      return { ok: true, models }
+    }
+    if (version === 'v2') {
+      const catState = extractV2CatalogState(adminRes.data)
+      if (catState.inflight) {
+        await new Promise(r => setTimeout(r, 600))
+        adminRes = await fetchQoderAdminJson(adminBase, '/admin/api/models', managedAdminPassword)
+        models = adminRes.ok ? parseLiveQoderModels(adminRes.data) : []
+        if (models.length > 0) return { ok: true, models }
+      }
+      const refreshRes = await fetchQoderAdminJson(adminBase, '/admin/api/models/refresh', managedAdminPassword, {
+        method: 'POST'
+      })
+      if (refreshRes.ok) {
+        const refreshedModels = parseLiveQoderModels(refreshRes.data)
+        if (refreshedModels.length > 0) return { ok: true, models: refreshedModels }
+        const refreshedState = extractV2CatalogState(refreshRes.data)
+        if (refreshedState.authError) {
+          const pat = await getActiveQoderPat()
+          if (pat) invalidPatFingerprint = patFingerprint(pat)
+          managedLastError = '交大 Qoder 个人令牌已失效或被吊销，请点击「检测并修复授权」重新获取'
+          return { ok: false, models: [], error: managedLastError }
+        }
+        if (refreshedState.lastError) {
+          return { ok: false, models: [], error: `获取模型列表失败：${refreshedState.lastError}` }
+        }
+      }
+    }
   }
   return {
     ok: false,
@@ -1306,7 +1758,7 @@ async function runMinimalQuotaHandshake(
   }
 }
 
-/** 获取交大 Teams 实时额度快照（优先 /admin/api/stats，未同步时只读网页兜底，必要时执行一次性 1-token 极简握手） */
+/** 获取交大 Teams 实时额度快照（v2 优先 0-token 账号探测 + /admin/api/accounts，v1 走 /admin/api/stats + 网页兜底/极简握手） */
 export async function fetchQoderQuota(): Promise<QoderQuotaSnapshot> {
   if (quotaFetchPromise) return quotaFetchPromise
   quotaFetchPromise = (async (): Promise<QoderQuotaSnapshot> => {
@@ -1315,6 +1767,74 @@ export async function fetchQoderQuota(): Promise<QoderQuotaSnapshot> {
       return { ok: false, error: conn.error || '交大 AI 服务尚未就绪' }
     }
     const adminBase = conn.adminBaseUrl || conn.baseUrl
+    const version = await detectQoderBackendVersion(adminBase)
+
+    if (version === 'v2') {
+      const accRes = await fetchQoderAdminJson(adminBase, '/admin/api/accounts', managedAdminPassword)
+      if (!accRes.ok) {
+        return { ok: false, error: accRes.error || '查询额度失败' }
+      }
+      const parsed = parseQoderQuotaResponse(accRes.data)
+      const accRows = Array.isArray((accRes.data as { accounts?: unknown })?.accounts)
+        ? ((accRes.data as { accounts: Array<{ id?: string; last_probe_msg?: string; checked_at?: number }> }).accounts)
+        : []
+      const activeAcc = accRows[0]
+      const pat = await getActiveQoderPat()
+      const fp = pat ? patFingerprint(pat) : ''
+
+      if (activeAcc?.last_probe_msg && isPatAuthInvalidMessage(0, activeAcc.last_probe_msg)) {
+        if (fp) invalidPatFingerprint = fp
+        managedLastError = '当前交大 Qoder 个人令牌已失效或被吊销，请点击「检测并修复授权」重新获取'
+        return { ...parsed, error: managedLastError }
+      }
+
+      if (parsed.ok && parsed.pendingSync) {
+        if (pat && isCurrentQoderPatInvalid(pat)) {
+          return {
+            ...parsed,
+            error: '当前交大 Qoder 个人令牌已失效或被吊销，请点击「检测并修复授权」重新获取'
+          }
+        }
+        const blockedUntil = fp ? failedWarmupUntilByFp.get(fp) || 0 : 0
+        if (activeAcc?.id && blockedUntil <= Date.now()) {
+          const probeRes = await fetchQoderAdminJson(adminBase, '/admin/api/accounts/probe', managedAdminPassword, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: activeAcc.id })
+          })
+          const probeData = probeRes.data as { ok?: boolean; msg?: string; error?: string } | null
+          const probeMsg = probeData?.msg || probeData?.error || probeRes.error || ''
+          if (probeMsg && isPatAuthInvalidMessage(probeRes.status, probeMsg)) {
+            if (fp) invalidPatFingerprint = fp
+            managedLastError = '交大 Qoder 个人令牌已失效或被吊销，请点击「检测并修复授权」重新获取'
+            return { ...parsed, error: managedLastError }
+          }
+          if (probeRes.ok && probeData?.ok) {
+            if (fp) failedWarmupUntilByFp.delete(fp)
+            const after = await fetchQoderAdminJson(adminBase, '/admin/api/accounts', managedAdminPassword)
+            if (after.ok) {
+              const next = parseQoderQuotaResponse(after.data)
+              if (next.ok && !next.pendingSync) return next
+            }
+          } else if (fp) {
+            failedWarmupUntilByFp.set(fp, Date.now() + 60_000)
+          }
+        }
+
+        const webQuota = await fetchQoderWebQuotaFallback()
+        if (webQuota) {
+          return {
+            ...webQuota,
+            nextResetAt: webQuota.nextResetAt || parsed.nextResetAt,
+            nextResetMmdd: webQuota.nextResetMmdd || parsed.nextResetMmdd,
+            nextResetLabel: webQuota.nextResetLabel || parsed.nextResetLabel,
+            nextResetDays: webQuota.nextResetDays ?? parsed.nextResetDays
+          }
+        }
+      }
+      return parsed
+    }
+
     const res = await fetchQoderAdminJson(adminBase, '/admin/api/stats', managedAdminPassword)
     if (!res.ok) {
       return { ok: false, error: res.error || '查询额度失败' }

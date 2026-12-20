@@ -6,6 +6,7 @@ import type {
   TranscriptSegment
 } from '../../shared/types'
 import { formatMindmapOutlineMarkdown, formatTimelineMs } from '../../shared/utils'
+import { AI_CONTEXT_DEFAULTS } from '../../shared/config/defaults'
 import {
   isValidAiEndpointUrl,
   normalizeMarkdownLatex,
@@ -82,13 +83,13 @@ interface OpenAiStreamPayload {
   error?: { message?: string }
 }
 
-export const COMPACT_TRIGGER_TOKENS = 10_000
-export const COMPACT_TRIGGER_MESSAGES = 8
-export const KEEP_RECENT_MESSAGES = 6
+export const COMPACT_TRIGGER_TOKENS = AI_CONTEXT_DEFAULTS.compactTriggerTokens
+export const COMPACT_TRIGGER_MESSAGES = AI_CONTEXT_DEFAULTS.compactTriggerMessages
+export const KEEP_RECENT_MESSAGES = AI_CONTEXT_DEFAULTS.keepRecentMessages
 const MAX_TOOL_STEPS = 4
-const MAX_TOOL_OUTPUT_CHARS = 12_000
-const AGENT_MAX_TOKENS = 6144
-const COMPACT_MAX_TOKENS = 1200
+const MAX_TOOL_OUTPUT_CHARS = AI_CONTEXT_DEFAULTS.maxToolOutputChars
+const AGENT_MAX_TOKENS = AI_CONTEXT_DEFAULTS.maxOutputTokens
+const COMPACT_MAX_TOKENS = AI_CONTEXT_DEFAULTS.compactSummaryMaxTokens
 const STREAM_IDLE_TIMEOUT_MS = 45_000
 
 const AGENT_LATEX_RULES =

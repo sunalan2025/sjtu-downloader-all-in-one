@@ -15,8 +15,18 @@
 //   首次启动仍可能被 Gatekeeper 拦，未端到端验证，必要时降级为仅「前往下载」。
 // Linux：下载 .AppImage → chmod +x → 覆盖 process.env.APPIMAGE → app.relaunch + quit。
 
-import { app } from 'electron'
+import * as electron from 'electron'
+const { app } = electron
 import { execFileSync, spawn } from 'node:child_process'
+
+function getElectronNetFetch(): typeof electron.net.fetch | null {
+  try {
+    const netMod = (electron as { net?: { fetch?: typeof electron.net.fetch } }).net
+    return typeof netMod?.fetch === 'function' ? netMod.fetch.bind(netMod) : null
+  } catch {
+    return null
+  }
+}
 import {
   chmodSync,
   copyFileSync,
@@ -32,7 +42,23 @@ import { join } from 'node:path'
 import { request as httpsRequest } from 'node:https'
 import { createHash } from 'node:crypto'
 import type { ClientRequest, IncomingMessage } from 'node:http'
-import type { UpdateAsset, UpdateProgress } from '../shared/types'
+import type { UpdateAsset, UpdateCheckResult, UpdateProgress } from '../shared/types'
+import { isNewerVersion } from '../shared/utils'
+
+export const UPDATE_REPO = 'sunalan2025/sjtu-downloader-all-in-one'
+export const UPDATE_WEBSITE_METADATA_URL = 'https://sjtu.hisunalan.me/release-metadata.json'
+const UPDATE_CHECK_TTL_MS = 30 * 60 * 1000 // 成功结果缓存 30 分钟；失败结果绝不缓存
+const UPDATE_CHECK_TIMEOUT_MS = 12_000
+
+let _updateCheckCache: { result: UpdateCheckResult; ts: number } | null = null
+
+export function getCachedUpdateAsset(): UpdateAsset | null {
+  return _updateCheckCache?.result.asset ?? null
+}
+
+export function _resetUpdateCheckCacheForTesting(): void {
+  _updateCheckCache = null
+}
 
 /** 渲染端事件推送函数（由 index.ts 注入，内部判断 mainWindow 是否存活） */
 type UpdateEmitter = (channel: string, payload: unknown) => void
@@ -44,6 +70,7 @@ export function setUpdateEmitter(fn: UpdateEmitter): void {
 
 // ─── 下载运行态 ──────────────────────────────────────────────────────
 let activeReq: ClientRequest | null = null
+let activeAbortController: AbortController | null = null
 let activeStream: WriteStream | null = null
 let destPath: string | null = null
 let verifiedFilePath: string | null = null
@@ -58,6 +85,10 @@ export function getVerifiedFilePath(): string | null {
 
 /** 测试用重置更新模块运行态 */
 export function _resetUpdaterStateForTesting(): void {
+  if (activeAbortController) {
+    try { activeAbortController.abort() } catch { /* ignore */ }
+    activeAbortController = null
+  }
   if (activeReq) {
     try { activeReq.destroy() } catch { /* ignore */ }
     activeReq = null
@@ -74,6 +105,7 @@ export function _resetUpdaterStateForTesting(): void {
   verifiedFilePath = null
   downloading = false
   installing = false
+  _updateCheckCache = null
 }
 
 /** 从 GitHub release 的 assets 里匹配当前平台的安装器资产。
@@ -136,8 +168,282 @@ export function matchAsset(assetsRaw: unknown): UpdateAsset | null {
   }
 }
 
-/** 简易拉取纯文本（跟随重定向，拉取 SHA256SUMS.txt 清单专用） */
+interface WebsiteReleaseAsset {
+  platform?: string
+  arch?: string
+  format?: string
+  filename?: string
+  url?: string
+  bytes?: number
+  sha256?: string
+}
+
+/** 从官网公开 release-metadata.json 的 desktop.assets 匹配当前平台安装器资产 */
+export function matchWebsiteReleaseAsset(assetsRaw: unknown, checksumsUrl?: string | null): UpdateAsset | null {
+  if (!Array.isArray(assetsRaw)) return null
+  const assets = assetsRaw.filter((a): a is WebsiteReleaseAsset =>
+    a != null &&
+    typeof a === 'object' &&
+    typeof (a as WebsiteReleaseAsset).filename === 'string' &&
+    typeof (a as WebsiteReleaseAsset).url === 'string'
+  )
+  const plat = process.platform
+  const arch = process.arch
+  let target: WebsiteReleaseAsset | undefined
+  if (plat === 'win32') {
+    target =
+      assets.find(
+        a =>
+          a.platform === 'windows' &&
+          a.arch === arch &&
+          a.format?.toLowerCase() === 'exe'
+      ) ?? assets.find(a => new RegExp(`-win-${arch}\\.exe$`).test(a.filename!))
+  } else if (plat === 'darwin') {
+    target =
+      assets.find(
+        a =>
+          a.platform === 'mac' &&
+          a.arch === arch &&
+          a.format?.toLowerCase() === 'zip'
+      ) ??
+      assets.find(a => new RegExp(`-mac-${arch}\\.zip$`).test(a.filename!)) ??
+      assets.find(a => /-mac\.zip$/.test(a.filename!))
+  } else if (plat === 'linux') {
+    target =
+      assets.find(
+        a =>
+          a.platform === 'linux' &&
+          a.arch === arch &&
+          a.format?.toLowerCase() === 'appimage'
+      ) ?? assets.find(a => new RegExp(`-linux-${arch}\\.AppImage$`).test(a.filename!))
+  }
+  if (!target?.filename || !target.url) return null
+
+  const cleanSha = typeof target.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(target.sha256.trim())
+    ? target.sha256.trim().toLowerCase()
+    : undefined
+
+  return {
+    url: target.url,
+    size: typeof target.bytes === 'number' && target.bytes > 0 ? target.bytes : null,
+    fileName: target.filename,
+    ...(cleanSha ? { sha256: cleanSha } : {}),
+    sha256Url: typeof checksumsUrl === 'string' && checksumsUrl.trim() ? checksumsUrl.trim() : null
+  }
+}
+
+export type UpdateJsonFetcher = (
+  url: string,
+  init: { headers: Record<string, string>; timeoutMs: number }
+) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>
+
+function defaultJsonFetcher(
+  url: string,
+  init: { headers: Record<string, string>; timeoutMs: number }
+): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> {
+  const netFetch = getElectronNetFetch()
+  if (netFetch) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error('请求超时')), init.timeoutMs)
+    return netFetch(url, {
+        method: 'GET',
+        headers: init.headers,
+        signal: controller.signal
+      })
+      .then(
+        resp => {
+          clearTimeout(timer)
+          return {
+            ok: resp.ok,
+            status: resp.status,
+            json: () => resp.json()
+          }
+        },
+        err => {
+          clearTimeout(timer)
+          throw err
+        }
+      )
+  }
+
+  return new Promise((resolve, reject) => {
+    let u: URL
+    try { u = new URL(url) } catch (e) { return reject(e) }
+    const req = httpsRequest(
+      {
+        method: 'GET',
+        hostname: u.hostname,
+        path: u.pathname + u.search,
+        headers: init.headers,
+        timeout: init.timeoutMs
+      },
+      resp => {
+        const status = resp.statusCode ?? 0
+        let body = ''
+        resp.setEncoding('utf8')
+        resp.on('data', (chunk: string) => { body += chunk })
+        resp.on('end', () => {
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            json: async () => JSON.parse(body) as unknown
+          })
+        })
+      }
+    )
+    req.on('error', reject)
+    req.on('timeout', () => { req.destroy(new Error('请求超时')) })
+    req.end()
+  })
+}
+
+function formatUpdateCheckError(websiteErr?: string, githubErr?: string): string {
+  if (githubErr && /403/.test(githubErr)) {
+    return '更新源暂时不可达（官网超时且 GitHub 接口触发频率限制），请稍后重试'
+  }
+  const detail = githubErr || websiteErr || '网络连接异常'
+  return `无法连接更新服务器（${detail}）`
+}
+
+/**
+ * 双源新版本检查：
+ * 1. 主源：官网公开 release-metadata.json（CDN 分发，无 GitHub 60 次/h 限流，内置 SHA-256）；
+ * 2. 兜底：GitHub Releases API latest（主源不可达或格式异常时自动回退）；
+ * 3. 网络栈：优先走 Electron net.fetch 自动继承 Windows/macOS/Linux 系统代理（含 Clash HTTP 代理）；
+ * 4. 缓存策略：仅缓存成功结果（30 分钟），失败绝不缓存；手动检查传入 force=true 强制跳过缓存。
+ */
+export async function checkForUpdates(opts?: {
+  currentVersion?: string
+  force?: boolean
+  fetcher?: UpdateJsonFetcher
+}): Promise<UpdateCheckResult> {
+  const current = opts?.currentVersion || app.getVersion()
+  if (!opts?.force && _updateCheckCache && Date.now() - _updateCheckCache.ts < UPDATE_CHECK_TTL_MS) {
+    return _updateCheckCache.result
+  }
+
+  const doFetch = opts?.fetcher ?? defaultJsonFetcher
+  const ua = `sjtu-downloader/${current}`
+  let websiteErr: string | undefined
+  let githubErr: string | undefined
+
+  // 1. 主源：官网公开 release-metadata.json
+  try {
+    const resp = await doFetch(UPDATE_WEBSITE_METADATA_URL, {
+      headers: {
+        'User-Agent': ua,
+        Accept: 'application/json',
+        'Cache-Control': 'no-cache'
+      },
+      timeoutMs: UPDATE_CHECK_TIMEOUT_MS
+    })
+    if (!resp.ok) {
+      websiteErr = `HTTP ${resp.status}`
+    } else {
+      const payload = (await resp.json()) as Record<string, unknown>
+      const desktop = payload?.desktop as Record<string, unknown> | undefined
+      const rawVer = typeof desktop?.version === 'string' ? desktop.version.trim().replace(/^v/i, '') : ''
+      if (rawVer) {
+        const result: UpdateCheckResult = {
+          hasUpdate: isNewerVersion(rawVer, current),
+          currentVersion: current,
+          latestVersion: rawVer,
+          releaseUrl:
+            typeof desktop?.releaseUrl === 'string' && desktop.releaseUrl
+              ? desktop.releaseUrl
+              : `https://github.com/${UPDATE_REPO}/releases/latest`,
+          releaseNotes:
+            typeof desktop?.releaseNotes === 'string' && desktop.releaseNotes.trim()
+              ? desktop.releaseNotes.trim().slice(0, 800)
+              : null,
+          asset: matchWebsiteReleaseAsset(
+            desktop?.assets,
+            typeof desktop?.checksumsUrl === 'string' ? desktop.checksumsUrl : null
+          )
+        }
+        _updateCheckCache = { result, ts: Date.now() }
+        return result
+      }
+      websiteErr = '清单缺少版本号'
+    }
+  } catch (err) {
+    websiteErr = err instanceof Error ? err.message : String(err)
+  }
+
+  // 2. 兜底源：GitHub Releases API
+  try {
+    const resp = await doFetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
+      headers: {
+        'User-Agent': ua,
+        Accept: 'application/vnd.github+json'
+      },
+      timeoutMs: UPDATE_CHECK_TIMEOUT_MS
+    })
+    if (!resp.ok) {
+      githubErr = `HTTP ${resp.status}`
+    } else {
+      const json = (await resp.json()) as Record<string, unknown>
+      const tag = typeof json.tag_name === 'string' ? json.tag_name.trim().replace(/^v/i, '') : ''
+      if (tag) {
+        const result: UpdateCheckResult = {
+          hasUpdate: isNewerVersion(tag, current),
+          currentVersion: current,
+          latestVersion: tag,
+          releaseUrl:
+            typeof json.html_url === 'string'
+              ? json.html_url
+              : `https://github.com/${UPDATE_REPO}/releases/latest`,
+          releaseNotes:
+            typeof json.body === 'string' && json.body.trim()
+              ? json.body.trim().slice(0, 800)
+              : null,
+          asset: matchAsset(json.assets)
+        }
+        _updateCheckCache = { result, ts: Date.now() }
+        return result
+      }
+      githubErr = '响应缺少 tag_name'
+    }
+  } catch (err) {
+    githubErr = err instanceof Error ? err.message : String(err)
+  }
+
+  // 双源均失败：绝不写入缓存，允许用户随时重试
+  return {
+    hasUpdate: false,
+    currentVersion: current,
+    latestVersion: null,
+    releaseUrl: null,
+    releaseNotes: null,
+    asset: null,
+    error: formatUpdateCheckError(websiteErr, githubErr)
+  }
+}
+
+/** 简易拉取纯文本（优先走 Electron net.fetch 遵循系统代理，拉取 SHA256SUMS.txt 清单专用） */
 function fetchText(url: string, depth = 0): Promise<string> {
+  const netFetch = getElectronNetFetch()
+  if (netFetch) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error('timeout')), 12_000)
+    return netFetch(url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': `sjtu-downloader/${app.getVersion()}`,
+          Accept: 'text/plain,*/*'
+        },
+        signal: controller.signal
+      })
+      .then(async resp => {
+        clearTimeout(timer)
+        if (resp.status !== 200) throw new Error(`HTTP ${resp.status}`)
+        return await resp.text()
+      })
+      .catch(err => {
+        clearTimeout(timer)
+        throw err
+      })
+  }
   return new Promise((resolve, reject) => {
     if (depth > 5) return reject(new Error('重定向过多'))
     let u: URL
@@ -223,12 +529,130 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
     if (!downloading || myGen !== downloadGeneration) return
     downloading = false
     activeReq = null
+    activeAbortController = null
     verifiedFilePath = null
     try { fileStream.destroy() } catch { /* ignore */ }
     try { if (destPath) unlinkSync(destPath) } catch { /* ignore */ }
     destPath = null
     activeStream = null
     emit('update:failed', { error: err })
+  }
+
+  const finalizeDownload = async (realTotal: number | null): Promise<void> => {
+    if (!downloading || myGen !== downloadGeneration) return
+
+    let expectedHash: string | null = null
+    if (manifestPromise) {
+      try {
+        expectedHash = await manifestPromise
+      } catch {
+        expectedHash = null
+      }
+    }
+    if (!downloading || myGen !== downloadGeneration) return
+
+    downloading = false
+    activeReq = null
+    activeAbortController = null
+    activeStream = null
+
+    // 数字指纹完整性校验 (C-2)
+    const actualHash = hasher.digest('hex').toLowerCase()
+
+    if (asset.sha256Url && !expectedHash) {
+      try { if (destPath) unlinkSync(destPath) } catch { /* ignore */ }
+      destPath = null
+      verifiedFilePath = null
+      emit('update:failed', { error: '安装包完整性校验失败：无法获取官方发布校验清单，已中止更新以保护系统安全' })
+      return
+    }
+
+    if (expectedHash) {
+      if (actualHash !== expectedHash.toLowerCase()) {
+        try { if (destPath) unlinkSync(destPath) } catch { /* ignore */ }
+        destPath = null
+        verifiedFilePath = null
+        emit('update:failed', { error: '安装包完整性校验失败：文件指纹与发布清单不一致，已中止安装以保护系统安全' })
+        return
+      }
+    } else if (asset.size && loaded !== asset.size) {
+      try { if (destPath) unlinkSync(destPath) } catch { /* ignore */ }
+      destPath = null
+      verifiedFilePath = null
+      emit('update:failed', { error: '更新安装包大小不匹配，文件可能不完整' })
+      return
+    }
+
+    verifiedFilePath = destPath
+    // 最终进度推 100%，再推 ready
+    emit('update:progress', { loaded, total: realTotal, percent: 100 })
+    emit('update:ready', { ok: true })
+  }
+
+  // Electron 运行时优先走 net.fetch（自动遵循系统代理 / Clash HTTP 代理与重定向）
+  const netFetch = getElectronNetFetch()
+  if (netFetch) {
+    const controller = new AbortController()
+    activeAbortController = controller
+    void (async () => {
+      let idleTimer: ReturnType<typeof setTimeout> | null = null
+      const resetIdle = (): void => {
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => controller.abort(new Error('下载超时')), 30_000)
+      }
+      resetIdle()
+      try {
+        const resp = await netFetch(asset.url, {
+          method: 'GET',
+          headers: {
+            'User-Agent': `sjtu-downloader/${app.getVersion()}`,
+            Accept: 'application/octet-stream,*/*'
+          },
+          signal: controller.signal
+        })
+        if (myGen !== downloadGeneration) return
+        if (resp.status !== 200 || !resp.body) {
+          fail(`下载失败：HTTP ${resp.status}`)
+          return
+        }
+        const contentLength = parseInt(resp.headers.get('content-length') ?? '', 10)
+        const realTotal = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : asset.size
+        loaded = 0
+        const reader = resp.body.getReader()
+        fileStream.on('error', e => fail(e.message))
+        while (true) {
+          resetIdle()
+          const { done, value } = await reader.read()
+          if (myGen !== downloadGeneration) return
+          if (done) break
+          if (value && value.byteLength > 0) {
+            const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+            loaded += buf.length
+            hasher.update(buf)
+            pushProgress(realTotal)
+            if (!fileStream.write(buf)) {
+              await new Promise<void>(resolve => fileStream.once('drain', resolve))
+            }
+          }
+        }
+        if (idleTimer) {
+          clearTimeout(idleTimer)
+          idleTimer = null
+        }
+        await new Promise<void>((resolve, reject) => {
+          fileStream.once('finish', resolve)
+          fileStream.once('error', reject)
+          fileStream.end()
+        })
+        await finalizeDownload(realTotal)
+      } catch (err) {
+        if (idleTimer) clearTimeout(idleTimer)
+        if (myGen !== downloadGeneration) return
+        const msg = err instanceof Error ? err.message : String(err)
+        fail(msg || '下载失败')
+      }
+    })()
+    return { ok: true }
   }
 
   const fetchOnce = (url: string, depth: number): void => {
@@ -268,56 +692,11 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
           hasher.update(chunk)
           pushProgress(realTotal)
         })
+        // [P2-18 Fix] 监听响应流异常与中断，避免半路断流卡死 downloading=true
+        resp.on('error', e => fail(e.message || '下载响应流异常'))
+        resp.on('aborted', () => fail('更新下载连接意外中断'))
         resp.pipe(fileStream)
-        fileStream.on('finish', async () => {
-          if (!downloading || myGen !== downloadGeneration) return
-
-          let expectedHash: string | null = null
-          if (manifestPromise) {
-            try {
-              expectedHash = await manifestPromise
-            } catch {
-              expectedHash = null
-            }
-          }
-          if (!downloading || myGen !== downloadGeneration) return
-
-          downloading = false
-          activeReq = null
-          activeStream = null
-
-          // 数字指纹完整性校验 (C-2)
-          const actualHash = hasher.digest('hex').toLowerCase()
-
-          if (asset.sha256Url && !expectedHash) {
-            try { if (destPath) unlinkSync(destPath) } catch { /* ignore */ }
-            destPath = null
-            verifiedFilePath = null
-            emit('update:failed', { error: '安装包完整性校验失败：无法获取官方发布校验清单，已中止更新以保护系统安全' })
-            return
-          }
-
-          if (expectedHash) {
-            if (actualHash !== expectedHash.toLowerCase()) {
-              try { if (destPath) unlinkSync(destPath) } catch { /* ignore */ }
-              destPath = null
-              verifiedFilePath = null
-              emit('update:failed', { error: '安装包完整性校验失败：文件指纹与发布清单不一致，已中止安装以保护系统安全' })
-              return
-            }
-          } else if (asset.size && loaded !== asset.size) {
-            try { if (destPath) unlinkSync(destPath) } catch { /* ignore */ }
-            destPath = null
-            verifiedFilePath = null
-            emit('update:failed', { error: '更新安装包大小不匹配，文件可能不完整' })
-            return
-          }
-
-          verifiedFilePath = destPath
-          // 最终进度推 100%，再推 ready
-          emit('update:progress', { loaded, total: realTotal, percent: 100 })
-          emit('update:ready', { ok: true })
-        })
+        fileStream.on('finish', () => { void finalizeDownload(realTotal) })
         fileStream.on('error', e => fail(e.message))
       }
     )
@@ -335,6 +714,10 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
 export function cancelUpdate(): void {
   if (installing) return
   downloadGeneration += 1
+  if (activeAbortController) {
+    try { activeAbortController.abort() } catch { /* ignore */ }
+    activeAbortController = null
+  }
   if (activeReq) {
     try { activeReq.destroy() } catch { /* ignore */ }
     activeReq = null
@@ -387,11 +770,18 @@ export function installUpdate(): { ok: boolean; error?: string } {
   try {
     if (process.platform === 'win32') {
       // 复刻 electron-builder NsisUpdater.doInstall：--updated /S /force-run
-      spawn(installerPath, ['--updated', '/S', '--force-run'], {
+      const child = spawn(installerPath, ['--updated', '/S', '--force-run'], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true
-      }).unref()
+      })
+      if (typeof child.on === 'function') {
+        child.on('error', err => {
+          installing = false
+          emit('update:failed', { error: `启动安装程序失败：${err.message}` })
+        })
+      }
+      child.unref()
       // 退出当前进程释放文件锁，让 NSIS 静默覆盖并 --force-run 启动新版本
       setImmediate(() => app.quit())
       return { ok: true }
@@ -481,11 +871,14 @@ function installLinux(appImagePath: string): { ok: boolean; error?: string } {
   }
   try {
     chmodSync(appImagePath, 0o755)
-    // 优先 rename（同文件系统原子替换），跨设备回退 copy（rename 跨设备抛 EXDEV）
+    // 优先 rename（同文件系统原子替换），跨设备先拷到目标同目录临时文件再原子 rename，避免覆盖运行中 AppImage 抛 ETXTBSY（P2-18）
     try {
       renameSync(appImagePath, currentAppImage)
     } catch {
-      copyFileSync(appImagePath, currentAppImage)
+      const stagedPath = `${currentAppImage}.new`
+      copyFileSync(appImagePath, stagedPath)
+      chmodSync(stagedPath, 0o755)
+      renameSync(stagedPath, currentAppImage)
       try { unlinkSync(appImagePath) } catch { /* ignore */ }
     }
   } catch (e) {

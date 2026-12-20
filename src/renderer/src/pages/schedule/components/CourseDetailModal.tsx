@@ -153,7 +153,7 @@ export function CourseDetailModal({ course: propCourse, onClose }: CourseDetailM
                 {course.exams.map(exam => (
                   <div
                     key={exam.id}
-                    className="rounded-xl border border-rose-500/30 bg-rose-500/5 dark:bg-[#2b181c] p-3.5 text-xs space-y-2 shadow-2xs"
+                    className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs space-y-2 shadow-2xs"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="space-y-0.5">

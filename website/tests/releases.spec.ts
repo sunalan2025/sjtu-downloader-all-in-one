@@ -78,6 +78,33 @@ describe('release metadata sync strictness',()=>{
    await fs.rm(dir,{recursive:true,force:true})
   }
  })
+ it('mirrors release metadata with releaseNotes to publicTarget for desktop auto-update clients',async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sjtu-sync-pub-'))
+  const target=pathToFileURL(path.join(dir,'data-release.json'))
+  const publicTarget=pathToFileURL(path.join(dir,'public-release.json'))
+  try{
+   await fs.writeFile(target,JSON.stringify(metadata,null,2))
+   const hash='c'.repeat(64)
+   await syncReleaseMetadata({
+    target,
+    publicTarget,
+    strict:true,
+    request:async(url)=>{
+     if(url.endsWith('SHA256SUMS.txt'))return `${hash} *sjtu-course-downloader-2.5.7-win-x64.exe\n${hash} *SJTU-Downloader-Android-v1.0.2.apk\n`
+     return [
+      {tag_name:'v2.5.7',published_at:'2026-12-17T12:00:00Z',body:'修复自动更新链路',assets:[{name:'SHA256SUMS.txt',browser_download_url:'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.7/SHA256SUMS.txt',size:10},{name:'sjtu-course-downloader-2.5.7-win-x64.exe',browser_download_url:'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.7/sjtu-course-downloader-2.5.7-win-x64.exe',size:123}]},
+      {tag_name:'android-v1.0.2',published_at:'2026-12-15T12:55:29Z',assets:[{name:'SHA256SUMS.txt',browser_download_url:'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.2/SHA256SUMS.txt',size:10},{name:'SJTU-Downloader-Android-v1.0.2.apk',browser_download_url:'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.2/SJTU-Downloader-Android-v1.0.2.apk',size:456}]}
+     ]
+    }
+   })
+   const mirrored=JSON.parse(await fs.readFile(publicTarget,'utf8'))
+   expect(mirrored.desktop.version).toBe('2.5.7')
+   expect(mirrored.desktop.releaseNotes).toBe('修复自动更新链路')
+   expect(mirrored.desktop.assets[0].sha256).toBe(hash)
+  }finally{
+   await fs.rm(dir,{recursive:true,force:true})
+  }
+ })
  it('throws in strict mode when a release channel is missing or checksum download fails',async()=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sjtu-sync-test-'))
   const target=pathToFileURL(path.join(dir,'release-metadata.json'))

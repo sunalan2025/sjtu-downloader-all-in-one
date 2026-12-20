@@ -30,10 +30,12 @@ import type {
   CnmoocCourse,
   CnmoocItem,
   CnmoocSelectedItem,
+  DownloadProgress,
   DownloadTaskSpec
 } from '@shared/types'
 
 const EMPTY_CHAPTERS: CnmoocChapter[] = []
+const EMPTY_PROGRESS: Record<string, DownloadProgress> = {}
 
 const CnmoocItemProgress = memo(function CnmoocItemProgress({
   tid,
@@ -145,7 +147,8 @@ export function classifyCnmoocItem(it: { title: string; itemType: string }, isAu
   return { isVideo, type, displayName }
 }
 
-export function CnmoocBrowser() {
+export function CnmoocBrowser(props?: { isActive?: boolean }) {
+  const isActiveView = props?.isActive !== false
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const toggleSelect = useCallback((taskId: string) => {
     setSelected(prev => {
@@ -279,8 +282,8 @@ export function CnmoocBrowser() {
     })
   }, [courses, searchQuery, courseData])
 
-  // 全部任务到终态时收尾（同时覆盖批量勾选与单条快速下载）
-  useDownloadCompletion(trackedTaskIds, stats.active, true, stats.done, stats.failed)
+  // 全部任务到终态时收尾（绑定 cnmooc 批次归属，避免 Keep-Alive 隐藏态干扰其他页签批次）
+  useDownloadCompletion(trackedTaskIds, stats.active, true, stats.done, stats.failed, 'cnmooc')
 
   // 下载进行中锁定选择
   const onToggle = useCallback((id: string) => {
@@ -345,7 +348,7 @@ export function CnmoocBrowser() {
     }
     if (specs.length === 0) return
 
-    setDownloading(true)
+    setDownloading(true, 'cnmooc')
 
     // [Phase 1] 提交编排收口到领域层 submitDownloadBatch：占位 pending、batchTaskIds、
     // both 镜像、IPC 启动与失败回滚统一处理。
@@ -381,7 +384,7 @@ export function CnmoocBrowser() {
       if (!useAppStore.getState().downloading) {
         useAppStore.getState().resetBatchTaskIds()
       }
-      setDownloading(true)
+      setDownloading(true, 'cnmooc')
       const result = await submitDownloadBatch(specs, {
         isBothMode: downloadMode === 'both',
         existingCloudLinkedIds: curLinked
@@ -404,7 +407,7 @@ export function CnmoocBrowser() {
     useAppStore.getState().markBatchPendingCancelled()
   }, [])
 
-  const progressMap = useAppStore(s => s.progress)
+  const progressMap = useAppStore(s => (isActiveView ? s.progress : EMPTY_PROGRESS))
   const cloudLinkedIds = useAppStore(s => s.cloudLinkedIds)
 
   const netdiskCourses = useMemo<NetdiskCourseItem[]>(() => {

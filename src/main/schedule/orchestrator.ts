@@ -7,6 +7,7 @@ import { writeFileSync } from 'node:fs'
 import type { ScheduleEvent, IcsExportOptions, ScheduleFetchResult, IcsExportResult, JiaowuScheduleResult } from '../../shared/types'
 import { fetchAllScheduleEvents, fetchJiaowuSchedule } from './schedule-fetcher'
 import { generateIcsWithStats } from './ics-generator'
+import { getPlannerStore } from '../planner/planner-store'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 
 let appSession: Electron.Session | null = null
@@ -63,30 +64,42 @@ export function registerScheduleHandlers(
       events: ScheduleEvent[]
     ): Promise<IcsExportResult> => {
       try {
-        let targetPath = options.targetFilePath
-        if (!targetPath) {
-          const win = mainWindowGetter ? mainWindowGetter() : null
-          const todayStr = new Date().toISOString().slice(0, 10)
-          const defName = `SJTU-课表与日程-${todayStr}.ics`
-          const dialogOpts: Electron.SaveDialogOptions = {
-            title: '导出标准日历文件 (.ics)',
-            defaultPath: defName,
-            filters: [
-              { name: 'iCalendar 日历文件 (*.ics)', extensions: ['ics'] },
-              { name: '所有文件 (*.*)', extensions: ['*'] }
-            ]
-          }
-          const res = win
-            ? await dialog.showSaveDialog(win, dialogOpts)
-            : await dialog.showSaveDialog(dialogOpts)
+        // [P2-15 安全加固] 不接受渲染端传入任意系统路径，统一由原生系统保存对话框由用户显式选定 .ics 目标路径
+        const win = mainWindowGetter ? mainWindowGetter() : null
+        const todayStr = new Date().toISOString().slice(0, 10)
+        const defName = `SJTU-课表与日程-${todayStr}.ics`
+        const dialogOpts: Electron.SaveDialogOptions = {
+          title: '导出标准日历文件 (.ics)',
+          defaultPath: defName,
+          filters: [
+            { name: 'iCalendar 日历文件 (*.ics)', extensions: ['ics'] },
+            { name: '所有文件 (*.*)', extensions: ['*'] }
+          ]
+        }
+        const res = win
+          ? await dialog.showSaveDialog(win, dialogOpts)
+          : await dialog.showSaveDialog(dialogOpts)
 
-          if (res.canceled || !res.filePath) {
-            return { ok: false, cancelled: true }
-          }
-          targetPath = res.filePath
+        if (res.canceled || !res.filePath) {
+          return { ok: false, cancelled: true }
+        }
+        const targetPath = res.filePath
+
+        const plannerSnap =
+          options.includePersonalTodos || options.includeJournalSummary
+            ? getPlannerStore().getSnapshot()
+            : null
+        const enrichedOptions: IcsExportOptions = {
+          ...options,
+          ...(options.includePersonalTodos && !options.personalTodos
+            ? { personalTodos: plannerSnap?.manualTodos || [] }
+            : {}),
+          ...(options.includeJournalSummary && !options.journals
+            ? { journals: plannerSnap?.journals || {} }
+            : {})
         }
 
-        const { content: icsText, count, skippedCount } = generateIcsWithStats(events, options)
+        const { content: icsText, count, skippedCount } = generateIcsWithStats(events, enrichedOptions)
         if (count === 0) {
           return { ok: false, error: '当前没有包含有效时间的日程可导出' }
         }

@@ -47,11 +47,15 @@ import {
 } from './canvas/canvas-download-actions'
 
 import { buildNetdiskCourses } from './canvas/canvas-course-mapper'
+import type { DownloadProgress } from '@shared/types'
 
 export type { CourseData }
 export { pptPdfTaskId, buildPptPdfItems }
 
-export function CanvasBrowser() {
+const EMPTY_PROGRESS: Record<string, DownloadProgress> = {}
+
+export function CanvasBrowser(props?: { isActive?: boolean }) {
+  const isActiveView = props?.isActive !== false
   // PERF [split]: 3 separate subscriptions to minimize re-render scope
   // Group 1: rarely-changing state (courses, scan results, config)
   const {
@@ -533,7 +537,7 @@ export function CanvasBrowser() {
   }, [])
 
   const canvasCourseTaskIds = useAppStore(s => s.canvasCourseTaskIds)
-  const progressMap = useAppStore(s => s.progress)
+  const progressMap = useAppStore(s => (isActiveView ? s.progress : EMPTY_PROGRESS))
 
   // ── 导航与选择态解耦：进入子文件夹/分类时自动清空全选态，保持未选择状态 ──
   const handleNavigate = useCallback((next: NetdiskNavState) => {

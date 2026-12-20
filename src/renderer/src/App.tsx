@@ -15,6 +15,7 @@ import {
   useGlobalDownloadCompletion,
   useTodoDeadlineNotifier
 } from './hooks/useSharedBrowserHooks'
+import { clearRestoredBatchActive } from './download/progress'
 import { prefetchCanvasCourses, prefetchCnmoocCourses, prefetchCloudConnection } from './services/prefetch'
 import {
   createBreadcrumbDeduplicator,
@@ -22,6 +23,7 @@ import {
   reportUiBreadcrumb
 } from './utils/ui-telemetry'
 import type { ActiveTab } from '@shared/types'
+import type { BackupSnapshot, BackupSource } from '@shared/backup'
 
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
 const TransferCenter = lazy(() => import('./pages/TransferCenter').then(m => ({ default: m.TransferCenter })))
@@ -83,11 +85,15 @@ export default function App() {
   const handleLogout = useCallback(async () => {
     try {
       await window.api.auth.logout()
+      const st = useAppStore.getState()
+      clearRestoredBatchActive()
       setAuth({ loggedIn: false })
-      resetScanResults()
-      useAppStore.getState().setCloudUserToken(null)
-      useAppStore.getState().setCloudSpaceInfo(null)
-      useAppStore.getState().setCloudConnStatus('idle')
+      resetScanResults({ clearDownloads: true })
+      st.resetCanvasScanResults()
+      st.resetCnmoocScanResults()
+      st.setCloudUserToken(null)
+      st.setCloudSpaceInfo(null)
+      st.setCloudConnStatus('idle')
       setStage('welcome')
     } catch { /* ignore */ }
   }, [setAuth, setStage, resetScanResults])
@@ -245,6 +251,71 @@ export default function App() {
     }
   }, [setAuth, setStage])
 
+  // 主进程个人待办与每日日记统一持久化同步（含一次性从历史 localStorage 无损迁移）
+  useEffect(() => {
+    const plannerApi = window.api?.planner
+    if (!plannerApi) return
+    let active = true
+    void (async () => {
+      try {
+        const currentState = useAppStore.getState()
+        const mig = await plannerApi.migrateFromRenderer({
+          manualTodos: currentState.manualTodos,
+          todoCompletedIds: currentState.todoCompletedIds
+        })
+        if (active && mig?.ok && mig.snapshot) {
+          useAppStore.getState().applyPlannerSnapshot(mig.snapshot)
+        }
+      } catch {
+        /* ignore */
+      }
+    })()
+    const unsubscribe = plannerApi.onChanged?.(snapshot => {
+      if (snapshot) useAppStore.getState().applyPlannerSnapshot(snapshot)
+    })
+    return () => {
+      active = false
+      unsubscribe?.()
+    }
+  }, [])
+
+  // 全局资源库检索索引同步（无论当前停留在哪个栏目，Ctrl+K 随时可直搜已订阅课程与归档资源）
+  useEffect(() => {
+    const backupApi = window.api?.backup
+    if (!backupApi?.snapshot) return
+    const sourceLabels: Record<BackupSource, string> = { canvas: 'Canvas', cnmooc: 'CNMOOC', audited: '旁听' }
+    let mounted = true
+    const syncLibraryIndex = async () => {
+      try {
+        const snap: BackupSnapshot = await backupApi.snapshot('library')
+        if (!mounted || !Array.isArray(snap?.subscriptions)) return
+        const entries = snap.subscriptions.map(sub => {
+          const courseResources = (snap.resources || []).filter(r => r.course.key === sub.course.key)
+          return {
+            key: sub.id,
+            courseKey: sub.course.key,
+            courseName: sub.course.name,
+            platform: sourceLabels[sub.course.source] || sub.course.source,
+            itemCount: courseResources.length,
+            hasUpdates: courseResources.some(r => !sub.lastCheckedAt || r.lastSeenAt >= sub.lastCheckedAt),
+            fileNames: courseResources.slice(0, 60).map(r => r.spec.fileName)
+          }
+        })
+        useAppStore.getState().setLibrarySearchEntries(entries)
+      } catch {
+        /* ignore */
+      }
+    }
+    void syncLibraryIndex()
+    const unsub = backupApi.onChanged?.(() => {
+      void syncLibraryIndex()
+    })
+    return () => {
+      mounted = false
+      unsub?.()
+    }
+  }, [])
+
   const prefetchedRef = useRef(false)
   useEffect(() => {
     if (stage !== 'browser') {
@@ -302,17 +373,17 @@ export default function App() {
                   {activeTab === 'library' && <ResourceLibrary />}
                   {visitedTabs.has('audited') && (
                     <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'audited' ? 'flex' : 'hidden'}`}>
-                      <AuditedCourses />
+                      <AuditedCourses isActive={activeTab === 'audited'} />
                     </div>
                   )}
                   {visitedTabs.has('canvas') && (
                     <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'canvas' ? 'flex' : 'hidden'}`}>
-                      <CanvasBrowser />
+                      <CanvasBrowser isActive={activeTab === 'canvas'} />
                     </div>
                   )}
                   {visitedTabs.has('cnmooc') && (
                     <div className={`h-full min-h-0 min-w-0 w-full flex-col ${activeTab === 'cnmooc' ? 'flex' : 'hidden'}`}>
-                      <CnmoocBrowser />
+                      <CnmoocBrowser isActive={activeTab === 'cnmooc'} />
                     </div>
                   )}
                   {visitedTabs.has('schedule') && (

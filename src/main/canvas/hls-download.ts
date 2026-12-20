@@ -4,7 +4,8 @@
  * 对应 Python module_videos.py 的 HLS 流捕获 / segment 下载 / ts 拼接 / mp4 转换。
  * 使用 hidden BrowserWindow 捕获 m3u8，用 node:https 下载 segments。
  */
-import { existsSync, openSync, renameSync, statSync, unlinkSync, writeSync, closeSync } from 'node:fs'
+import { existsSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import { open as openAsync, type FileHandle } from 'node:fs/promises'
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https'
 import { execFile, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
@@ -68,12 +69,22 @@ export interface HlsProgress {
 
 // ─── m3u8 捕获 ──────────────────────────────────────────────
 
+/** 串行化 captureM3u8 对共享 session.webRequest.onCompleted 的占用，防止并发互相清掉监听器或串视频（P1-05） */
+let captureM3u8Tail: Promise<void> = Promise.resolve()
+
 /** 打开 iframe URL，监听网络请求捕获 .m3u8 地址 */
 export async function captureM3u8(
   ses: Electron.Session,
   iframeUrl: string,
   timeoutMs = 20_000
 ): Promise<string | null> {
+  const prev = captureM3u8Tail
+  let releaseLock!: () => void
+  captureM3u8Tail = new Promise<void>(resolve => {
+    releaseLock = resolve
+  })
+  await prev
+
   const win = new BrowserWindow({
     show: false,
     width: 800,
@@ -81,13 +92,21 @@ export async function captureM3u8(
     webPreferences: { session: ses, nodeIntegration: false, contextIsolation: true }
   })
 
+  const targetWebContentsId = win.webContents?.id
   const captured: string[] = []
 
-  // 用 webRequest 监听完成的请求，过滤 m3u8
+  // 用 webRequest 监听完成的请求，按 webContentsId 隔离并过滤 m3u8
   const filter = { urls: ['*://*/*'] }
   const listener = (
     _details: Electron.OnCompletedListenerDetails
   ): void => {
+    if (
+      typeof targetWebContentsId === 'number' &&
+      typeof _details.webContentsId === 'number' &&
+      _details.webContentsId !== targetWebContentsId
+    ) {
+      return
+    }
     const url = _details.url
     // [Bug 32 Fix] 更精确匹配：排除 .m3u8.key（加密密钥）和其他非 m3u8 资源
     // 只匹配路径或查询参数中以 .m3u8 结尾（可带 ? 或 # 之后的内容）的 URL
@@ -114,15 +133,16 @@ export async function captureM3u8(
     }
     return null
   } finally {
-    // [Bug Fix] 移除监听器：将 filter 闭包捕获，finally 中传 null listener 覆盖
-    ses.webRequest.onCompleted(filter, null)
-    win.destroy()
+    // [Bug Fix] 移除监听器：已通过 captureM3u8Tail 串行锁隔离，释放后才允许下一次捕获挂载
+    try { ses.webRequest.onCompleted(filter, null) } catch { /* ignore */ }
+    try { if (!win.isDestroyed()) win.destroy() } catch { /* ignore */ }
+    releaseLock()
   }
 }
 
 // ─── m3u8 解析 ──────────────────────────────────────────────
 
-/** 跟随 master playlist 走到 media playlist，DNS/网络错误时重试 */
+/** 跟随 master playlist 走到 media playlist，校验状态码/#EXTM3U/超时并对网络与 429/5xx 错误重试（P1-07） */
 export async function resolveM3u8(
   ses: Electron.Session,
   m3u8Url: string,
@@ -132,9 +152,14 @@ export async function resolveM3u8(
 ): Promise<{ mediaUrl: string; body: string }> {
   let url = m3u8Url
   const MAX_FETCH_RETRIES = 3
+  const M3U8_TIMEOUT_MS = 20_000
   for (let i = 0; i < maxDepth; i++) {
     for (let retry = 0; retry <= MAX_FETCH_RETRIES; retry++) {
       if (signal?.aborted) throw new Error('AbortError')
+      const reqController = new AbortController()
+      const onCallerAbort = (): void => reqController.abort()
+      signal?.addEventListener('abort', onCallerAbort, { once: true })
+      const timer = setTimeout(() => reqController.abort(new Error('m3u8 timeout')), M3U8_TIMEOUT_MS)
       try {
         const fetchFn = (ses && typeof ses.fetch === 'function') ? ses.fetch.bind(ses) : fetch
         const targetUrl = wrapWorkerProxyUrl(url, privateWorker)
@@ -144,10 +169,22 @@ export async function resolveM3u8(
         }
         const resp = await fetchFn(targetUrl, {
           headers: fetchHeaders,
-          signal
+          signal: reqController.signal
         })
+        if (typeof resp.status === 'number' && (resp.status < 200 || resp.status >= 300)) {
+          throw new Error(`m3u8 HTTP ${resp.status}`)
+        }
+        const ct = typeof resp.headers?.get === 'function' ? (resp.headers.get('content-type') || '').toLowerCase() : ''
         const text = await resp.text()
         if (signal?.aborted) throw new Error('AbortError')
+        const trimmedStart = text.trimStart()
+        if (
+          ct.includes('text/html') ||
+          /^<!doctype\s+html|^<html\b/i.test(trimmedStart) ||
+          !trimmedStart.startsWith('#EXTM3U')
+        ) {
+          throw new Error('m3u8 响应内容无效（非标准 #EXTM3U 播放列表）')
+        }
         // 如果有 #EXT-X-STREAM-INF，是 master playlist → 取第一个 variant
         if (/^#EXT-X-STREAM-INF/m.test(text)) {
           for (const line of text.split('\n')) {
@@ -162,20 +199,27 @@ export async function resolveM3u8(
         }
         break // 成功，跳出重试循环
       } catch (err) {
-        if (signal?.aborted || (err instanceof Error && (err.name === 'AbortError' || err.message === 'AbortError'))) {
+        if (signal?.aborted || (err instanceof Error && err.message === 'AbortError')) {
           throw new Error('AbortError')
         }
         const msg = err instanceof Error ? err.message : ''
+        const isTimeout =
+          (err instanceof Error && err.name === 'AbortError') ||
+          /timeout|ETIMEDOUT/i.test(msg)
         const isDns = /ENOTFOUND|getaddrinfo|EAI_AGAIN|ERR_NAME_NOT_RESOLVED/i.test(msg)
-        const isNet = /socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|timeout|EPIPE/i.test(msg)
-        if ((isDns || isNet) && retry < MAX_FETCH_RETRIES) {
+        const isNet = /socket hang up|ECONNRESET|ECONNREFUSED|EPIPE/i.test(msg)
+        const isTransientHttp = /m3u8 HTTP (?:429|5\d\d)\b/.test(msg)
+        if ((isDns || isNet || isTimeout || isTransientHttp) && retry < MAX_FETCH_RETRIES) {
           const delay = Math.pow(2, retry) * 1000
-          const label = isDns ? 'DNS 解析失败' : '网络错误'
+          const label = isDns ? 'DNS 解析失败' : isTransientHttp ? '服务端限流/临时故障' : '网络/超时错误'
           console.warn(`[hls:m3u8] ${label}，${delay / 1000}s 后重试 (${retry + 1}/${MAX_FETCH_RETRIES}): ${msg}`)
           await sleep(delay, signal)
           continue
         }
         throw err
+      } finally {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onCallerAbort)
       }
     }
   }
@@ -218,8 +262,8 @@ export async function downloadHls(
   onProgress?.({ phase: 'downloading', segmentsDone: 0, segmentsTotal: segments.length, bytesWritten: 0 })
 
   const tmpPath = destPath + '.part'
-  // 打开文件描述符，支持 positional write
-  let fd = openSync(tmpPath, 'w')
+  // 异步文件句柄按序顺序写入，避免 writeSync 阻塞主进程事件循环（P2-12）
+  let fh: FileHandle | null = await openAsync(tmpPath, 'w')
 
   // drain-queue: writeIdx = 下一个要写入磁盘的 segment 序号
   let writeIdx = 0
@@ -228,6 +272,7 @@ export async function downloadHls(
   let done = 0
   let bytesWritten = 0
   let writeError: Error | null = null
+  let writeChain: Promise<void> = Promise.resolve()
 
   const MAX_AHEAD_SEGMENTS = 5
   const MAX_BUFFERED_BYTES = 50 * 1024 * 1024 // 50MB
@@ -240,20 +285,27 @@ export async function downloadHls(
     return sum
   }
 
-  /** 尝试按序 flush 已缓冲的 segment 到磁盘 */
-  const flushSequential = (): void => {
-    while (pendingWrites.has(writeIdx)) {
-      const buf = pendingWrites.get(writeIdx)!
-      pendingWrites.delete(writeIdx)
-      try {
-        writeSync(fd, buf, 0, buf.length, writeOffset)
-      } catch (err) {
-        writeError = err instanceof Error ? err : new Error(String(err))
-        return
+  /** 串行化异步顺序刷盘：单写入链保证位置偏移严格递增且不阻塞事件循环 */
+  const scheduleFlushSequential = (): Promise<void> => {
+    writeChain = writeChain.then(async () => {
+      while (!writeError && fh && pendingWrites.has(writeIdx)) {
+        const buf = pendingWrites.get(writeIdx)!
+        pendingWrites.delete(writeIdx)
+        try {
+          let written = 0
+          while (written < buf.length) {
+            const res = await fh.write(buf, written, buf.length - written, writeOffset + written)
+            written += res.bytesWritten
+          }
+        } catch (err) {
+          writeError = err instanceof Error ? err : new Error(String(err))
+          return
+        }
+        writeOffset += buf.length
+        writeIdx++
       }
-      writeOffset += buf.length
-      writeIdx++
-    }
+    })
+    return writeChain
   }
 
   let abortHandler: (() => void) | null = null
@@ -299,7 +351,7 @@ export async function downloadHls(
           pendingWrites.set(i, data)
           done++
           bytesWritten += data.length
-          flushSequential()
+          void scheduleFlushSequential()
           onProgress?.({
             phase: 'downloading',
             segmentsDone: done,
@@ -310,6 +362,7 @@ export async function downloadHls(
       })())
     }
     await Promise.allSettled(workers)
+    await scheduleFlushSequential()
 
     if (signal && abortHandler) {
       signal.removeEventListener('abort', abortHandler)
@@ -318,20 +371,18 @@ export async function downloadHls(
     if (signal?.aborted) throw new Error('AbortError')
     if (firstErr.err) throw firstErr.err
     if (writeError) throw writeError
-    // 最终 flush（理论上 flushSequential 在最后一个 worker 中已完成）
-    flushSequential()
-    if (writeError) throw writeError
     if (writeIdx < segments.length) throw new Error('segment 下载缺失（并发任务异常终止）')
 
-    closeSync(fd)
-    fd = -1 // 标记已关闭，finally 中不再 close
+    await fh.close()
+    fh = null
     renameSync(tmpPath, destPath)
   } catch (err) {
     if (signal && abortHandler) {
       signal.removeEventListener('abort', abortHandler)
     }
-    // 清理：关闭 fd + 删除 .part
-    if (fd >= 0) { try { closeSync(fd) } catch { /* ignore */ } }
+    await writeChain.catch(() => undefined)
+    // 清理：关闭文件句柄 + 删除 .part
+    if (fh) { try { await fh.close() } catch { /* ignore */ } ; fh = null }
     try { unlinkSync(tmpPath) } catch { /* ignore */ }
     throw err
   }
@@ -422,9 +473,19 @@ function fetchSegment(
             return
           }
           if (resp.statusCode && (resp.statusCode < 200 || resp.statusCode >= 300)) {
+            const sc = resp.statusCode
             resp.resume()
+            // [P1-07 Fix] 对 429 / 5xx 临时错误做指数退避重试，避免瞬时限流导致整集失败
+            if ((sc === 429 || sc >= 500) && retryCount < maxRetries) {
+              const retryAfter = resp.headers['retry-after']
+              const raSec = typeof retryAfter === 'string' && /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter.trim()) : 0
+              const delay = raSec > 0 ? Math.min(raSec * 1000, 15_000) : Math.pow(2, retryCount) * 1000
+              console.warn(`[hls:segment] HTTP ${sc}，${delay / 1000}s 后重试 (${retryCount + 1}/${maxRetries})`)
+              activeTimer = setTimeout(() => attempt(retryCount + 1), delay)
+              return
+            }
             cleanup()
-            reject(new Error(`Segment HTTP ${resp.statusCode}`))
+            reject(new Error(`Segment HTTP ${sc}`))
             return
           }
           const chunks: Buffer[] = []

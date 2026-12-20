@@ -39,7 +39,7 @@ export function UndatedAssignmentsDrawer({
       </button>
 
       {isOpen && (
-        <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-2xl border border-bd-strong bg-surface-1 dark:bg-[#1c1c1e] p-4 shadow-2xl z-50 transition-all duration-150 animate-in fade-in zoom-in-95 font-sans">
+        <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-2xl border border-bd-strong bg-surface-1 p-4 shadow-2xl z-50 transition-all duration-150 animate-in fade-in zoom-in-95 font-sans">
           <div className="flex items-center justify-between border-b border-bd pb-2.5 mb-3">
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-text-1">📌 未标注日期的作业</span>

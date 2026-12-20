@@ -82,7 +82,7 @@ export interface CourseSlice {
   setScan: (s: ScanState, msg?: string) => void
   setCourses: (c: Course[]) => void
   setTasksForCourse: (id: number, t: VideoTask[]) => void
-  resetScanResults: () => void
+  resetScanResults: (opts?: { clearDownloads?: boolean }) => void
   setSelected: (s: Set<string>) => void
   toggleSelect: (taskId: string) => void
   toggleSelectMany: (ids: string[], on: boolean) => void
@@ -179,8 +179,11 @@ export const createCourseSlice: StateCreator<AppState, [], [], CourseSlice> = se
   setCourses: courses => set({ courses }),
   setTasksForCourse: (id, tasks) =>
     set(state => ({ tasksByCourse: { ...state.tasksByCourse, [id]: tasks } })),
-  resetScanResults: () => {
-    resetProgressPendingBuffer()
+  resetScanResults: opts => {
+    const clearDownloads = Boolean(opts?.clearDownloads)
+    if (clearDownloads) {
+      resetProgressPendingBuffer()
+    }
     set({
       scanState: 'idle',
       scanMessage: '',
@@ -188,8 +191,15 @@ export const createCourseSlice: StateCreator<AppState, [], [], CourseSlice> = se
       tasksByCourse: {},
       selected: new Set<string>(),
       expandedCourses: new Set<number>(),
-      progress: {},
-      downloading: false
+      ...(clearDownloads
+        ? {
+            progress: {},
+            downloading: false,
+            downloadBatchOwner: null,
+            batchTaskIds: [],
+            cloudLinkedIds: {}
+          }
+        : {})
     })
   },
   setSelected: selected => set({ selected }),
@@ -255,7 +265,6 @@ export const createCourseSlice: StateCreator<AppState, [], [], CourseSlice> = se
       return { canvasCourseCategorySelections: next }
     }),
   resetCanvasScanResults: () => {
-    resetProgressPendingBuffer()
     set({
       canvasCourses: [],
       canvasScanState: 'idle',
@@ -304,7 +313,6 @@ export const createCourseSlice: StateCreator<AppState, [], [], CourseSlice> = se
     set(state => ({ cnmoocCourseData: { ...state.cnmoocCourseData, [id]: data } })),
   setCnmoocResourceFilter: cnmoocResourceFilter => set({ cnmoocResourceFilter }),
   resetCnmoocScanResults: () => {
-    resetProgressPendingBuffer()
     set({
       cnmoocCourses: [],
       cnmoocScanState: 'idle',

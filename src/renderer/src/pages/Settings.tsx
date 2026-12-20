@@ -187,23 +187,34 @@ export function Settings({
     await loadCredentials()
   }
 
-  // --- 更新相关 ---
+  // --- 更新相关（与顶栏共享全局更新状态，强制刷新不吃失败缓存） ---
   const [updateChecking, setUpdateChecking] = useState(false)
   const [updateMessage, setUpdateMessage] = useState<string | null>(null)
+  const [updateMessageError, setUpdateMessageError] = useState(false)
 
   const handleManualCheckUpdate = async (): Promise<void> => {
     if (typeof window === 'undefined' || !window.api?.checkUpdate) return
     setUpdateChecking(true)
     setUpdateMessage(null)
+    setUpdateMessageError(false)
     try {
-      const r = await window.api.checkUpdate()
-      if (r.hasUpdate) {
-        setUpdateMessage(`发现新版本 v${r.latestVersion}！`)
+      const r = await window.api.checkUpdate({ force: true })
+      const st = useAppStore.getState()
+      if (r.error) {
+        setUpdateMessageError(true)
+        setUpdateMessage(`检查更新失败：${r.error}，请检查网络或稍后重试`)
+        return
+      }
+      st.setUpdateRuntime({ updateInfo: r })
+      if (r.hasUpdate && r.latestVersion) {
+        setUpdateMessage(`发现新版本 v${r.latestVersion}`)
       } else {
         setUpdateMessage('当前已是最新版本，无需更新。')
       }
-    } catch {
-      setUpdateMessage('检查更新失败，请确认网络连接后重试。')
+    } catch (err) {
+      setUpdateMessageError(true)
+      const reason = err instanceof Error ? err.message : '网络连接异常'
+      setUpdateMessage(`检查更新失败：${reason}，请检查网络或稍后重试`)
     } finally {
       setUpdateChecking(false)
     }
@@ -296,6 +307,7 @@ export function Settings({
               <AboutSection
                 updateChecking={updateChecking}
                 updateMessage={updateMessage}
+                updateMessageError={updateMessageError}
                 handleManualCheckUpdate={handleManualCheckUpdate}
               />
             )}

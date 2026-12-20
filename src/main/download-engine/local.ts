@@ -42,7 +42,9 @@ import {
   sharedActiveCount,
   isHlsStreamTask,
   workerConfigByTask,
-  shouldClearResolvedUrl
+  shouldClearResolvedUrl,
+  registerDownloadSchedulers,
+  rescheduleAllQueues
 } from './shared'
 import { cdnFetchOnce, type CdnFetchContext, type CdnFetchCallbacks } from './cdn-fetch'
 import { downloadHlsVideo, extractAudioFromVideo } from '../canvas/hls-download'
@@ -128,11 +130,15 @@ export function scheduleNext(): void {
       t.resp = undefined
       t.ws = undefined
       t.cancel = undefined
-      notifyConcurrencySlotAvailable()
-      scheduleNext()
+      rescheduleAllQueues()
     })
   }
 }
+
+registerDownloadSchedulers({
+  scheduleLocal: scheduleNext,
+  notifyHlsSlot: notifyConcurrencySlotAvailable
+})
 
 async function runTask(t: TaskRuntime): Promise<void> {
   const strategy = conflictStrategyByTask.get(t.spec.taskId) ?? 'skip'
@@ -192,6 +198,14 @@ async function runTask(t: TaskRuntime): Promise<void> {
         message: mirrorState === 'skipped' ? '已跳过' : mirrorState === 'cancelled' ? '已取消' : '本地解析直链失败，未转存云盘'
       })
     }
+    return
+  }
+  // [P0-02 Fix] 解析 await 返回后二次校验任务身份与状态，防止已暂停/已取消/已被替换的旧 runtime 强行复活
+  if (
+    tasks.get(t.spec.taskId) !== t ||
+    (t.state as DownloadState) === 'paused' ||
+    (t.state as DownloadState) === 'cancelled'
+  ) {
     return
   }
   updateBackupRuntimeSpec(t.spec, t.filePath, t.partPath)
@@ -277,21 +291,30 @@ async function runTask(t: TaskRuntime): Promise<void> {
           console.warn(`[download] ${errLabel}，${delay / 1000}s 后重试 (${attempt + 1}/${MAX_DL_RETRIES})`)
           emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: t.received, total: t.total, message: `${errLabel}，${delay / 1000}s 后重试 (${attempt + 1}/${MAX_DL_RETRIES})` })
           await new Promise<void>(resolve => {
-            const timer = setTimeout(() => {
+            if (!t.retrySettlers) t.retrySettlers = new Set()
+            let done = false
+            const finish = (): void => {
+              if (done) return
+              done = true
+              clearTimeout(timer)
               t.retryTimers.delete(timer)
+              t.retrySettlers?.delete(finish)
               resolve()
-            }, delay)
+            }
+            const timer = setTimeout(finish, delay)
             t.retryTimers.add(timer)
+            t.retrySettlers.add(finish)
           })
-          if (t.state !== 'downloading') throw retryErr // 等待期间被 pause/cancel
+          if (tasks.get(t.spec.taskId) !== t || t.state !== 'downloading') throw retryErr // 等待期间被 pause/cancel
           continue
         }
         throw retryErr
       }
     }
-    // 校验完整性并转正落盘 (R2-F4)
+    // 校验完整性并转正落盘 (R2-F4 / P1-04：已知总大小时校验不小于 t.total)
     try {
-      assertDownloadIntegrity(t.partPath, 1, isHtmlExtension(t.filePath))
+      const expectedMinBytes = t.total > 0 ? t.total : 1
+      assertDownloadIntegrity(t.partPath, expectedMinBytes, isHtmlExtension(t.filePath))
     } catch (integrityErr) {
       try {
         unlinkSync(t.partPath)
@@ -482,6 +505,15 @@ function downloadStream(t: TaskRuntime): Promise<void> {
         }
         return true
       },
+      onInvalidRange: (resp) => {
+        resp.resume()
+        try { unlinkSync(t.partPath) } catch { /* ignore */ }
+        resumeFrom = 0
+        t.received = 0
+        t.spec.httpValidator = undefined
+        cdnFetchOnce(t.spec.url, 0, rlRetries, ctx, cb)
+        return true
+      },
       onResponse: (resp, total, status) => {
         t.total = total
         emitProgress({
@@ -558,7 +590,13 @@ function downloadStream(t: TaskRuntime): Promise<void> {
         resp.on('end', () => {
           // resp 被 cancelTask/pauseTask destroy 后仍可能触发 end；
           // 此时 ok() 会导致 runTask 误走 renameSync 干扰新 TaskRuntime
-          if (!resp.destroyed) ws.end(() => ok())
+          if (resp.destroyed) return
+          // [P1-04 Fix] 校验连接完整结束且未发生半路截断
+          if (resp.complete === false || (t.total > 0 && t.received < t.total)) {
+            fail(new Error(`下载流提前中断（已接收 ${t.received}/${t.total} 字节）`))
+            return
+          }
+          ws.end(() => ok())
         })
         resp.on('error', fail)
       },

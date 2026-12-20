@@ -56,20 +56,29 @@ async function cosPut(
   headers: Record<string, string>,
   data: Buffer,
   maxRetries = 2,
-  onReq?: (req: ClientRequest) => void
+  onReq?: (req: ClientRequest) => void,
+  isAborted?: () => boolean,
+  sleepFn?: (ms: number) => Promise<void>
 ): Promise<{ status: number; body: string }> {
   let lastErr: unknown
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (isAborted?.()) throw new Error('aborted')
     try {
       return await cosPutOnce(url, headers, data, onReq)
     } catch (err) {
+      if (isAborted?.()) throw new Error('aborted')
       lastErr = err
       const msg = err instanceof Error ? err.message : String(err)
       const retryable = /timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|ENOTFOUND|EAI_AGAIN/i.test(msg)
       if (!retryable || attempt === maxRetries) throw err
       const delay = Math.pow(2, attempt) * 1000
       console.warn(`[cloudpan:cos] 分片上传网络错误，${delay / 1000}s 后重试 (${attempt + 1}/${maxRetries}): ${msg}`)
-      await new Promise(r => setTimeout(r, delay))
+      if (sleepFn) {
+        await sleepFn(delay)
+      } else {
+        await new Promise(r => setTimeout(r, delay))
+      }
+      if (isAborted?.()) throw new Error('aborted')
     }
   }
   throw lastErr
@@ -86,12 +95,18 @@ export interface UploadSessionState {
   nextPart: number
   bytesReceived: number
   uploadedParts: number[]
+  /** 源文件一致性指纹（防源文件被替换/截断后错误续传拼接出损坏文件） */
+  sourceSize?: number
+  sourceMtimeMs?: number
+  etag?: string
+  lastModified?: string
 }
 
 export interface ChunkedUploader {
   readonly bytesReceived: number
   readonly uploadedParts: Set<number>
   getState(): UploadSessionState
+  setSourceMeta?(meta: { sourceSize?: number; sourceMtimeMs?: number; etag?: string; lastModified?: string }): void
   uploadChunk(chunk: Buffer): Promise<void>
   confirm(): Promise<CloudPanConfirmResult>
   /** 中止当前在途的 COS 分片 PUT 请求（pause/cancel 时调用，让上传立即停下）。 */
@@ -243,10 +258,36 @@ function buildUploader(
   const trackedParts = alreadyUploaded ?? new Set<number>()
   let activeCred = cred
 
+  // 当前在途的 COS PUT 请求句柄与持久中止状态；abort() 立即终止网络与所有退避等待（P1-02）
+  let activePutReq: ClientRequest | undefined
+  let aborted = false
+  const abortWakeups = new Set<() => void>()
+  let sourceMeta: { sourceSize?: number; sourceMtimeMs?: number; etag?: string; lastModified?: string } = {}
+
+  const abortableSleep = (ms: number): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (aborted) {
+        reject(new Error('aborted'))
+        return
+      }
+      const onAbort = (): void => {
+        clearTimeout(timer)
+        abortWakeups.delete(onAbort)
+        reject(new Error('aborted'))
+      }
+      const timer = setTimeout(() => {
+        abortWakeups.delete(onAbort)
+        if (aborted) reject(new Error('aborted'))
+        else resolve()
+      }, ms)
+      abortWakeups.add(onAbort)
+    })
+
   /** renew 上传会话凭证，[R3-F4] 支持动态刷新 accessToken 避免长时间大文件上传中会话凭证过期；
    *  400 时等待后重试（网络抖动导致会话暂时不可用）；
    *  [Bug 31 Fix] 若两次 400，则上传会话可能已过期（COS 服务端清理），抛出明确错误。 */
   async function renewWithRetry(pn: number): Promise<CloudPanStartUploadResult> {
+    if (aborted) throw new Error('aborted')
     const body = { partNumberRange: Array.from({ length: MAX_PARTS_PER_REQ }, (_, i) => pn + i) }
     if (userToken) {
       try {
@@ -255,19 +296,22 @@ function buildUploader(
         // fallback to current activeCred
       }
     }
+    if (aborted) throw new Error('aborted')
     const currentRenewUrl = `${PAN_BASE}/api/v1/file/${activeCred.libraryId}/${activeCred.spaceId}/${confirmKey}?renew&access_token=${activeCred.accessToken}`
     try {
       return await api<CloudPanStartUploadResult>(currentRenewUrl, { method: 'POST', body })
     } catch (err) {
+      if (aborted) throw new Error('aborted')
       if (err instanceof Error && (err.message.includes('HTTP 401') || err.message.includes('401'))) {
         if (userToken) {
           activeCred = await ensureCred(userToken, true)
+          if (aborted) throw new Error('aborted')
           const retryRenewUrl = `${PAN_BASE}/api/v1/file/${activeCred.libraryId}/${activeCred.spaceId}/${confirmKey}?renew&access_token=${activeCred.accessToken}`
           return await api<CloudPanStartUploadResult>(retryRenewUrl, { method: 'POST', body })
         }
       }
       if (err instanceof Error && err.message.includes('HTTP 400')) {
-        await new Promise(r => setTimeout(r, 3000))
+        await abortableSleep(3000)
         try {
           return await api<CloudPanStartUploadResult>(currentRenewUrl, { method: 'POST', body })
         } catch {
@@ -278,15 +322,15 @@ function buildUploader(
     }
   }
 
-  // 当前在途的 COS PUT 请求句柄；abort() 用它立即中止上传
-  let activePutReq: ClientRequest | undefined
-
   return {
     get bytesReceived() {
       return bytesReceived
     },
     get uploadedParts() {
       return new Set(trackedParts)
+    },
+    setSourceMeta(meta): void {
+      sourceMeta = { ...sourceMeta, ...meta }
     },
     getState(): UploadSessionState {
       return {
@@ -296,28 +340,43 @@ function buildUploader(
         cosPath,
         nextPart,
         bytesReceived,
-        uploadedParts: [...trackedParts]
+        uploadedParts: [...trackedParts],
+        ...(sourceMeta.sourceSize !== undefined ? { sourceSize: sourceMeta.sourceSize } : {}),
+        ...(sourceMeta.sourceMtimeMs !== undefined ? { sourceMtimeMs: sourceMeta.sourceMtimeMs } : {}),
+        ...(sourceMeta.etag ? { etag: sourceMeta.etag } : {}),
+        ...(sourceMeta.lastModified ? { lastModified: sourceMeta.lastModified } : {})
       }
     },
     abort(): void {
+      aborted = true
       try {
         activePutReq?.destroy(new Error('aborted'))
       } catch {
         /* ignore */
       }
       activePutReq = undefined
+      for (const wake of Array.from(abortWakeups)) {
+        try { wake() } catch { /* ignore */ }
+      }
+      abortWakeups.clear()
     },
     async uploadChunk(chunk: Buffer): Promise<void> {
+      if (aborted) throw new Error('aborted')
       const pn = nextPart
       const now = Date.now()
       if (expiration - now < 30_000 || !parts[String(pn)]) {
         const r = await renewWithRetry(pn)
+        if (aborted) throw new Error('aborted')
         parts = r.parts
         expiration = new Date(r.expiration).getTime()
       }
       const pi = parts[String(pn)]
       if (!pi) throw new Error(`No credential for part ${pn}`)
       const trackReq = (req: ClientRequest): void => {
+        if (aborted) {
+          try { req.destroy(new Error('aborted')) } catch { /* ignore */ }
+          return
+        }
         activePutReq = req
       }
       // COS PUT 带单次重试
@@ -326,12 +385,16 @@ function buildUploader(
         { ...pi.headers, 'Content-Type': 'application/octet-stream' },
         chunk,
         2,
-        trackReq
+        trackReq,
+        () => aborted,
+        abortableSleep
       )
       activePutReq = undefined
+      if (aborted) throw new Error('aborted')
       if (resp.status < 200 || resp.status >= 300) {
         // renew 凭证后重试一次
         const r2 = await renewWithRetry(pn)
+        if (aborted) throw new Error('aborted')
         parts = r2.parts
         expiration = new Date(r2.expiration).getTime()
         const pi2 = parts[String(pn)]
@@ -341,9 +404,12 @@ function buildUploader(
           { ...pi2.headers, 'Content-Type': 'application/octet-stream' },
           chunk,
           2,
-          trackReq
+          trackReq,
+          () => aborted,
+          abortableSleep
         )
         activePutReq = undefined
+        if (aborted) throw new Error('aborted')
         if (resp.status < 200 || resp.status >= 300) {
           throw new Error(`COS PUT part ${pn}: HTTP ${resp.status} - ${resp.body.slice(0, 200)}`)
         }
@@ -353,12 +419,14 @@ function buildUploader(
       bytesReceived += chunk.length
     },
     async confirm(): Promise<CloudPanConfirmResult> {
+      if (aborted) throw new Error('aborted')
       // COS 在收到 confirm 请求后需要时间整合分片，偶尔会返回 MultipartUploadIncomplete；
       // 网络抖动也可能导致 400/5xx/超时。多次指数退避重试以提升末段鲁棒性。
       const MAX_CONFIRM_RETRIES = 4
       const confirmConflictStrategy = conflictStrategy === 'overwrite' ? 'overwrite' : 'ask'
       let lastErr: unknown
       for (let attempt = 0; attempt < MAX_CONFIRM_RETRIES; attempt++) {
+        if (aborted) throw new Error('aborted')
         if (userToken) {
           try {
             activeCred = await ensureCred(userToken)
@@ -366,10 +434,12 @@ function buildUploader(
             // fallback to current activeCred
           }
         }
+        if (aborted) throw new Error('aborted')
         const url = `${PAN_BASE}/api/v1/file/${activeCred.libraryId}/${activeCred.spaceId}/${confirmKey}?confirm&conflict_resolution_strategy=${confirmConflictStrategy}&access_token=${activeCred.accessToken}`
         try {
           return await api<CloudPanConfirmResult>(url, { method: 'POST' })
         } catch (err) {
+          if (aborted) throw new Error('aborted')
           lastErr = err
           const msg = err instanceof Error ? err.message : String(err)
           if (confirmConflictStrategy === 'ask' && (msg.includes('SameNameDirectoryOrFileExists') || msg.includes('HTTP 409'))) {
@@ -393,7 +463,7 @@ function buildUploader(
           console.warn(
             `[cloudpan:confirm] 整合失败(${msg.slice(0, 80)})，${delay / 1000}s 后重试 (${attempt + 1}/${MAX_CONFIRM_RETRIES - 1})`
           )
-          await new Promise(r => setTimeout(r, delay))
+          await abortableSleep(delay)
         }
       }
       throw lastErr
@@ -442,84 +512,121 @@ export async function uploadLocalFileToCloud(
     throw new Error('aborted')
   }
 
-  let uploader: ChunkedUploader
-  if (customUploader) {
-    uploader = customUploader
-  } else if (options?.resumeState) {
-    try {
-      uploader = await resumeChunkedUpload(userToken, options.resumeState, conflictStrategy)
-    } catch (resumeErr) {
-      const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
-      if (/HTTP 400|HTTP 404|已过期|NoSuchUpload|InvalidArgument/i.test(msg)) {
-        options.onSessionFallback?.('云盘分片会话已过期，已自动切换为从头安全重传')
-        const segments = remotePath.split('/')
-        const folderSegments = segments.slice(0, -1)
-        if (folderSegments.length > 0) await ensureFolderPath(userToken, ...folderSegments)
-        if (conflictStrategy === 'overwrite') await deleteCloudFile(userToken, remotePath).catch(() => undefined)
-        uploader = await startChunkedUpload(userToken, remotePath, conflictStrategy)
-      } else {
-        throw resumeErr
-      }
-    }
-  } else {
-    // 确保父目录存在（逐级创建）
-    const segments = remotePath.split('/')
-    const folderSegments = segments.slice(0, -1) // 去掉文件名，保留目录层级
-    if (folderSegments.length > 0) {
-      await ensureFolderPath(userToken, ...folderSegments)
-    }
-
-    // overwrite：先删远端同名文件（404 幂等）
-    if (conflictStrategy === 'overwrite') {
-      await deleteCloudFile(userToken, remotePath).catch(() => undefined)
-    }
-
-    uploader = await startChunkedUpload(userToken, remotePath, conflictStrategy)
-  }
-
-  options?.onUploaderReady?.(uploader)
-  const onAbort = (): void => {
-    uploader.abort()
-  }
-  options?.signal?.addEventListener('abort', onAbort, { once: true })
+  const fileHandle = await open(localPath, 'r')
+  let uploader: ChunkedUploader | undefined
+  let onAbort: (() => void) | undefined
 
   try {
-    const fileHandle = await open(localPath, 'r')
-    try {
-      // fileHandle 持有期间文件不会被删/截断 → 用 stat() 拿 size，消除 TOCTOU
-      const stat = await fileHandle.stat()
-      const total = stat.size
-      const chunkSize = getDynamicChunkSize(total)
-      const buf = Buffer.allocUnsafe(chunkSize)
-      let uploaded = uploader.bytesReceived > 0 && uploader.bytesReceived <= total ? uploader.bytesReceived : 0
-      if (uploaded > 0) {
-        onProgress?.(uploaded, total)
-      }
-      while (uploaded < total) {
-        if (options?.signal?.aborted) {
-          throw new Error('aborted')
+    // [P0-03 Fix] 先持有句柄并读取当前文件大小与修改时间，再决定是否可安全续传旧 COS 会话
+    const stat = await fileHandle.stat()
+    const total = stat.size
+    const mtimeMs = Math.floor(stat.mtimeMs)
+
+    const deleteForOverwrite = async (): Promise<void> => {
+      if (options?.signal?.aborted) throw new Error('aborted')
+      try {
+        await deleteCloudFile(userToken, remotePath)
+      } catch (delErr) {
+        const msg = delErr instanceof Error ? delErr.message : String(delErr)
+        // 仅 404/不存在视为幂等可忽略；真实权限/网络错误直接抛出，禁止静默降级为 skip（P1-10）
+        if (!/404|NoSuchKey|NotFound|不存在/i.test(msg)) {
+          throw delErr
         }
-        const { bytesRead } = await fileHandle.read(buf, 0, chunkSize, uploaded)
-        if (bytesRead <= 0) break
-        // 最后一片不足 chunkSize：只传实际读到的字节
-        const chunk = bytesRead < chunkSize ? buf.subarray(0, bytesRead) : buf
-        await uploader.uploadChunk(chunk)
-        uploaded += bytesRead
-        onProgress?.(uploaded, total)
-        options?.onChunkUploaded?.(uploader.getState())
       }
-    } finally {
-      await fileHandle.close()
+    }
+
+    const startFreshSession = async (): Promise<ChunkedUploader> => {
+      const segments = remotePath.split('/')
+      const folderSegments = segments.slice(0, -1)
+      if (folderSegments.length > 0) await ensureFolderPath(userToken, ...folderSegments)
+      if (conflictStrategy === 'overwrite') await deleteForOverwrite()
+      if (options?.signal?.aborted) throw new Error('aborted')
+      const fresh = await startChunkedUpload(userToken, remotePath, conflictStrategy)
+      fresh.setSourceMeta?.({ sourceSize: total, sourceMtimeMs: mtimeMs })
+      return fresh
+    }
+
+    if (customUploader) {
+      uploader = customUploader
+      uploader.setSourceMeta?.({ sourceSize: total, sourceMtimeMs: mtimeMs })
+    } else if (options?.resumeState) {
+      const rs = options.resumeState
+      const sizeMismatch = rs.sourceSize !== undefined && rs.sourceSize !== total
+      const mtimeMismatch = rs.sourceMtimeMs !== undefined && rs.sourceMtimeMs !== mtimeMs
+      const offsetInvalid = rs.bytesReceived > total
+      if (sizeMismatch || mtimeMismatch || offsetInvalid) {
+        options.onSessionFallback?.('源文件已变更或被截断，已放弃旧分片并从头安全重传')
+        uploader = await startFreshSession()
+      } else {
+        try {
+          uploader = await resumeChunkedUpload(userToken, rs, conflictStrategy)
+          uploader.setSourceMeta?.({ sourceSize: total, sourceMtimeMs: mtimeMs })
+        } catch (resumeErr) {
+          const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
+          if (/HTTP 400|HTTP 404|已过期|NoSuchUpload|InvalidArgument/i.test(msg)) {
+            options.onSessionFallback?.('云盘分片会话已过期，已自动切换为从头安全重传')
+            uploader = await startFreshSession()
+          } else {
+            throw resumeErr
+          }
+        }
+      }
+    } else {
+      uploader = await startFreshSession()
+    }
+
+    options?.onUploaderReady?.(uploader)
+    const activeUploader = uploader
+    onAbort = (): void => {
+      activeUploader.abort()
+    }
+    options?.signal?.addEventListener('abort', onAbort, { once: true })
+    if (options?.signal?.aborted) {
+      activeUploader.abort()
+      throw new Error('aborted')
+    }
+
+    const chunkSize = getDynamicChunkSize(total)
+    const buf = Buffer.allocUnsafe(chunkSize)
+    let uploaded =
+      typeof activeUploader.bytesReceived === 'number' && Number.isFinite(activeUploader.bytesReceived) && activeUploader.bytesReceived > 0
+        ? activeUploader.bytesReceived
+        : 0
+    if (uploaded > total) {
+      throw new Error('本地上传偏移异常，请重新上传')
+    }
+    if (uploaded > 0) {
+      onProgress?.(uploaded, total)
+    }
+    while (uploaded < total) {
+      if (options?.signal?.aborted) {
+        throw new Error('aborted')
+      }
+      const { bytesRead } = await fileHandle.read(buf, 0, chunkSize, uploaded)
+      if (bytesRead <= 0) break
+      // 最后一片不足 chunkSize：只传实际读到的字节
+      const chunk = bytesRead < chunkSize ? buf.subarray(0, bytesRead) : buf
+      await activeUploader.uploadChunk(chunk)
+      uploaded += bytesRead
+      onProgress?.(uploaded, total)
+      options?.onChunkUploaded?.(activeUploader.getState())
     }
     if (options?.signal?.aborted) {
       throw new Error('aborted')
     }
-    return await uploader.confirm()
+    return await activeUploader.confirm()
   } catch (err) {
-    uploader.abort()
+    uploader?.abort()
     throw err
   } finally {
-    options?.signal?.removeEventListener('abort', onAbort)
+    if (onAbort) {
+      options?.signal?.removeEventListener('abort', onAbort)
+    }
+    try {
+      await fileHandle.close()
+    } catch {
+      /* ignore */
+    }
   }
 }
 

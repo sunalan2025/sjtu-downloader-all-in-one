@@ -41,6 +41,12 @@ import type {
   IcsExportOptions,
   ScheduleEvent,
   IcsExportResult,
+  JournalMood,
+  PersonalPlannerSnapshot,
+  JournalExportOptions,
+  JournalExportResult,
+  PlannerCloudSyncResult,
+  TodoItem,
   PrivateWorkerConfig,
   PrivateWorkerTestResult,
   PrivateWorkerTunnelConfig,
@@ -89,8 +95,9 @@ const api = {
   /** 弹出系统通知（标题 + 正文）；点击通知聚焦主窗口 */
   notify: (title: string, body: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('app:notify', { title, body }),
-  /** 检查 GitHub 上是否有新版本（主进程请求，1h 缓存节流） */
-  checkUpdate: (): Promise<UpdateCheckResult> => ipcRenderer.invoke('app:check-update'),
+  /** 检查是否有新版本（主进程官网主源 + GitHub 兜底，支持 force 跳过缓存） */
+  checkUpdate: (opts?: { force?: boolean }): Promise<UpdateCheckResult> =>
+    ipcRenderer.invoke('app:check-update', opts),
   /** 在系统默认浏览器打开外部 URL（仅限 github.com，防任意 URL 打开） */
   openExternal: (url: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('app:open-external', url),
   /** 在系统资源管理器中打开/高亮指定文件或文件夹 */
@@ -805,6 +812,63 @@ const api = {
       ipcRenderer.invoke('schedule:fetch-jiaowu', xnm, xqm),
     exportIcs: (options: IcsExportOptions, events: ScheduleEvent[]): Promise<IcsExportResult> =>
       ipcRenderer.invoke('schedule:export-ics', options, events)
+  },
+  planner: {
+    load: (): Promise<{ ok: boolean; snapshot: PersonalPlannerSnapshot; error?: string }> =>
+      ipcRenderer.invoke('planner:load'),
+    migrateFromRenderer: (legacy: {
+      manualTodos?: TodoItem[]
+      todoCompletedIds?: Record<string, boolean>
+    }): Promise<{ ok: boolean; snapshot: PersonalPlannerSnapshot; migrated: boolean }> =>
+      ipcRenderer.invoke('planner:migrate-from-renderer', legacy),
+    upsertJournal: (input: {
+      dateKey: string
+      content: string
+      mood?: JournalMood | null
+      tags?: string[]
+    }): Promise<{ ok: boolean; snapshot?: PersonalPlannerSnapshot; error?: string }> =>
+      ipcRenderer.invoke('planner:upsert-journal', input),
+    appendJournal: (input: {
+      dateKey: string
+      snippet: string
+      mood?: JournalMood
+      tags?: string[]
+    }): Promise<{ ok: boolean; snapshot?: PersonalPlannerSnapshot; error?: string }> =>
+      ipcRenderer.invoke('planner:append-journal', input),
+    deleteJournal: (dateKey: string): Promise<{ ok: boolean; snapshot?: PersonalPlannerSnapshot; error?: string }> =>
+      ipcRenderer.invoke('planner:delete-journal', dateKey),
+    addTodo: (input: {
+      id?: string
+      title: string
+      dueAt?: string
+      courseName?: string
+      completed?: boolean
+    }): Promise<{ ok: boolean; snapshot?: PersonalPlannerSnapshot; todo?: TodoItem; error?: string }> =>
+      ipcRenderer.invoke('planner:add-todo', input),
+    toggleTodo: (
+      id: string,
+      completed?: boolean
+    ): Promise<{ ok: boolean; snapshot: PersonalPlannerSnapshot }> =>
+      ipcRenderer.invoke('planner:toggle-todo', { id, completed }),
+    removeTodo: (id: string): Promise<{ ok: boolean; snapshot: PersonalPlannerSnapshot }> =>
+      ipcRenderer.invoke('planner:remove-todo', id),
+    exportJournals: (options: JournalExportOptions): Promise<JournalExportResult> =>
+      ipcRenderer.invoke('planner:export-journals', options),
+    syncCloud: (opts?: {
+      cloudDestRoot?: string
+      scheduleEvents?: ScheduleEvent[]
+    }): Promise<PlannerCloudSyncResult> => ipcRenderer.invoke('planner:sync-cloud', opts),
+    draftJournalReview: (payload: {
+      dateKey: string
+      courses: ScheduleEvent[]
+      todos: TodoItem[]
+      provider?: AiProviderPreset
+      endpointUrl?: string
+      model?: string
+    }): Promise<{ ok: boolean; draftMarkdown?: string; model?: string; error?: string }> =>
+      ipcRenderer.invoke('planner:draft-journal-review', payload),
+    onChanged: (cb: (snapshot: PersonalPlannerSnapshot) => void): (() => void) =>
+      subscribe('planner:changed', cb)
   },
   /** 测试校内私有中转服务的连通性与健康状态 */
   testPrivateWorker: (

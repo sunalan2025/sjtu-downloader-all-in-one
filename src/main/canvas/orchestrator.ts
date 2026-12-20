@@ -6,6 +6,7 @@
  */
 import { ipcMain, dialog } from 'electron'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
+import { triggerRescheduleAll } from '../concurrency'
 import { existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { digest } from '../backup/catalog'
@@ -775,6 +776,8 @@ export function registerCanvasHandlers(): void {
           throw hlsErr
         } finally {
           _hlsActiveReporter?.(-1)
+          notifyConcurrencySlotAvailable()
+          triggerRescheduleAll()
         }
 
         if (!cloudUserToken) {
@@ -851,7 +854,7 @@ export function registerCanvasHandlers(): void {
           }
           return { ok: true, path: destRoot ? result.path : undefined, format: result.format, cloudPath }
         } catch (err) {
-          if (err instanceof Error && err.name === 'FileExistsError') {
+          if (err instanceof Error && err.name === 'FileExistsError' && (conflictStrategy ?? 'skip') === 'skip') {
             if (!destRoot) {
               try { unlinkSync(result.path) } catch { /* ignore */ }
             }
@@ -1156,9 +1159,11 @@ export function registerCanvasHandlers(): void {
     }
   })
 
-  // ─── 代理拉取单张 PPT 幻灯片图片并 LRU 缓存返回 data URL（绕开 Referer 防盗链与 HTTP CSP 拦截） ───
-  const pptPreviewImageCache = new Map<string, string>()
+  // ─── 代理拉取单张 PPT 幻灯片图片并按条数 + 字节双上限 LRU 缓存返回 data URL（P2-13） ───
+  const pptPreviewImageCache = new Map<string, { dataUrl: string; bytes: number }>()
+  let pptPreviewCacheTotalBytes = 0
   const PPT_PREVIEW_CACHE_MAX = 60
+  const PPT_PREVIEW_CACHE_MAX_BYTES = 32 * 1024 * 1024 // 32MB 硬上限
   const isTrustedPptImageUrl = (rawUrl: string): boolean => {
     try {
       const u = new URL(rawUrl)
@@ -1185,7 +1190,7 @@ export function registerCanvasHandlers(): void {
       if (cached) {
         pptPreviewImageCache.delete(trimmed)
         pptPreviewImageCache.set(trimmed, cached)
-        return { ok: true, dataUrl: cached }
+        return { ok: true, dataUrl: cached.dataUrl }
       }
 
       const headers = {
@@ -1201,7 +1206,7 @@ export function registerCanvasHandlers(): void {
           const resp = await fn(trimmed, { method: 'GET', headers, signal: controller.signal })
           if (!resp.ok) return null
           const ab = await resp.arrayBuffer()
-          if (ab.byteLength === 0) return null
+          if (ab.byteLength === 0 || ab.byteLength > 12 * 1024 * 1024) return null
           const rawMime = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim()
           const mime = rawMime.startsWith('image/') ? rawMime : 'image/jpeg'
           return { buf: Buffer.from(ab), mime }
@@ -1225,10 +1230,19 @@ export function registerCanvasHandlers(): void {
       }
 
       const dataUrl = `data:${fetched.mime};base64,${fetched.buf.toString('base64')}`
-      pptPreviewImageCache.set(trimmed, dataUrl)
-      if (pptPreviewImageCache.size > PPT_PREVIEW_CACHE_MAX) {
-        const oldestKey = pptPreviewImageCache.keys().next().value
-        if (oldestKey) pptPreviewImageCache.delete(oldestKey)
+      const entryBytes = Buffer.byteLength(dataUrl, 'utf8')
+      pptPreviewImageCache.set(trimmed, { dataUrl, bytes: entryBytes })
+      pptPreviewCacheTotalBytes += entryBytes
+      while (
+        pptPreviewImageCache.size > PPT_PREVIEW_CACHE_MAX ||
+        pptPreviewCacheTotalBytes > PPT_PREVIEW_CACHE_MAX_BYTES
+      ) {
+        const oldest = pptPreviewImageCache.entries().next().value as
+          | [string, { dataUrl: string; bytes: number }]
+          | undefined
+        if (!oldest) break
+        pptPreviewImageCache.delete(oldest[0])
+        pptPreviewCacheTotalBytes = Math.max(0, pptPreviewCacheTotalBytes - oldest[1].bytes)
       }
       return { ok: true, dataUrl }
     } catch (err) {

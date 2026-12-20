@@ -244,6 +244,9 @@ export async function fetchChapters(ses: Electron.Session, courseId: string): Pr
   if (chapters.length === 0) {
     const hasLogin = /login\.mooc|jaccount|请登录|使用JAccount/i.test(html)
     console.log(`[cnmooc] 章节为空（HTML ${html.length} 字符，含 itemid=${/itemid=/.test(html)}，${hasLogin ? '疑似未登录/会话失效' : '页面结构异常'}）`)
+    if (hasLogin) {
+      throw new Error('NEED_LOGIN: 好大学在线会话已过期，请重新登录交大账号')
+    }
   }
   return chapters
 }
@@ -430,6 +433,9 @@ export async function fetchCnmoocResourceUrl(
     )
     if (!playResp.ok) throw new Error(`play.mooc HTTP ${playResp.status}`)
     const playHtml = await playResp.text()
+    if (/login\.mooc|jaccount|请登录|使用JAccount/i.test(playHtml) && !/id="nodeId"/i.test(playHtml)) {
+      throw new Error('NEED_LOGIN: 好大学在线登录已过期，请重新登录')
+    }
     const nodeIdMatch = playHtml.match(/id="nodeId"\s+value="(\d+)"/)
     const nodeId = nodeIdMatch?.[1]
     if (!nodeId) throw new Error('play.mooc 响应无 nodeId')
@@ -448,7 +454,11 @@ export async function fetchCnmoocResourceUrl(
 
   try {
     return await retry(fn, 3, 1000)
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/NEED_LOGIN|HTTP 401|HTTP 403/i.test(msg)) {
+      throw err instanceof Error ? err : new Error(msg)
+    }
     return null
   }
 }

@@ -165,26 +165,40 @@ export async function fetchCanvasUpcomingDeadlines(
       }
     }
 
-    const [favResp, activeResp] = await Promise.all([
-      safeFetch(ses, `${CANVAS_BASE}/api/v1/users/self/favorites/courses`, {
-        method: 'GET',
-        headers: { Accept: 'application/json', Referer: `${CANVAS_BASE}/` }
-      }).catch(() => null),
-      safeFetch(ses, `${CANVAS_BASE}/api/v1/courses?enrollment_state=active&per_page=100&include[]=term`, {
-        method: 'GET',
-        headers: { Accept: 'application/json', Referer: `${CANVAS_BASE}/` }
-      }).catch(() => null)
+    const parseNextLink = (linkHeader: string | null): string | null => {
+      if (!linkHeader) return null
+      for (const part of linkHeader.split(',')) {
+        const m = part.match(/<([^>]+)>\s*;\s*rel="next"/i)
+        if (m?.[1]) return m[1]
+      }
+      return null
+    }
+
+    const fetchPaginatedJson = async <T>(firstUrl: string, maxPages = 10): Promise<T[]> => {
+      const results: T[] = []
+      let nextUrl: string | null = firstUrl
+      let page = 0
+      while (nextUrl && page < maxPages) {
+        page++
+        const resp = await safeFetch(ses, nextUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json', Referer: `${CANVAS_BASE}/` }
+        })
+        if (!resp.ok) break
+        const data = await resp.json().catch(() => [])
+        if (Array.isArray(data)) results.push(...(data as T[]))
+        nextUrl = typeof resp.headers?.get === 'function' ? parseNextLink(resp.headers.get('link')) : null
+      }
+      return results
+    }
+
+    const [favCourses, activeCourses] = await Promise.all([
+      fetchPaginatedJson<unknown>(`${CANVAS_BASE}/api/v1/users/self/favorites/courses?per_page=100`).catch(() => []),
+      fetchPaginatedJson<unknown>(`${CANVAS_BASE}/api/v1/courses?enrollment_state=active&per_page=100&include[]=term`).catch(() => [])
     ])
 
-    if (favResp && favResp.ok) {
-      const raw = await favResp.json().catch(() => [])
-      addCourses(raw)
-    }
-
-    if (activeResp && activeResp.ok) {
-      const raw = await activeResp.json().catch(() => [])
-      addCourses(raw)
-    }
+    addCourses(favCourses)
+    addCourses(activeCourses)
 
     const courses = Array.from(courseMap.values())
 
@@ -192,95 +206,96 @@ export async function fetchCanvasUpcomingDeadlines(
       return await fetchCanvasUpcomingEventsFallback(ses)
     }
 
-    // 2. 并发拉取每门课程的作业列表（包含个人提交详情）
+    // 2. 有界并发（最多 4 门课同时）+ Link 分页拉取每门课程的全部作业（P1-06 / P2-14）
     const now = Date.now()
-    const courseAssignmentPromises = courses.map(async course => {
-      try {
-        const url = `${CANVAS_BASE}/api/v1/courses/${course.id}/assignments?include[]=submission&per_page=100`
-        const resp = await safeFetch(ses, url, {
-          method: 'GET',
-          headers: { Accept: 'application/json', Referer: `${CANVAS_BASE}/` }
-        })
-        if (!resp.ok) return []
+    const ASSIGNMENT_CONCURRENCY = 4
+    const allNested: ScheduleEvent[][] = []
+    let cursor = 0
+    const workers = Array.from({ length: Math.min(ASSIGNMENT_CONCURRENCY, courses.length) }, async () => {
+      while (cursor < courses.length) {
+        const course = courses[cursor++]
+        try {
+          const url = `${CANVAS_BASE}/api/v1/courses/${course.id}/assignments?include[]=submission&per_page=100`
+          const assignments = await fetchPaginatedJson<{
+            id: number
+            title?: string
+            name?: string
+            description?: string
+            due_at?: string | null
+            lock_at?: string | null
+            end_at?: string | null
+            start_at?: string | null
+            html_url?: string
+            points_possible?: number | null
+            submission?: {
+              workflow_state?: string
+              score?: number | null
+              grade?: string | null
+              submitted_at?: string | null
+              attempt?: number | null
+              late?: boolean
+              missing?: boolean
+            } | null
+          }>(url)
 
-        const assignments = (await resp.json()) as Array<{
-          id: number
-          title?: string
-          name?: string
-          description?: string
-          due_at?: string | null
-          lock_at?: string | null
-          end_at?: string | null
-          start_at?: string | null
-          html_url?: string
-          points_possible?: number | null
-          submission?: {
-            workflow_state?: string
-            score?: number | null
-            grade?: string | null
-            submitted_at?: string | null
-            attempt?: number | null
-            late?: boolean
-            missing?: boolean
-          } | null
-        }>
+          if (assignments.length === 0) continue
 
-        if (!Array.isArray(assignments)) return []
+          allNested.push(
+            assignments.map(a => {
+              const dueTime = a.due_at || a.end_at || a.start_at || ''
+              const lockTime = a.lock_at || ''
+              const rawTime = dueTime || lockTime
+              const isLockAtDeadline = !dueTime && Boolean(lockTime)
+              const localTime = rawTime ? formatToLocalDateTime(rawTime) : ''
 
-        return assignments.map(a => {
-          const dueTime = a.due_at || a.end_at || a.start_at || ''
-          const lockTime = a.lock_at || ''
-          const rawTime = dueTime || lockTime
-          const isLockAtDeadline = !dueTime && Boolean(lockTime)
-          const localTime = rawTime ? formatToLocalDateTime(rawTime) : ''
+              const sub = a.submission
+              const ws = sub?.workflow_state
+              const isSubmitted =
+                ws === 'submitted' ||
+                ws === 'graded' ||
+                ws === 'pending_review' ||
+                Boolean(sub?.submitted_at) ||
+                (typeof sub?.attempt === 'number' && sub.attempt > 0)
 
-          const sub = a.submission
-          const ws = sub?.workflow_state
-          const isSubmitted =
-            ws === 'submitted' ||
-            ws === 'graded' ||
-            ws === 'pending_review' ||
-            Boolean(sub?.submitted_at) ||
-            (typeof sub?.attempt === 'number' && sub.attempt > 0)
+              let subStatus: 'submitted' | 'unsubmitted' | 'graded' | 'missing'
+              if (ws === 'graded') {
+                subStatus = 'graded'
+              } else if (isSubmitted) {
+                subStatus = 'submitted'
+              } else if (sub?.missing === true) {
+                subStatus = 'missing'
+              } else if (rawTime && new Date(rawTime).getTime() < now) {
+                subStatus = 'missing'
+              } else {
+                subStatus = 'unsubmitted'
+              }
 
-          let subStatus: 'submitted' | 'unsubmitted' | 'graded' | 'missing'
-          if (ws === 'graded') {
-            subStatus = 'graded'
-          } else if (isSubmitted) {
-            subStatus = 'submitted'
-          } else if (sub?.missing === true) {
-            subStatus = 'missing'
-          } else if (rawTime && new Date(rawTime).getTime() < now) {
-            subStatus = 'missing'
-          } else {
-            subStatus = 'unsubmitted'
-          }
+              const rawUrl = a.html_url || (course.id && a.id ? `${CANVAS_BASE}/courses/${course.id}/assignments/${a.id}` : undefined)
+              const normalizedUrl = normalizeCanvasUrl(rawUrl)
 
-          const rawUrl = a.html_url || (course.id && a.id ? `${CANVAS_BASE}/courses/${course.id}/assignments/${a.id}` : undefined)
-          const normalizedUrl = normalizeCanvasUrl(rawUrl)
-
-          return {
-            id: `canvas-ddl-${a.id}`,
-            title: a.name || a.title || '未命名作业',
-            startTime: localTime,
-            endTime: localTime,
-            type: 'assignment_ddl' as const,
-            courseName: course.name || course.title,
-            description: a.description,
-            htmlUrl: normalizedUrl || undefined,
-            pointsPossible: a.points_possible,
-            score: a.submission?.score,
-            submissionStatus: subStatus,
-            isLockAtDeadline
-          }
-        })
-      } catch (err) {
-        console.warn(`[schedule] 获取课程 ${course.name || course.id} 作业失败:`, err)
-        return []
+              return {
+                id: `canvas-ddl-${a.id}`,
+                title: a.name || a.title || '未命名作业',
+                startTime: localTime,
+                endTime: localTime,
+                type: 'assignment_ddl' as const,
+                courseName: course.name || course.title,
+                description: a.description,
+                htmlUrl: normalizedUrl || undefined,
+                pointsPossible: a.points_possible,
+                score: a.submission?.score,
+                submissionStatus: subStatus,
+                isLockAtDeadline
+              }
+            })
+          )
+        } catch (err) {
+          console.warn(`[schedule] 获取课程 ${course.name || course.id} 作业失败:`, err)
+        }
       }
     })
 
-    const allNested = await Promise.all(courseAssignmentPromises)
+    await Promise.all(workers)
     const flatAssignments = allNested.flat()
     if (flatAssignments.length > 0) {
       return flatAssignments

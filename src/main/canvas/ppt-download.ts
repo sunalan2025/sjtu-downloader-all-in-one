@@ -295,8 +295,20 @@ async function downloadPptImage(
         }
         throw err
       }
+      const ct = (typeof resp.headers?.get === 'function' ? resp.headers.get('content-type') || '' : '').toLowerCase()
+      if (ct.includes('text/html')) {
+        throw new Error('下载 PPT 图片失败: 服务端返回 HTML 页面而非图片')
+      }
       const arrayBuffer = await resp.arrayBuffer()
-      await writeFile(destPath, Buffer.from(arrayBuffer))
+      const buf = Buffer.from(arrayBuffer)
+      if (buf.length < 4) {
+        throw new Error('下载 PPT 图片失败: 返回空数据')
+      }
+      const head = buf.subarray(0, 64).toString('utf8').trimStart().toLowerCase()
+      if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
+        throw new Error('下载 PPT 图片失败: 响应体为 HTML 错误页')
+      }
+      await writeFile(destPath, buf)
       return
     } catch (err) {
       lastErr = err
@@ -356,11 +368,14 @@ async function embedImage(pdfDoc: PDFDocument, bytes: Buffer): Promise<PDFImage 
   return null
 }
 
-/** 将本地图片文件列表合并为单个 PDF（每张图一页，16:9 横向，异步非阻塞且具备坏片容灾） */
+/** 将本地图片文件列表合并为单个 PDF（每张图一页，16:9 横向，异步非阻塞且具备坏片容灾）
+ *  返回实际成功嵌入的图片页数；allowBlankFallback=false 时若 0 页有效图片则不落盘空白 PDF（P1-08）。 */
 export async function mergeImagesToPdf(
   imagePaths: string[],
-  outputPath: string
-): Promise<void> {
+  outputPath: string,
+  opts?: { allowBlankFallback?: boolean }
+): Promise<number> {
+  const allowBlankFallback = opts?.allowBlankFallback ?? true
   const pdfDoc = await PDFDocument.create()
   let embeddedCount = 0
 
@@ -387,13 +402,16 @@ export async function mergeImagesToPdf(
     }
   }
 
-  // 若所有图片均损坏，至少添加一页空白页避免 pdf-lib 保存 0 页抛错
   if (embeddedCount === 0) {
+    if (!allowBlankFallback) {
+      return 0
+    }
     pdfDoc.addPage([960, 540])
   }
 
   const pdfBytes = await pdfDoc.save()
   await writeFile(outputPath, pdfBytes)
+  return embeddedCount
 }
 
 // ─── 完整流程 ─────────────────────────────────────────────────
@@ -471,10 +489,13 @@ export async function downloadPptAsPdf(
       return { ok: false, error: '所有PPT图片下载失败' }
     }
 
-    // 5. 合并为 PDF（outputPath / fileName 已在第 2 步算好）
+    // 5. 合并为 PDF（outputPath / fileName 已在第 2 步算好；若 0 张有效图片则失败，禁止生成空白 PDF）
     onProgress?.(slices.length, slices.length, '合并为PDF...')
-    await mergeImagesToPdf(validPaths, outputPath)
-    console.log(`[ppt] PDF 已保存: ${outputPath}`)
+    const embeddedCount = await mergeImagesToPdf(validPaths, outputPath, { allowBlankFallback: false })
+    if (embeddedCount === 0) {
+      return { ok: false, error: '所有 PPT 幻灯片图片损坏或无法解析，未生成空白 PDF' }
+    }
+    console.log(`[ppt] PDF 已保存 (${embeddedCount} 页): ${outputPath}`)
 
     // 6. 保存高清切片图片到切片目录（saveImages: true 且存在 destRoot）
     let imageFolder: string | undefined

@@ -98,7 +98,8 @@ async function canvasFetchWithRetry(
   let attempt = 0
   for (;;) {
     try {
-      const resp = await safeFetch(ses, url, init)
+      // [P2-01 Fix] 外层已统一负责 429 指数退避，此处传 maxRetries=0 避免 5×5=25 次双重放大限流
+      const resp = await safeFetch(ses, url, init, 0)
       if (resp.status !== 429) return resp
       // 已读消费 body 会被丢，但 429 通常无有用 body，直接关闭
       try { await resp.text() } catch { /* ignore */ }

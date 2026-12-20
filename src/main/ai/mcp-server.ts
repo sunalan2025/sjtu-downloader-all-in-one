@@ -48,7 +48,7 @@ function rpcError(id: string | number | null, code: number, message: string): Mc
 export async function handleMcpJsonRpcPayload(
   payload: JsonRpcRequest,
   deps: AppToolRuntimeDeps,
-  serverVersion = '2.5.6'
+  serverVersion = '2.5.7'
 ): Promise<McpHttpResult> {
   const id = payload.id !== undefined ? payload.id : null
   const method = typeof payload.method === 'string' ? payload.method.trim() : ''

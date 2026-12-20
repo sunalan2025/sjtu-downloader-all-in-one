@@ -70,6 +70,9 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   const [includeAiSummary, setIncludeAiSummary] = useState(false)
   const globalSearchQuery = useAppStore(s => s.globalSearchQuery)
   const setGlobalSearchQuery = useAppStore(s => s.setGlobalSearchQuery)
+  const activeTab = useAppStore(s => s.activeTab)
+  const librarySearchEntries = useAppStore(s => s.librarySearchEntries)
+  const [subscribingCourse, setSubscribingCourse] = useState(false)
   const activeSearchInSubdir =
     viewMode === 'column' ? Boolean(navState.courseId) : navState.level !== 'root'
   const query = activeSearchInSubdir ? globalSearchQuery : ''
@@ -590,9 +593,66 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
           {toolbarLeading && <div className="shrink-0">{toolbarLeading}</div>}
         </div>
 
-        {/* 右侧：状态提示 + 下载控制 + 视图切换 + 「⋯」更多菜单 */}
+        {/* 右侧：状态提示 + 一键加入资源库 + 下载控制 + 视图切换 + 「⋯」更多菜单 */}
         <div className="flex shrink-0 items-center gap-1.5">
           {toolbarStatus}
+          {targetCourseForBar && (activeTab === 'canvas' || activeTab === 'audited' || activeTab === 'cnmooc') && (() => {
+            const subCourseKey = `${activeTab}:${targetCourseForBar.id}`
+            const alreadySubscribed = librarySearchEntries.some(e => e.courseKey === subCourseKey)
+            return (
+              <button
+                type="button"
+                disabled={subscribingCourse || alreadySubscribed}
+                onClick={async () => {
+                  if (!window.api?.backup?.saveSubscription || subscribingCourse || alreadySubscribed) return
+                  setSubscribingCourse(true)
+                  try {
+                    const st = useAppStore.getState()
+                    const res = await window.api.backup.saveSubscription({
+                      course: {
+                        key: subCourseKey,
+                        source: activeTab,
+                        id: String(targetCourseForBar.id),
+                        name: targetCourseForBar.name,
+                        term: targetCourseForBar.term
+                      },
+                      selection: {
+                        files: true,
+                        videos: activeTab !== 'canvas',
+                        perspective: st.videoPerspectivePreference === 'ppt' ? 'ppt' : 'teacher'
+                      },
+                      options: {
+                        mode: st.downloadMode,
+                        localDestRoot: st.localDestRoot,
+                        cloudDestRoot: st.cloudDestRoot,
+                        namingTemplate: st.namingTemplate,
+                        conflictStrategy: st.fileConflictStrategy,
+                        privateWorker: st.privateWorkerConfig
+                      },
+                      enabled: true,
+                      autoDownload: false,
+                      intervalMinutes: 30
+                    })
+                    if (res.ok) {
+                      showToast('已加入资源库自动同步')
+                    } else {
+                      showToast(res.error || '加入资源库失败')
+                    }
+                  } finally {
+                    setSubscribingCourse(false)
+                  }
+                }}
+                title={alreadySubscribed ? '该课程已在资源库订阅自动同步' : '加入资源库自动同步，随时跟踪课件更新'}
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-2xs font-medium transition-colors whitespace-nowrap ${
+                  alreadySubscribed
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 cursor-default'
+                    : 'border-bd bg-surface-2 text-text-2 hover:border-accent/45 hover:text-accent cursor-pointer'
+                }`}
+              >
+                <span>{alreadySubscribed ? '已在资源库 ✓' : subscribingCourse ? '加入中…' : '+ 加入资源库'}</span>
+              </button>
+            )
+          })()}
           {toolbarControls}
           {onViewModeChange && (
             <NetdiskViewModeSwitch mode={viewMode} onChange={onViewModeChange} />

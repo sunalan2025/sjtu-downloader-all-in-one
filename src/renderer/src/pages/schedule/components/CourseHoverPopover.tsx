@@ -36,7 +36,7 @@ export function CourseHoverPopover({
         left: `${left}px`,
         transform: showAbove ? 'translateY(-100%)' : 'none'
       }}
-      className="fixed z-50 pointer-events-none w-[280px] rounded-2xl border border-bd-strong bg-surface-1 dark:bg-[#1c1c1e] p-3.5 shadow-xl transition-all duration-150 animate-in fade-in zoom-in-95"
+      className="fixed z-50 pointer-events-none w-[280px] rounded-2xl border border-bd-strong bg-surface-1 p-3.5 shadow-xl transition-all duration-150 animate-in fade-in zoom-in-95"
     >
       <div className="space-y-2">
         {/* 顶部课程名称与学分徽标 */}

@@ -783,7 +783,7 @@ function CloudDriveContent() {
             <div
               role="menu"
               aria-label="更多文件操作"
-              className="absolute bottom-full right-0 mb-2 min-w-[152px] rounded-xl border border-bd-strong bg-surface-1 dark:bg-[#1e1e22] p-1 shadow-2xl z-50 animate-fadeIn"
+              className="absolute bottom-full right-0 mb-2 min-w-[152px] rounded-xl border border-bd-strong bg-surface-1 p-1 shadow-2xl z-50 animate-fadeIn"
             >
               <button
                 type="button"

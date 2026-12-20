@@ -21,6 +21,8 @@ export function resetProgressPendingBuffer(): void {
 const clampConcurrency = (n: number): number =>
   Math.max(1, Math.min(16, Math.floor(Number.isFinite(n) ? n : APP_DEFAULTS.concurrency) || APP_DEFAULTS.concurrency))
 
+export type DownloadBatchOwner = 'canvas' | 'audited' | 'cnmooc' | 'cloudpan' | 'recovery' | null
+
 export interface DownloadSlice {
   downloadMode: DownloadMode
   fileConflictStrategy: FileConflictStrategy
@@ -28,6 +30,7 @@ export interface DownloadSlice {
   cloudDestRoot: string
   cloudLinkedIds: Record<string, string>
   downloading: boolean
+  downloadBatchOwner: DownloadBatchOwner
   progress: Record<string, DownloadProgress>
   batchTaskIds: string[]
   maxDownloadSpeedKBps: number
@@ -39,7 +42,7 @@ export interface DownloadSlice {
   setLocalDestRoot: (p: string) => void
   setCloudDestRoot: (p: string) => void
   setCloudLinkedIds: (m: Record<string, string> | ((prev: Record<string, string>) => Record<string, string>)) => void
-  setDownloading: (b: boolean) => void
+  setDownloading: (b: boolean, owner?: DownloadBatchOwner) => void
   resetProgress: () => void
   clearCompletedProgress: () => void
   addBatchTaskIds: (ids: string[]) => void
@@ -61,6 +64,7 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
   cloudDestRoot: APP_DEFAULTS.defaultCloudDestRoot,
   cloudLinkedIds: {},
   downloading: false,
+  downloadBatchOwner: null,
   progress: {},
   batchTaskIds: [],
   maxDownloadSpeedKBps: APP_DEFAULTS.maxDownloadSpeedKBps,
@@ -73,7 +77,11 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
   setCloudDestRoot: cloudDestRoot => set({ cloudDestRoot }),
   setCloudLinkedIds: m =>
     set(state => ({ cloudLinkedIds: typeof m === 'function' ? m(state.cloudLinkedIds) : m })),
-  setDownloading: downloading => set({ downloading }),
+  setDownloading: (downloading, owner) =>
+    set(state => ({
+      downloading,
+      downloadBatchOwner: !downloading ? null : owner !== undefined ? owner : state.downloadBatchOwner
+    })),
 
   resetProgress: () => {
     progressPending = null
@@ -119,11 +127,12 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
     set(state => {
       let changed = false
       const next = { ...state.progress }
-      for (const tid of state.batchTaskIds) {
+      const cancelIfPending = (tid: string): void => {
         const cur = next[tid]
         const st = cur?.state
         if (st !== 'done' && st !== 'skipped' && st !== 'error' && st !== 'cancelled') {
           next[tid] = {
+            ...cur,
             taskId: tid,
             state: 'cancelled',
             received: cur?.received ?? 0,
@@ -131,6 +140,13 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
             message: '已取消'
           }
           changed = true
+        }
+      }
+      for (const tid of state.batchTaskIds) {
+        cancelIfPending(tid)
+        const cloudId = state.cloudLinkedIds[tid]
+        if (cloudId && next[cloudId]) {
+          cancelIfPending(cloudId)
         }
       }
       return changed ? { progress: next } : {}
@@ -320,6 +336,9 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
         if (p && (p.state === 'done' || p.state === 'skipped' || p.state === 'cancelled' || p.state === 'error')) {
           delete nextProg[id]
         }
+      }
+      if (typeof window !== 'undefined' && window.api?.download?.deleteSnapshot) {
+        void window.api.download.deleteSnapshot(baseId).catch(() => {})
       }
       return { progress: nextProg }
     }),

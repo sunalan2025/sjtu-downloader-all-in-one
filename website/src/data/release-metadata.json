@@ -1,10 +1,11 @@
 {
   "desktop": {
-    "version": "2.5.5",
-    "tagName": "v2.5.5",
-    "publishedAt": "2026-12-15T12:53:26Z",
-    "releaseUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.5",
-    "checksumsUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.5/SHA256SUMS.txt",
+    "version": "2.5.6",
+    "tagName": "v2.5.6",
+    "publishedAt": "2026-12-16T14:56:11Z",
+    "releaseUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.6",
+    "checksumsUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.6/SHA256SUMS.txt",
+    "releaseNotes": "**Full Changelog**: https://github.com/sunalan2025/sjtu-downloader-all-in-one/compare/v2.5.5...v2.5.6",
     "assets": [
       {
         "id": "linux-x64-appimage",
@@ -12,10 +13,10 @@
         "arch": "x64",
         "format": "AppImage",
         "label": "Linux · x86_64",
-        "filename": "sjtu-course-downloader-2.5.5-linux-x86_64.AppImage",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.5/sjtu-course-downloader-2.5.5-linux-x86_64.AppImage",
-        "bytes": 160808979,
-        "sha256": "4a20d71602bbe6f2389aef5a6c03408a46a7b2457ff8827e51c2829e202d5b93"
+        "filename": "sjtu-course-downloader-2.5.6-linux-x86_64.AppImage",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.6/sjtu-course-downloader-2.5.6-linux-x86_64.AppImage",
+        "bytes": 110880280,
+        "sha256": "c03c80d392368073b32a7aa2e41d18f0cbea4ad91066cf41aa7177972d6f96f7"
       },
       {
         "id": "mac-arm64-dmg",
@@ -23,10 +24,10 @@
         "arch": "arm64",
         "format": "DMG",
         "label": "macOS · Apple Silicon",
-        "filename": "sjtu-course-downloader-2.5.5-mac-arm64.dmg",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.5/sjtu-course-downloader-2.5.5-mac-arm64.dmg",
-        "bytes": 148112954,
-        "sha256": "f1bc0244fcd7ee46b60eecb1f5eadd1e5ec3bdd4d06e29e781fbf9e04bf61b06"
+        "filename": "sjtu-course-downloader-2.5.6-mac-arm64.dmg",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.6/sjtu-course-downloader-2.5.6-mac-arm64.dmg",
+        "bytes": 119346115,
+        "sha256": "6bd440fe0c135c85ff8c2a58cc24af193a641812fa74a188ecb231a992856c82"
       },
       {
         "id": "mac-arm64-zip",
@@ -34,10 +35,10 @@
         "arch": "arm64",
         "format": "ZIP",
         "label": "macOS · Apple Silicon",
-        "filename": "sjtu-course-downloader-2.5.5-mac-arm64.zip",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.5/sjtu-course-downloader-2.5.5-mac-arm64.zip",
-        "bytes": 142472411,
-        "sha256": "fd8063bbccc51a9feaf5bf4f5eccf0de13becf2bc7c195b149cee1ed048beb04"
+        "filename": "sjtu-course-downloader-2.5.6-mac-arm64.zip",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.6/sjtu-course-downloader-2.5.6-mac-arm64.zip",
+        "bytes": 123937664,
+        "sha256": "49aa5eedc8cd1817022d1eb13a3cbb2a2f05dc0d0cf3ba3fce62aaaf5622a7a9"
       },
       {
         "id": "windows-x64-exe",
@@ -45,10 +46,10 @@
         "arch": "x64",
         "format": "EXE",
         "label": "Windows · x64",
-        "filename": "sjtu-course-downloader-2.5.5-win-x64.exe",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.5/sjtu-course-downloader-2.5.5-win-x64.exe",
-        "bytes": 136749973,
-        "sha256": "c23fe6955cf06870aebb806916a1ed90c4ba2626da589f049e247435731c0d95"
+        "filename": "sjtu-course-downloader-2.5.6-win-x64.exe",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.6/sjtu-course-downloader-2.5.6-win-x64.exe",
+        "bytes": 123574275,
+        "sha256": "90291ff2165e9eedd3399ac747481562c73cfbebd3a3bc4358e279e30a42a98b"
       },
       {
         "id": "windows-x64-msi",
@@ -56,10 +57,10 @@
         "arch": "x64",
         "format": "MSI",
         "label": "Windows · x64",
-        "filename": "sjtu-course-downloader-2.5.5-win-x64.msi",
-        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.5/sjtu-course-downloader-2.5.5-win-x64.msi",
-        "bytes": 145010688,
-        "sha256": "3aab71f9156d65088a682083626d5c08c275b16b7d61a5532f59902b7abdad4d"
+        "filename": "sjtu-course-downloader-2.5.6-win-x64.msi",
+        "url": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/v2.5.6/sjtu-course-downloader-2.5.6-win-x64.msi",
+        "bytes": 132034560,
+        "sha256": "00dc425e09a13658cd058a193b7518d7de38d2d0cdfda3ed5d28971ce20a4386"
       }
     ]
   },
@@ -69,6 +70,7 @@
     "publishedAt": "2026-12-15T12:55:29Z",
     "releaseUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.2",
     "checksumsUrl": "https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.2/SHA256SUMS.txt",
+    "releaseNotes": "# SJTU Downloader Android 1.0.2\n\n本版本主要修复月度日程跨零点日期归属问题，完善登录态校验与低版本系统桌面小组件兼容表现。\n\n- **修复月度日程跨时区归属偏差**：在日程兜底拉取阶段先按东八区（Asia/Shanghai）换算当地日期再筛选月份，避免接近午夜截止的日程在月末与月初出现漏显或错位。\n- **完善会话校验与账号识别**：验证个人资料接口真实返回内容而不仅依赖状态码，并补充提取学号或工号信息。\n- **提升低版本系统小组件兼容性**：针对 Android 12 以下系统适配今日日程、周课表及时间轴卡片底色渲染，避免卡片背景显示异常。\n- **补充个人待办上限保护**：个人新建待办达到上限时给出明确提示，防止重复写入异常。\n- 版本码提升至 `10002`，保留原有应用 ID 与升级签名，可直接覆盖安装 Android 1.0.0 / 1.0.1 及同签名旧版，不清除已有日程和设置。\n\n[使用说明与截图](https://github.com/sunalan2025/sjtu-downloader-all-in-one/blob/master/docs/android.md)\n\n历史固定签名已经公开，本次沿用以兼容现有直装安装，不能视作私密生产签名。请从本仓库下载 APK，并核对发布附带的 SHA256 校验和。",
     "assets": [
       {
         "id": "android-universal-apk",

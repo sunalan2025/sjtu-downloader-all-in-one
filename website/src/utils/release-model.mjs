@@ -39,5 +39,6 @@ export function normalizeRelease(release,checksumText=''){
   }).sort((a,b)=>a.id.localeCompare(b.id))
   if(!assets.length)throw new Error('Release has no supported installers')
   const checksumAsset=release.assets.find(a=>a.name==='SHA256SUMS.txt')
-  return {version:tag.replace(/^(?:android-)?v/,''),tagName:tag,publishedAt:release.published_at,releaseUrl:repository+'/releases/tag/'+tag,checksumsUrl:checksumAsset?.browser_download_url||'',assets}
+  const releaseNotes=typeof release.body==='string'&&release.body.trim()?release.body.trim().slice(0,800):undefined
+  return {version:tag.replace(/^(?:android-)?v/,''),tagName:tag,publishedAt:release.published_at,releaseUrl:repository+'/releases/tag/'+tag,checksumsUrl:checksumAsset?.browser_download_url||'',...(releaseNotes?{releaseNotes}:{}),assets}
 }

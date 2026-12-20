@@ -4,7 +4,8 @@
  * 将交我办排课事件与 Canvas DDL 转换为标准 iCalendar 格式，
  * 支持 Asia/Shanghai 时区定义、自定义提前提醒 (VALARM) 与规范字符转义。
  */
-import type { ScheduleEvent, IcsExportOptions } from '../../shared/types'
+import type { ScheduleEvent, IcsExportOptions, TodoItem, DailyJournalEntry } from '../../shared/types'
+import { buildJournalExcerpt, JOURNAL_MOOD_META } from '../../shared/planner-utils'
 
 const CRLF = '\r\n'
 
@@ -239,6 +240,55 @@ export function generateIcsWithStats(
     }
     count++
     lines.push(...vEventLines)
+  }
+
+  // 可选：纳入个人待办（有截止日期则按时间导出；无日期跳过并计入 skippedCount）
+  if (options.includePersonalTodos && Array.isArray(options.personalTodos)) {
+    for (const todo of options.personalTodos as TodoItem[]) {
+      if (!todo.dueAt || !isValidIcsDateValue(todo.dueAt)) {
+        skippedCount++
+        continue
+      }
+      const statusTag = todo.completed ? '[已完成] ' : '[待办] '
+      const syntheticEv: ScheduleEvent = {
+        id: `todo_${todo.id}`,
+        title: `${statusTag}${todo.title}`,
+        startTime: todo.dueAt,
+        endTime: todo.dueAt,
+        type: 'assignment_ddl',
+        courseName: todo.courseName,
+        description: todo.completed ? '状态：已完成' : '个人待办事项'
+      }
+      const vEventLines = buildVEvent(syntheticEv, options, nowFormatted)
+      if (vEventLines.length > 0) {
+        count++
+        lines.push(...vEventLines)
+      }
+    }
+  }
+
+  // 可选：附带每日日记摘要（全天便签事件）
+  if (options.includeJournalSummary && options.journals) {
+    for (const entry of Object.values(options.journals as Record<string, DailyJournalEntry>)) {
+      if (!entry?.dateKey || !isValidIcsDateValue(entry.dateKey)) continue
+      const moodMeta = entry.mood ? JOURNAL_MOOD_META[entry.mood] : undefined
+      const excerpt = buildJournalExcerpt(entry.content, 180)
+      const tagsLine = entry.tags.length > 0 ? `标签: ${entry.tags.map(t => `#${t}`).join(' ')}` : ''
+      const syntheticEv: ScheduleEvent = {
+        id: `journal_${entry.dateKey}`,
+        title: `[日记]${moodMeta ? ` ${moodMeta.emoji} ${moodMeta.label}` : ''}`,
+        startTime: entry.dateKey,
+        endTime: entry.dateKey,
+        allDay: true,
+        type: 'activity',
+        description: [excerpt, tagsLine].filter(Boolean).join('\n') || '每日日记记录'
+      }
+      const vEventLines = buildVEvent(syntheticEv, options, nowFormatted)
+      if (vEventLines.length > 0) {
+        count++
+        lines.push(...vEventLines)
+      }
+    }
   }
 
   lines.push('END:VCALENDAR')

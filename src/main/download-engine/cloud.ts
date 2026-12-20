@@ -31,7 +31,9 @@ import {
   isTransientCloudError,
   effectiveCourseName,
   sharedActiveCount,
-  shouldClearResolvedUrl
+  shouldClearResolvedUrl,
+  registerDownloadSchedulers,
+  rescheduleAllQueues
 } from './shared'
 import { cdnFetchOnce, type CdnFetchContext, type CdnFetchCallbacks } from './cdn-fetch'
 import {
@@ -169,11 +171,15 @@ export function cloudScheduleNext(): void {
       t.resp = undefined
       t.uploader = undefined
       notifyCloudTaskSettled(spec.taskId)
-      notifyConcurrencySlotAvailable()
-      cloudScheduleNext()
+      rescheduleAllQueues()
     })
   }
 }
+
+registerDownloadSchedulers({
+  scheduleCloud: cloudScheduleNext,
+  notifyHlsSlot: notifyConcurrencySlotAvailable
+})
 
 /** 计算 ensureFolderPath 的参数列表（逐级创建文件夹） */
 export function cloudFolderSegments(spec: DownloadTaskSpec): string[] {
@@ -303,31 +309,53 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
     updateBackupRuntimeSpec(t.spec)
   }
 
+  const strategy = conflictStrategyByTask.get(t.spec.taskId) ?? 'skip'
+
+  // [P0-02 / P1-01 Fix] 在删除远端旧文件前就先校验任务是否已被暂停/取消/替换，绝不先删后判！
+  if (
+    cloudTasks.get(t.spec.taskId) !== t ||
+    (t.state as DownloadState) === 'paused' ||
+    (t.state as DownloadState) === 'cancelled'
+  ) {
+    return
+  }
+
   // 替换模式：上传前先删除云盘上已存在的同名文件，避免 startChunkedUpload
   // 的 HEAD 检查抛 FileExistsError。断点续传（uploaderState 非空）时跳过——
   // 那是上次未完成的上传，应继续而非删了重来。
-  const strategy = conflictStrategyByTask.get(t.spec.taskId) ?? 'skip'
   if (!isLocalSource && strategy === 'overwrite' && !t.uploaderState && t.spec.cloudUserToken) {
     try {
       await deleteCloudFile(t.spec.cloudUserToken, cloudRemotePath(t.spec))
     } catch (err) {
-      // 删除失败不致命：仍尝试上传，由 startChunkedUpload 的冲突判定兜底
-      console.warn('[cloudpan] 替换模式删除旧文件失败，继续尝试上传:', sanitizeForLog(err instanceof Error ? err.message : err))
+      const msg = err instanceof Error ? err.message : String(err)
+      // 仅 404/不存在视为幂等；真实删除失败直接报错，不静默降级为 skip（P1-10）
+      if (!/404|NoSuchKey|NotFound|不存在/i.test(msg)) {
+        t.state = 'error'
+        emitProgress({
+          taskId: t.spec.taskId,
+          state: 'error',
+          received: 0,
+          total: 0,
+          ...meta,
+          message: `替换云盘旧文件失败: ${sanitizeForLog(msg).slice(0, 180)}`
+        })
+        return
+      }
     }
   }
 
   // 断点续传：已传字节对应的 CDN Range 起点
-  // [B6 Fix] 用 bytesReceived（真实字节）而非 (nextPart-1)*CHUNK_SIZE：
-  // 若 pause 时最后一片是不足 4MB 的部分片且已上传，nextPart++ 但 bytesReceived 是实际字节，
-  // 原 (nextPart-1)*CHUNK_SIZE > bytesReceived → CDN Range 重传一片（COS 幂等不损坏）但
-  // uploadChunk 又 bytesReceived += chunk.length → 进度重复计入，可能 received > total。
   const resumeFromByte = t.uploaderState
     ? t.uploaderState.bytesReceived
     : 0
-  // 启动期间（resolveDirectUrl / deleteCloudFile 的 await）用户可能点了暂停/取消：
-  // 此时 t.cancel 尚未挂载（在 cloudDownloadAndUpload 内才设置），destroyCloudHandles
-  // 无法中止。这里显式检查状态，避免暂停后又把 CDN 拉流和 COS 上传会话建起来。
-  if ((t.state as DownloadState) === 'paused' || (t.state as DownloadState) === 'cancelled') return
+  // deleteCloudFile 的 await 期间用户可能点了暂停/取消，再次校验状态
+  if (
+    cloudTasks.get(t.spec.taskId) !== t ||
+    (t.state as DownloadState) === 'paused' ||
+    (t.state as DownloadState) === 'cancelled'
+  ) {
+    return
+  }
   t.received = resumeFromByte
   emitProgress({
     taskId: t.spec.taskId,
@@ -361,7 +389,7 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
   } catch (err) {
     const finalState = t.state as DownloadState
     if (finalState === 'paused' || finalState === 'cancelled') return
-    if (err instanceof FileExistsError) {
+    if (err instanceof FileExistsError && strategy === 'skip') {
       t.state = 'skipped'
       cloudFullRetries.delete(t.spec.taskId)
       updateBackupUploadSession(t.spec.taskId, undefined)
@@ -564,34 +592,63 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
         retryTimers: t.retryTimers,
         get received() { return t.received },
         get total() { return t.total },
-        getRangeFrom: () => uploader.bytesReceived
+        getRangeFrom: () => uploader.bytesReceived,
+        get ifRange() {
+          const st = uploader.getState()
+          return st.etag || st.lastModified || t.uploaderState?.etag || t.uploaderState?.lastModified
+        }
+      }
+      const restartCloudFromScratch = (resp: IncomingMessage, reason: string): void => {
+        console.warn(`[cloudpan:cdn] ${reason}，重建 COS 上传会话并从头重传`)
+        resp.removeAllListeners()
+        resp.resume()
+        try { activeReq?.destroy() } catch { /* ignore */ }
+        clearSpeedThrottle()
+        try { uploader.abort() } catch { /* ignore */ }
+        t.uploaderState = undefined
+        t.received = 0
+        chunks = []; chunksLen = 0
+        uploading = false; ended = false
+        void ensureFolderPath(userToken, ...cloudFolderSegments(t.spec))
+          .then(() => startChunkedUpload(userToken, remotePath, strategy))
+          .then(u2 => {
+            if (settled) return
+            uploader = u2
+            t.uploader = u2
+            retryCount = 0
+            doFetch()
+          }).catch(fail)
       }
       const cb: CdnFetchCallbacks = {
         fail,
-        // CDN 不支持 Range（带 Range 但返回 200 而非 206）：销毁旧请求，重建 uploader，重新开始
+        // CDN 不支持 Range（带 Range 但返回 200 而非 206）或 ETag/Last-Modified 变更：销毁旧请求，重建 uploader，从头重传
         onHeaders: (resp, status) => {
+          const respEtag = typeof resp.headers.etag === 'string' && !resp.headers.etag.startsWith('W/') ? resp.headers.etag : undefined
+          const respLm = typeof resp.headers['last-modified'] === 'string' ? resp.headers['last-modified'] : undefined
           if (uploader.bytesReceived > 0 && status === 200) {
-            console.warn('[cloudpan:cdn] CDN 不支持 Range，从头重新上传')
-            // [Bug 33 Fix] 先移除旧 resp 上的监听器，防止旧流的 data/end 事件干扰新会话
-            resp.removeAllListeners()
-            resp.resume()
-            try { activeReq?.destroy() } catch { /* ignore */ }
-            clearSpeedThrottle()
-            t.uploaderState = undefined
-            chunks = []; chunksLen = 0
-            uploading = false; ended = false
-            void ensureFolderPath(userToken, ...cloudFolderSegments(t.spec))
-              .then(() => startChunkedUpload(userToken, remotePath, strategy))
-              .then(u2 => {
-                if (settled) return
-                uploader = u2  // 就地替换，所有 handler 引用同一个变量
-                t.uploader = u2
-                retryCount = 0
-                doFetch()      // 全新 fetch 会话
-              }).catch(fail)
+            restartCloudFromScratch(resp, 'CDN 不支持 Range 或源文件已更新（返回 200）')
             return false
           }
+          if (uploader.bytesReceived > 0 && status === 206) {
+            const prevState = uploader.getState()
+            const prevEtag = prevState.etag || t.uploaderState?.etag
+            const prevLm = prevState.lastModified || t.uploaderState?.lastModified
+            if ((prevEtag && respEtag && prevEtag !== respEtag) || (prevLm && respLm && prevLm !== respLm)) {
+              restartCloudFromScratch(resp, '源文件 ETag/Last-Modified 已变更')
+              return false
+            }
+          }
+          if (respEtag || respLm) {
+            uploader.setSourceMeta?.({ etag: respEtag, lastModified: respLm })
+          }
           return true
+        },
+        onInvalidRange: (resp, _status, crStr) => {
+          if (uploader.bytesReceived > 0) {
+            restartCloudFromScratch(resp, `206 Content-Range 起点不匹配 (${crStr || '缺失'})`)
+            return true
+          }
+          return false
         },
         onResponse: (resp, total) => {
           noteNetworkRecovery()
@@ -641,6 +698,13 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
           resp.on('end', () => {
             if (resp.destroyed) return
             clearSpeedThrottle()
+            // [P1-04 Fix] 校验远端流完整结束且未发生半路截断；截断时走重连续传而不是直接 confirm 坏文件
+            if (resp.complete === false || (t.total > 0 && t.received < t.total)) {
+              if (!retryScheduled && !settled) {
+                scheduleFetchRetry(`远端流提前中断（${t.received}/${t.total} 字节）`)
+              }
+              return
+            }
             ended = true
             // 上传剩余不足一片的尾段；无残留则直接 confirm
             tryUploadNext()

@@ -3,15 +3,18 @@ import type {
   CanvasCourse,
   CanvasFileItem,
   CanvasAssignmentItem,
+  CanvasLectureGroup,
   CloudPanGlobalSearchItem,
   CnmoocCourse,
   CnmoocChapter,
   Course,
+  DailyJournalEntry,
   VideoTask,
   PendingJumpTarget,
   ScheduleEvent,
   TodoItem
 } from '@shared/types'
+import { buildJournalExcerpt, hasJournalContent, JOURNAL_MOOD_META } from '@shared/planner-utils'
 import {
   buildDateSearchAliases,
   buildScheduleEventSearchText
@@ -47,11 +50,13 @@ export interface GlobalSearchBuildInput {
     syllabusFiles: CanvasFileItem[]
     assignments?: CanvasAssignmentItem[]
   }>
+  canvasLectures?: Record<number, CanvasLectureGroup[]>
   auditedCourses: Course[]
   tasksByCourse: Record<number, VideoTask[]>
   cnmoocCourses: CnmoocCourse[]
   cnmoocCourseData: Record<string, { chapters: CnmoocChapter[] }>
   todos: TodoItem[]
+  journalEntries?: DailyJournalEntry[]
   scheduleEvents?: ScheduleEvent[]
   activeExplorerContext?: Partial<
     Record<'canvas' | 'audited' | 'cnmooc', { courseId?: number | string; categoryId?: string }>
@@ -63,10 +68,12 @@ export interface GlobalSearchBuildInput {
   cloudGlobalSearchItems?: CloudPanGlobalSearchItem[]
   librarySearchEntries?: Array<{
     key: string
+    courseKey?: string
     courseName: string
     platform: string
     itemCount: number
     hasUpdates: boolean
+    fileNames?: string[]
   }>
   transferItems?: Array<{
     taskId: string
@@ -80,12 +87,12 @@ const STATIC_SHORTCUT_ITEMS: GlobalSearchItem[] = [
   { id: 'nav_canvas', category: 'shortcut', title: 'Canvas', subtitle: '浏览学期课程课件、课堂实录与作业', badge: '页面导航', keywords: 'canvas 课程 课件 录播', target: { tab: 'canvas' } },
   { id: 'nav_audited', category: 'shortcut', title: '旁听', subtitle: '浏览校内开放课堂实录与 PPT 讲义', badge: '页面导航', keywords: '旁听 课程 实录 ppt', target: { tab: 'audited' } },
   { id: 'nav_cnmooc', category: 'shortcut', title: 'CNMOOC', subtitle: '浏览好大学在线慕课视频与讲义资料', badge: '页面导航', keywords: '好大学 在线 cnmooc 慕课', target: { tab: 'cnmooc' } },
-  { id: 'nav_schedule', category: 'shortcut', title: '日程', subtitle: '查看本周课表、考试与学期总览', badge: '页面导航', keywords: '课表 日程 考试 校历 教室 教师', target: { tab: 'schedule', scheduleViewMode: 'week' } },
-  { id: 'nav_todo', category: 'shortcut', title: '日程与待办', subtitle: '管理作业截止日期与个人待办提醒', badge: '日程与待办', keywords: 'todo ddl 待办 作业 截止 提醒', target: { tab: 'schedule', scheduleViewMode: 'todo' } },
+  { id: 'nav_schedule', category: 'shortcut', title: '日程', subtitle: '查看本周课表与学期视图', badge: '页面导航', keywords: '课表 日程 考试 校历 教室 教师', target: { tab: 'schedule', scheduleViewMode: 'week' } },
+  { id: 'nav_todo', category: 'shortcut', title: '日历与待办', subtitle: '统一查看学期日历、重要考试、作业截止与个人待办', badge: '日历与待办', keywords: '日历 todo ddl 待办 作业 截止 提醒 学期总览', target: { tab: 'schedule', scheduleViewMode: 'todo' } },
   { id: 'nav_library', category: 'shortcut', title: '资源库', subtitle: '查看已订阅课程与增量更新', badge: '页面导航', keywords: '资源库 订阅 更新', target: { tab: 'library' } },
   { id: 'nav_cloudpan', category: 'shortcut', title: '云盘', subtitle: '管理交大云盘个人空间与课程备份', badge: '页面导航', keywords: '交大云盘 云盘 网盘 jbox', target: { tab: 'cloudpan' } },
   { id: 'nav_transfer', category: 'shortcut', title: '传输', subtitle: '查看进行中任务、速率与历史记录', badge: '页面导航', keywords: '传输中心 传输 下载 上传 队列', target: { tab: 'transfer' } },
-  { id: 'set_general', category: 'settings', title: '设置 · 通用与外观', subtitle: '主题外观、课程视图与退出保护策略', badge: '设置', keywords: '设置 主题 深色 浅色 托盘 退出 视图 分栏 列表 网格', target: { tab: 'settings', settingsNav: 'general' } },
+  { id: 'set_general', category: 'settings', title: '设置 · 通用与外观', subtitle: '主题外观、临期桌面提醒与退出保护策略', badge: '设置', keywords: '设置 主题 深色 浅色 托盘 退出 视图 分栏 列表 网格 临期 桌面提醒 通知', target: { tab: 'settings', settingsNav: 'general' } },
   { id: 'set_storage', category: 'settings', title: '设置 · 存储与目录', subtitle: '保存方式、本地与云盘目录及归档结构', badge: '设置', keywords: '设置 目录 路径 本地路径 模板 命名模板 云盘 归档 覆盖 冲突', target: { tab: 'settings', settingsNav: 'storage' } },
   { id: 'set_media', category: 'settings', title: '设置 · 课件与多媒体', subtitle: '仅声音频模式、录播视角、PPT 与字幕导出', badge: '设置', keywords: '设置 音频 仅音频 视角 字幕 srt markdown ppt 作业 讲义 概要 导图', target: { tab: 'settings', settingsNav: 'media' } },
   { id: 'set_ai', category: 'settings', title: '设置 · AI 服务', subtitle: '交大 Qoder 授权、模型选择、额度查询与自定义接口', badge: '设置', keywords: '设置 ai qoder pat token 10081 模型 授权 额度 课堂总结 openai', target: { tab: 'settings', settingsNav: 'ai' } },
@@ -275,6 +282,19 @@ export function buildCurrentPageSearchItems(input: GlobalSearchBuildInput): Glob
         target: { tab: 'schedule', scheduleViewMode: 'todo', query: todo.title }
       })
     }
+    for (const entry of input.journalEntries || []) {
+      if (!hasJournalContent(entry)) continue
+      const moodMeta = entry.mood ? JOURNAL_MOOD_META[entry.mood] : undefined
+      items.push({
+        id: `current_journal_${entry.dateKey}`,
+        category: 'current',
+        title: `${entry.dateKey} 每日日记${moodMeta ? ` · ${moodMeta.emoji} ${moodMeta.label}` : ''}`,
+        subtitle: buildJournalExcerpt(entry.content, 60) || (entry.tags.length > 0 ? entry.tags.map(t => `#${t}`).join(' ') : '随记'),
+        badge: '日记',
+        keywords: `${entry.dateKey} ${buildDateSearchAliases(entry.dateKey)} ${moodMeta?.label || ''} ${entry.tags.join(' ')} ${entry.content} 日记 随记`,
+        target: { tab: 'schedule', scheduleViewMode: 'todo', selectedDate: entry.dateKey }
+      })
+    }
     return items
   }
 
@@ -306,6 +326,44 @@ export function buildCurrentPageSearchItems(input: GlobalSearchBuildInput): Glob
       })
     }
     return items
+  }
+
+  for (const entry of input.journalEntries || []) {
+    if (!hasJournalContent(entry)) continue
+    const moodMeta = entry.mood ? JOURNAL_MOOD_META[entry.mood] : undefined
+    items.push({
+      id: `journal_${entry.dateKey}`,
+      category: 'todo',
+      title: `${entry.dateKey} 每日日记${moodMeta ? ` · ${moodMeta.emoji} ${moodMeta.label}` : ''}`,
+      subtitle: buildJournalExcerpt(entry.content, 60) || (entry.tags.length > 0 ? entry.tags.map(t => `#${t}`).join(' ') : '学习日记'),
+      badge: '日记',
+      keywords: `${entry.dateKey} ${buildDateSearchAliases(entry.dateKey)} ${moodMeta?.label || ''} ${entry.tags.join(' ')} ${entry.content} 日记 感想`,
+      target: { tab: 'schedule', scheduleViewMode: 'todo', selectedDate: entry.dateKey }
+    })
+  }
+
+  // 全站随时可搜：资源库订阅课程 & 传输队列历史（不再限于停留在对应 Tab 时）
+  for (const lib of input.librarySearchEntries || []) {
+    items.push({
+      id: `lib_${lib.key}`,
+      category: 'resource',
+      title: lib.courseName,
+      subtitle: `资源库 · ${lib.platform} · ${lib.itemCount} 项${lib.hasUpdates ? ' · 有更新' : ''}`,
+      badge: '资源库',
+      keywords: `${lib.courseName} ${lib.platform} 资源库 订阅 ${(lib.fileNames || []).join(' ')}`,
+      target: { tab: 'library', query: lib.courseName }
+    })
+  }
+  for (const tr of (input.transferItems || []).slice(0, 80)) {
+    items.push({
+      id: `transfer_${tr.taskId}`,
+      category: 'resource',
+      title: tr.fileName,
+      subtitle: [tr.courseName, tr.statusLabel || '传输记录'].filter(Boolean).join(' · '),
+      badge: '传输',
+      keywords: `${tr.fileName} ${tr.courseName || ''} 传输 下载`,
+      target: { tab: 'transfer', query: tr.fileName }
+    })
   }
 
   return items
@@ -379,6 +437,19 @@ export function buildGlobalSearchItems(input: GlobalSearchBuildInput): GlobalSea
           target: { tab: 'canvas', courseId: c.courseId, query: a.name }
         })
       }
+    }
+    for (const lec of (input.canvasLectures?.[c.courseId] || []).slice(0, 80)) {
+      const session = lec.teacher
+      const lecTitle = session?.videoName || `第${lec.lectureNum}讲 ${lec.date || ''}`.trim()
+      items.push({
+        id: `canvas_lec_${c.courseId}_${session?.videoId || lec.lectureNum}`,
+        category: 'resource',
+        title: lecTitle,
+        subtitle: [c.name, session?.teacher, '课堂录播'].filter(Boolean).join(' · '),
+        badge: '录播',
+        keywords: `${lecTitle} ${c.name} ${session?.teacher || ''} ${lec.date || ''} 录播 逐字稿 ppt`,
+        target: { tab: 'canvas', courseId: c.courseId, query: lecTitle }
+      })
     }
   }
 
@@ -467,6 +538,44 @@ export function buildGlobalSearchItems(input: GlobalSearchBuildInput): GlobalSea
         scheduleOverviewTab: ev.type === 'activity' ? 'activities' : 'courses',
         query: ev.title
       }
+    })
+  }
+
+  for (const entry of input.journalEntries || []) {
+    if (!hasJournalContent(entry)) continue
+    const moodMeta = entry.mood ? JOURNAL_MOOD_META[entry.mood] : undefined
+    items.push({
+      id: `journal_${entry.dateKey}`,
+      category: 'todo',
+      title: `${entry.dateKey} 每日日记${moodMeta ? ` · ${moodMeta.emoji} ${moodMeta.label}` : ''}`,
+      subtitle: buildJournalExcerpt(entry.content, 60) || (entry.tags.length > 0 ? entry.tags.map(t => `#${t}`).join(' ') : '学习日记'),
+      badge: '日记',
+      keywords: `${entry.dateKey} ${buildDateSearchAliases(entry.dateKey)} ${moodMeta?.label || ''} ${entry.tags.join(' ')} ${entry.content} 日记 感想`,
+      target: { tab: 'schedule', scheduleViewMode: 'todo', selectedDate: entry.dateKey }
+    })
+  }
+
+  // 全站随时可搜：资源库订阅课程 & 传输队列历史（不再限于停留在对应 Tab 时）
+  for (const lib of input.librarySearchEntries || []) {
+    items.push({
+      id: `lib_${lib.key}`,
+      category: 'resource',
+      title: lib.courseName,
+      subtitle: `资源库 · ${lib.platform} · ${lib.itemCount} 项${lib.hasUpdates ? ' · 有更新' : ''}`,
+      badge: '资源库',
+      keywords: `${lib.courseName} ${lib.platform} 资源库 订阅 ${(lib.fileNames || []).join(' ')}`,
+      target: { tab: 'library', query: lib.courseName }
+    })
+  }
+  for (const tr of (input.transferItems || []).slice(0, 80)) {
+    items.push({
+      id: `transfer_${tr.taskId}`,
+      category: 'resource',
+      title: tr.fileName,
+      subtitle: [tr.courseName, tr.statusLabel || '传输记录'].filter(Boolean).join(' · '),
+      badge: '传输',
+      keywords: `${tr.fileName} ${tr.courseName || ''} 传输 下载`,
+      target: { tab: 'transfer', query: tr.fileName }
     })
   }
 

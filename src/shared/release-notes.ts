@@ -23,6 +23,34 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_CHANGELOG: ReleaseNoteEntry[] = [
   {
+    version: '2.5.7',
+    headline: '日历与待办重构、每日日记手账及跨模块协同升级',
+    summary: '将原学期总览与待办清单合二为一，推出等宽高月/年日历视图、内置每日日记、学习手账导出与云盘同步，并全面修复 AI 助手与全站全局搜索能力。',
+    features: [
+      {
+        title: '全新月历/年历视图与内置每日日记',
+        whereToUse: '日程 → 日历与待办',
+        description:
+          '统一为左历右栏排版，支持月日历与全年 3×4 缩略日历切换，支持回看并拼合往期学期完整排课；右栏置顶近期重要考试与作业，直接内置「每日日记」随记（含 5 档心情、自定义标签、Markdown 预览、AI 今日复盘草稿、手账导出与交大云盘双向同步）。',
+        target: { tab: 'schedule', scheduleViewMode: 'todo' }
+      },
+      {
+        title: 'AI 助手与课程、日记、资源库全面联动',
+        whereToUse: '主页右下角 AI 助手 / 讲次预览弹窗',
+        description:
+          'AI 助手现已支持检索每日日记、读取个人与课程待办、查询好大学在线与旁听课程目录、拉取 Canvas 课堂录播与 PPT 要点，并可在用户确认后新增待办或追加日记复盘；讲次总结与官方概要也支持一键「记入今日日记」。',
+        target: { tab: 'canvas' }
+      },
+      {
+        title: '跨页全局搜索、课程一键订阅与界面主题统一',
+        whereToUse: '顶部全局搜索栏 / 课程浏览顶栏',
+        description:
+          '全局搜索支持直搜每日日记（跳转定位对应日期）、Canvas 课堂录播以及随时检索资源库订阅与传输记录；Canvas、旁听和 CNMOOC 课程内新增一键「加入资源库」按钮，同时清理残留局部色值并升级前端构建依赖。',
+        target: { tab: 'library' }
+      }
+    ]
+  },
+  {
     version: '2.5.6',
     headline: '主页 AI 助手、多轮讲次对话总结与反馈建议通道',
     summary: '在主页右下角新增可折叠的 AI 助手侧边栏，升级讲次多轮对话总结与公式排版，并加入脱敏运行日志与反馈直传通道。',

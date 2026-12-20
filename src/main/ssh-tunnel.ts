@@ -120,10 +120,15 @@ async function waitForPort(
 
     const isOpen = await probePort(port, 200)
     if (isOpen) {
-      // 端口连通后，短暂确认 120ms 子进程没有在监听后立即报错崩溃
+      // 端口连通后，短暂确认 120ms 子进程没有在监听后立即报错崩溃或产生端口绑定错误
       await new Promise((resolve) => setTimeout(resolve, 120))
-      if (child.exitCode !== null || child.killed) {
-        const err = formatSshError(getStderr(), host)
+      const stderrSoFar = getStderr()
+      if (
+        child.exitCode !== null ||
+        child.killed ||
+        /address already in use|could not request local forwarding|cannot assign requested address/i.test(stderrSoFar)
+      ) {
+        const err = formatSshError(stderrSoFar, host)
         return { ok: false, error: err }
       }
       return { ok: true }
@@ -193,6 +198,14 @@ export async function startSshTunnel(
       await devWorkerCleanupHook()
     } catch {
       /* 忽略清理钩子执行失败 */
+    }
+  }
+
+  // [P1-19 Fix] 生产运行态在拉起 SSH 前预检本地端口是否已被无关程序占用，防止误判隧道成功
+  if (!process.env.VITEST && (await probePort(localPort, 200))) {
+    return {
+      success: false,
+      error: `本地转发端口 ${localPort} 已被其他程序占用，请释放该端口或更换本地端口后重试`
     }
   }
 

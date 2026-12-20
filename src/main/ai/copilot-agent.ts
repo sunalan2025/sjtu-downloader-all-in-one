@@ -3,6 +3,7 @@ import type {
   AiPendingApproval,
   AiTokenUsage,
   AiToolTrace,
+  AiToolTraceGroup,
   AiUserQuestionPrompt,
   PendingJumpTarget
 } from '../../shared/types'
@@ -10,16 +11,19 @@ import {
   ApprovalGate,
   QuestionGate,
   executeCopilotToolCall,
+  getAppToolDefinition,
   getCopilotOpenAiTools,
   type AppToolRuntimeDeps,
   type AppToolSchema
 } from './app-tool-registry'
 import {
+  KEEP_RECENT_MESSAGES,
   compactLectureConversation,
   estimateTextTokens,
   selectActiveWindowMessages,
   shouldCompactSession
 } from './lecture-agent'
+import { AI_CONTEXT_DEFAULTS } from '../../shared/config/defaults'
 import {
   isValidAiEndpointUrl,
   normalizeMarkdownLatex,
@@ -74,9 +78,96 @@ interface StreamChunkPayload {
   error?: { message?: string }
 }
 
-const MAX_TOOL_STEPS = 8
-const COPILOT_MAX_TOKENS = 4096
+export const MAX_COPILOT_TOOL_STEPS = 50
+const MAX_TOOL_STEPS = MAX_COPILOT_TOOL_STEPS
+const MAX_CONSECUTIVE_STALL_STEPS = 3
+const MAX_TOOL_PREVIEW_CHARS = 500
+const COPILOT_MAX_TOKENS = AI_CONTEXT_DEFAULTS.maxOutputTokens
 const STREAM_IDLE_TIMEOUT_MS = 45_000
+
+/** 将内部工具名归类为面向用户的任务阶段分组 */
+export function classifyToolTraceGroup(toolName: string): AiToolTraceGroup {
+  switch (toolName) {
+    case 'query_schedule':
+    case 'query_todos':
+    case 'query_journal':
+      return 'schedule'
+    case 'list_cloud_drive':
+    case 'get_transfer_status':
+      return 'cloud'
+    case 'navigate_app':
+    case 'ask_user_question':
+      return 'nav'
+    case 'queue_download':
+    case 'control_transfer':
+    case 'export_markdown_note':
+    case 'create_or_update_todo':
+    case 'append_daily_journal':
+      return 'action'
+    case 'list_courses':
+    case 'get_course_items':
+    case 'search_lecture_content':
+    case 'query_resource_library':
+    case 'get_app_context':
+    default:
+      return 'course'
+  }
+}
+
+function extractToolTargetSummary(toolName: string, args: Record<string, unknown>): string | undefined {
+  const pick = (k: string): string => (typeof args[k] === 'string' ? args[k].trim() : '')
+  switch (toolName) {
+    case 'list_courses':
+      return pick('query') || pick('platform') || undefined
+    case 'get_course_items':
+      return pick('query') || (args.course_id ? `课程 #${String(args.course_id)}` : undefined)
+    case 'search_lecture_content':
+      return pick('query') || undefined
+    case 'query_schedule':
+      return pick('query') || pick('type') || undefined
+    case 'query_todos':
+      return pick('query') || pick('source') || undefined
+    case 'query_journal':
+      return pick('query') || pick('tag') || pick('start_date') || undefined
+    case 'query_resource_library':
+      return pick('query') || undefined
+    case 'create_or_update_todo':
+      return pick('title') || undefined
+    case 'append_daily_journal':
+      return pick('date_key') || undefined
+    case 'list_cloud_drive':
+      return pick('path') || '/'
+    case 'navigate_app':
+      return pick('tab') || undefined
+    case 'queue_download':
+      return pick('course_name') || undefined
+    case 'export_markdown_note':
+      return pick('file_name') || undefined
+    default:
+      return undefined
+  }
+}
+
+function buildToolOutputPreview(raw: string): string | undefined {
+  const cleaned = String(raw || '').trim()
+  if (!cleaned) return undefined
+  if (cleaned.length <= MAX_TOOL_PREVIEW_CHARS) return cleaned
+  return `${cleaned.slice(0, MAX_TOOL_PREVIEW_CHARS)}…`
+}
+
+/** 长循环内防护：当工作上下文接近 128k 阈值时，裁剪较早的工具输出，保留首条 system、当前 user 与最近 6 条消息 */
+function trimWorkingToolOutputsIfNeeded(messages: WorkingMessage[]): void {
+  const threshold = AI_CONTEXT_DEFAULTS.compactTriggerTokens
+  if (estimateWorkingMessagesTokens(messages) <= threshold) return
+  const preserveTail = 6
+  const endIdx = Math.max(2, messages.length - preserveTail)
+  for (let i = 1; i < endIdx; i++) {
+    const msg = messages[i]
+    if (msg.role === 'tool' && msg.content.length > 600) {
+      msg.content = `${msg.content.slice(0, 600)}\n…（较早步骤的详细输出已自动精简以释放上下文空间）`
+    }
+  }
+}
 
 /** 清洗模型偶发泄漏到正文中的底层 DSML / XML 工具调用标记 */
 export function stripLeakedToolMarkup(text: string): string {
@@ -144,13 +235,13 @@ export function buildCopilotSystemPrompt(
   const nowStr = new Date().toLocaleString('zh-CN', { hour12: false })
   const baseRole = customSystemPrompt?.trim()
     ? customSystemPrompt.trim()
-    : '你是上海交通大学课程下载器内置的「AI 助手」，能够通过声明式工具安全查询用户的课程、课件、作业 DDL、考试安排、课堂逐字稿与 PPT 要点、交大云盘目录和下载进度，并在用户确认后辅助完成下载入队、传输控制与笔记导出。'
+    : '你是上海交通大学课程下载器内置的「AI 助手」，能够通过声明式工具安全查询用户的课程、课件、作业 DDL、考试安排、个人待办、每日日记、资源库订阅、课堂逐字稿与 PPT 要点、交大云盘目录和下载进度，并在用户确认后辅助完成下载入队、待办增改、日记复盘追加与笔记导出。'
 
   const contextLines = [
     `- 当前时间：${nowStr}`,
     `- 当前所在页面：${snap.activeTab}`,
     `- 登录状态：${snap.loggedIn ? `已登录（${snap.accountName || '交大用户'}）` : '未登录'}`,
-    `- 已缓存数据：Canvas ${snap.canvasCourses.length} 门｜旁听 ${snap.auditedCourses.length} 门｜CNMOOC ${snap.cnmoocCourses.length} 门｜日程 ${snap.scheduleEvents.length} 条｜云盘${snap.cloudConnected ? '已连接' : '未连接'}`
+    `- 已缓存数据：Canvas ${snap.canvasCourses.length} 门｜旁听 ${snap.auditedCourses.length} 门｜CNMOOC ${snap.cnmoocCourses.length} 门｜日程 ${snap.scheduleEvents.length} 条｜个人待办 ${(snap.manualTodos || []).length} 条｜每日日记 ${(snap.journalEntries || []).length} 篇｜云盘${snap.cloudConnected ? '已连接' : '未连接'}`
   ]
 
   const guardrails = [
@@ -177,6 +268,7 @@ async function callCopilotStreamStep(opts: {
   messages: WorkingMessage[]
   tools?: AppToolSchema[]
   includeStreamUsage?: boolean
+  maxTokensOverride?: number
   signal?: AbortSignal
   onThinking?: (chunk: string) => void
   onDelta?: (chunk: string) => void
@@ -222,7 +314,7 @@ async function callCopilotStreamStep(opts: {
     const bodyObj: Record<string, unknown> = {
       model: opts.model.trim(),
       messages: opts.messages,
-      max_tokens: COPILOT_MAX_TOKENS,
+      max_tokens: opts.maxTokensOverride ?? COPILOT_MAX_TOKENS,
       temperature: 0.3,
       stream: true
     }
@@ -450,6 +542,7 @@ export async function runCopilotAgentTurn(opts: {
   content?: string
   thinking?: string
   thinkingSec?: number
+  elapsedSec?: number
   toolTraces: AiToolTrace[]
   approvals: AiPendingApproval[]
   questions: AiUserQuestionPrompt[]
@@ -510,6 +603,8 @@ export async function runCopilotAgentTurn(opts: {
   let accCachedTokens = 0
   let anyEstimated = false
   const seenToolInvocations = new Set<string>()
+  let consecutiveStallSteps = 0
+  let loopBroken = false
 
   const buildAccumulatedUsage = (): AiTokenUsage => ({
     promptTokens: accPromptTokens,
@@ -520,11 +615,14 @@ export async function runCopilotAgentTurn(opts: {
   })
 
   for (let step = 0; step <= MAX_TOOL_STEPS; step++) {
-    const allowToolsThisStep = useTools && step < MAX_TOOL_STEPS
-    if (!allowToolsThisStep && step === MAX_TOOL_STEPS) {
+    trimWorkingToolOutputsIfNeeded(workingMessages)
+    const allowToolsThisStep = useTools && !loopBroken && step < MAX_TOOL_STEPS
+    if (!allowToolsThisStep && (step === MAX_TOOL_STEPS || loopBroken)) {
       workingMessages.push({
         role: 'system',
-        content: '本轮工具调用步数已达上限，请直接用简洁中文总结目前查到的结果或提示用户下一步，严禁输出任何工具调用标签或 DSML 代码。'
+        content: loopBroken
+          ? '连续多次工具调用未获得新进展，请立即基于目前查到的信息用简洁中文回复用户或说明限制，严禁继续输出任何工具调用标签或 DSML 代码。'
+          : '本轮工具调用步数已达上限，请直接用简洁中文总结目前查到的结果或提示用户下一步，严禁输出任何工具调用标签或 DSML 代码。'
       })
     }
     const stepRes = await callCopilotStreamStep({
@@ -589,6 +687,7 @@ export async function runCopilotAgentTurn(opts: {
         tool_calls: stepRes.toolCalls
       })
 
+      let stepHadFreshSuccess = false
       for (const tc of stepRes.toolCalls) {
         let parsedArgs: Record<string, unknown> = {}
         try {
@@ -617,11 +716,19 @@ export async function runCopilotAgentTurn(opts: {
         seenToolInvocations.add(dedupKey)
 
         const traceId = tc.id || `tool_${Date.now()}_${toolTraces.length}`
+        const group = classifyToolTraceGroup(tc.function.name)
+        const target = extractToolTargetSummary(tc.function.name, parsedArgs)
+        const def = getAppToolDefinition(tc.function.name)
+        const runningLabel = def ? def.label(parsedArgs) : `正在执行 ${tc.function.name}`
+        const toolStartAt = Date.now()
         opts.onToolTrace?.({
           id: traceId,
           name: tc.function.name,
-          label: `正在执行 ${tc.function.name}…`,
-          status: 'running'
+          label: runningLabel,
+          status: 'running',
+          step: step + 1,
+          group,
+          ...(target ? { target } : {})
         })
 
         const exec = await executeCopilotToolCall({
@@ -638,6 +745,9 @@ export async function runCopilotAgentTurn(opts: {
           onQuestionResolved: opts.onQuestionResolved
         })
 
+        if (exec.ok) {
+          stepHadFreshSuccess = true
+        }
         if (exec.approval) {
           approvals.push(exec.approval)
         }
@@ -645,11 +755,17 @@ export async function runCopilotAgentTurn(opts: {
           questions.push(exec.question)
         }
 
+        const outputPreview = buildToolOutputPreview(exec.output)
         const doneTrace: AiToolTrace = {
           id: traceId,
           name: tc.function.name,
           label: exec.label,
-          status: exec.ok ? 'done' : 'error'
+          status: exec.ok ? 'done' : 'error',
+          step: step + 1,
+          group,
+          ...(target ? { target } : {}),
+          ...(outputPreview ? { outputPreview } : {}),
+          durationMs: Math.max(0, Date.now() - toolStartAt)
         }
         toolTraces.push(doneTrace)
         opts.onToolTrace?.(doneTrace)
@@ -663,6 +779,16 @@ export async function runCopilotAgentTurn(opts: {
           tool_call_id: tc.id,
           content: exec.output
         })
+      }
+
+      if (stepHadFreshSuccess) {
+        consecutiveStallSteps = 0
+      } else {
+        consecutiveStallSteps += 1
+        if (consecutiveStallSteps >= MAX_CONSECUTIVE_STALL_STEPS) {
+          loopBroken = true
+          console.warn(`[copilot] 连续 ${consecutiveStallSteps} 步重复或失败，触发智能熔断并要求收尾总结`)
+        }
       }
       continue
     }
@@ -693,6 +819,7 @@ export async function runCopilotAgentTurn(opts: {
       }
     }
 
+    const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000))
     const thinkingSec =
       totalThinking.length > 0 && firstContentAt !== null
         ? Math.max(1, Math.round((firstContentAt - startedAt) / 1000))
@@ -707,6 +834,7 @@ export async function runCopilotAgentTurn(opts: {
       content: finalContent,
       thinking: totalThinking || undefined,
       thinkingSec,
+      elapsedSec,
       toolTraces,
       approvals,
       questions,
@@ -738,6 +866,7 @@ export async function compactCopilotSessionNow(opts: {
   messages: AiCopilotMessage[]
   existingSummary?: string
   existingUpToMessageId?: string
+  signal?: AbortSignal
 }): Promise<{ ok: boolean; summary?: string; upToMessageId?: string; error?: string }> {
   const active = selectActiveWindowMessages(opts.messages, opts.existingUpToMessageId)
   if (active.length <= 2) {
@@ -745,15 +874,16 @@ export async function compactCopilotSessionNow(opts: {
   }
   const toCompact = active.slice(0, Math.max(1, active.length - 2))
   const syntheticRecent = active.slice(toCompact.length)
-  // 若活动消息足够长，复用标准 compactLectureConversation；若较短（3–6 条），保留最后 2 条压缩其余
-  if (active.length > 6) {
+  // 若活动消息足够长，复用标准 compactLectureConversation；若较短（3–KEEP_RECENT_MESSAGES 条），保留最后 2 条压缩其余
+  if (active.length > KEEP_RECENT_MESSAGES) {
     const r = await compactLectureConversation({
       endpointUrl: opts.endpointUrl,
       model: opts.model,
       apiKey: opts.apiKey,
       messages: opts.messages,
       existingSummary: opts.existingSummary,
-      existingUpToMessageId: opts.existingUpToMessageId
+      existingUpToMessageId: opts.existingUpToMessageId,
+      signal: opts.signal
     })
     return r.ok ? r : { ok: false, error: '记忆整理失败，请稍后重试' }
   }
@@ -768,6 +898,8 @@ export async function compactCopilotSessionNow(opts: {
     model: opts.model,
     apiKey: opts.apiKey,
     includeStreamUsage: false,
+    maxTokensOverride: AI_CONTEXT_DEFAULTS.compactSummaryMaxTokens,
+    signal: opts.signal,
     messages: [
       {
         role: 'system',

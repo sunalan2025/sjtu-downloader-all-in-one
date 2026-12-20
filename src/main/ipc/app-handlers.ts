@@ -9,7 +9,6 @@ import {
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, extname, isAbsolute, join, normalize } from 'node:path'
 import { tmpdir } from 'node:os'
-import { request as httpsRequest } from 'node:https'
 import { getDefaultLocalDownloadsDir, normalizeComparePath } from '../utils/paths'
 import { registerPlayableMediaPath, toMediaProtocolUrl } from '../utils/media-protocol'
 import {
@@ -34,6 +33,7 @@ import type {
   AiProviderPreset,
   AiSummaryStyle,
   AiUsageSummary,
+  ApiEnvelope,
   AppLogLevel,
   AuditCourseDetail,
   CanvasLectureTextSummary,
@@ -43,6 +43,7 @@ import type {
   QoderAuthorizeResult,
   QoderQuotaSnapshot,
   QoderServiceStatus,
+  TodoItem,
   UpdateCheckResult,
   PrivateWorkerTunnelConfig,
   PrivateWorkerTaskPayload
@@ -64,7 +65,8 @@ import { hasOngoingTasks } from '../download-engine/shared'
 import { cleanupStaleDownloads } from '../cleanup'
 import { checkpointBackupBeforeQuit, getBackupCatalog } from '../backup/runtime'
 import {
-  matchAsset,
+  checkForUpdates,
+  getCachedUpdateAsset,
   downloadUpdate,
   cancelUpdate,
   installUpdate,
@@ -72,7 +74,6 @@ import {
 } from '../updater'
 import {
   buildCloudRemoteSegments,
-  isNewerVersion,
   isSafeExternalUrl,
   resolveArchiveFolderSegments
 } from '../../shared/utils'
@@ -136,9 +137,13 @@ import {
   type LectureMaterialContext,
   type LecturePptSlideText
 } from '../ai/lecture-agent'
-import { ensureCanvasLtiToken, scanCourse } from '../canvas/scanner'
+import { ensureCanvasLtiToken, scanCanvasClassVideos, scanCourse } from '../canvas/scanner'
 import { resolveIvsVideoId } from '../canvas/video-tokens'
 import { getSession as getCanvasSession } from '../canvas/auth-sso'
+import { ensureCnmoocLogin } from '../cnmooc/orchestrator'
+import { fetchChapters as fetchCnmoocChapters } from '../cnmooc/api'
+import { getPlannerStore } from '../planner/planner-store'
+import { broadcastPlannerChanged } from './planner-handlers'
 import {
   getCachedUserToken,
   getSpaceInfo,
@@ -172,6 +177,16 @@ const activeAiSummarizeControllers = new Map<string, AbortController>()
 const lectureMaterialCache = new Map<string, { cachedAt: number; material: LectureMaterialContext }>()
 const copilotCourseItemUrlCache = new Map<string, { url: string; title: string }>()
 const LECTURE_MATERIAL_CACHE_TTL_MS = 10 * 60_000
+
+/** 登出或切换账号时清空 AI 内存缓存并中止所有在途 AI 流（P2-17） */
+export function clearAiRuntimeCaches(): void {
+  for (const ctrl of activeAiSummarizeControllers.values()) {
+    try { ctrl.abort() } catch { /* ignore */ }
+  }
+  activeAiSummarizeControllers.clear()
+  lectureMaterialCache.clear()
+  copilotCourseItemUrlCache.clear()
+}
 
 async function fetchAndCompressSlideDataUrl(url: string, signal?: AbortSignal): Promise<string | null> {
   const tryFetch = async (
@@ -225,10 +240,7 @@ async function fetchAndCompressSlideDataUrl(url: string, signal?: AbortSignal): 
   return `data:image/jpeg;base64,${buf.toString('base64')}`
 }
 
-// ─── 新版本检查配置 ───
-const UPDATE_REPO = 'sunalan2025/sjtu-downloader-all-in-one'
-const UPDATE_CHECK_TTL = 60 * 60 * 1000 // 1h 节流，避免触发 GitHub 未认证 60 次/h 限流
-let _updateCache: { result: UpdateCheckResult; ts: number } | null = null
+// ─── 新版本检查与自动更新（已收口至 updater.ts 单一真相来源） ───
 
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 export { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR }
@@ -336,68 +348,9 @@ export function registerAppHandlers(): void {
     }
   )
 
-  // ─── 新版本检查（主进程请求 GitHub，绕开渲染端 CSP 限制） ───
-  ipcMain.handle('app:check-update', async (): Promise<UpdateCheckResult> => {
-    const current = app.getVersion()
-    if (_updateCache && Date.now() - _updateCache.ts < UPDATE_CHECK_TTL) {
-      return _updateCache.result
-    }
-    const fail = (error: string): UpdateCheckResult => ({
-      hasUpdate: false, currentVersion: current, latestVersion: null, releaseUrl: null, releaseNotes: null, asset: null, error
-    })
-    try {
-      const json = await new Promise<Record<string, unknown>>((resolve, reject) => {
-        const req = httpsRequest(
-          {
-            method: 'GET',
-            hostname: 'api.github.com',
-            path: `/repos/${UPDATE_REPO}/releases/latest`,
-            headers: {
-              'User-Agent': `sjtu-downloader/${current}`,
-              Accept: 'application/vnd.github+json'
-            },
-            timeout: 5000
-          },
-          resp => {
-            if (resp.statusCode !== 200) {
-              reject(new Error(`HTTP ${resp.statusCode}`))
-              resp.resume()
-              return
-            }
-            let body = ''
-            resp.setEncoding('utf8')
-            resp.on('data', (chunk: string) => { body += chunk })
-            resp.on('end', () => {
-              try { resolve(JSON.parse(body) as Record<string, unknown>) }
-              catch { reject(new Error('JSON 解析失败')) }
-            })
-          }
-        )
-        req.on('error', reject)
-        req.on('timeout', () => { req.destroy(new Error('timeout')) })
-        req.end()
-      })
-      const tag = typeof json.tag_name === 'string' ? json.tag_name.replace(/^v/, '') : ''
-      if (!tag) {
-        const r = fail('响应缺少 tag_name')
-        _updateCache = { result: r, ts: Date.now() }
-        return r
-      }
-      const result: UpdateCheckResult = {
-        hasUpdate: isNewerVersion(tag, current),
-        currentVersion: current,
-        latestVersion: tag,
-        releaseUrl: typeof json.html_url === 'string' ? json.html_url : `https://github.com/${UPDATE_REPO}/releases/latest`,
-        releaseNotes: typeof json.body === 'string' ? json.body.slice(0, 500) : null,
-        asset: matchAsset(json.assets)
-      }
-      _updateCache = { result, ts: Date.now() }
-      return result
-    } catch (err) {
-      const r = fail(err instanceof Error ? err.message : String(err))
-      _updateCache = { result: r, ts: Date.now() }
-      return r
-    }
+  // ─── 新版本检查（官网主源 + GitHub 兜底，Electron net.fetch 遵循系统代理，失败不缓存） ───
+  ipcMain.handle('app:check-update', async (_e, opts?: { force?: boolean }): Promise<UpdateCheckResult> => {
+    return checkForUpdates({ force: Boolean(opts?.force) })
   })
 
   // ─── 打开外部 URL ───
@@ -473,8 +426,9 @@ export function registerAppHandlers(): void {
     const normalizedTarget = normalize(target)
     const ext = extname(normalizedTarget).toLowerCase()
     const DANGEROUS_EXTENSIONS = new Set([
-      '.exe', '.bat', '.cmd', '.msi', '.ps1', '.vbs', '.vbe',
+      '.exe', '.bat', '.cmd', '.msi', '.ps1', '.ps2', '.vbs', '.vbe',
       '.js', '.jse', '.wsf', '.wsh', '.scr', '.com', '.pif',
+      '.lnk', '.url', '.hta', '.msc', '.reg', '.jar', '.dll',
       '.app', '.sh', '.bash', '.bin'
     ])
     if (ext && DANGEROUS_EXTENSIONS.has(ext)) {
@@ -498,8 +452,8 @@ export function registerAppHandlers(): void {
 
   // ─── 应用内自动更新：下载 / 安装 / 取消 ───
   ipcMain.handle('app:download-update', (): { ok: boolean; error?: string } => {
-    const asset = _updateCache?.result.asset
-    if (!asset) return { ok: false, error: '当前平台无可用安装包，请前往 GitHub 手动下载' }
+    const asset = getCachedUpdateAsset()
+    if (!asset) return { ok: false, error: '当前平台无可用安装包，请前往发布页手动下载' }
     return downloadUpdate(asset)
   })
   ipcMain.handle('app:install-update', (): { ok: boolean; error?: string } => installUpdate())
@@ -1642,20 +1596,7 @@ export function registerAppHandlers(): void {
           if (copilotCourseItemUrlCache.size > 500) copilotCourseItemUrlCache.clear()
           copilotCourseItemUrlCache.set(id, { url, title })
         }
-        for (const f of scanned.files || []) {
-          const id = `file_${f.fileId}`
-          const title = f.displayName || f.filename
-          rememberUrl(id, f.url, title)
-          items.push({
-            id,
-            title,
-            kind: 'file',
-            url: f.url,
-            size: f.size,
-            updatedAt: f.updatedAt
-          })
-        }
-        for (const f of scanned.moduleFiles || []) {
+        for (const f of [...(scanned.files || []), ...(scanned.moduleFiles || []), ...(scanned.syllabusFiles || [])]) {
           const id = `file_${f.fileId}`
           if (items.some(it => it.id === id)) continue
           const title = f.displayName || f.filename
@@ -1677,6 +1618,38 @@ export function registerAppHandlers(): void {
             dueAt: a.dueAt || undefined
           })
         }
+        // 同步扫描该门 Canvas 课程的课堂录播讲次（使 AI 能够继续检索逐字稿/PPT）
+        try {
+          const vod = await scanCanvasClassVideos(numId)
+          if (vod.ok && Array.isArray(vod.sessions) && vod.sessions.length > 0) {
+            for (const ses of vod.sessions) {
+              items.push({
+                id: `vod_${ses.videoId}`,
+                title: ses.videoName || ses.beginTime || `讲次 ${ses.videoId}`,
+                kind: 'video',
+                updatedAt: ses.beginTime,
+                canvasCourseId: numId,
+                videoCourseId: ses.videoId,
+                ivsVideoId: ses.videoId
+              })
+            }
+          } else if (vod.ok && Array.isArray(vod.lectures)) {
+            for (const lec of vod.lectures) {
+              const ses = lec.teacher
+              const title = ses?.videoName || `第${lec.lectureNum}讲 ${lec.date || ''}`.trim()
+              items.push({
+                id: `vod_${ses?.videoId || lec.lectureNum}`,
+                title,
+                kind: 'video',
+                updatedAt: ses?.beginTime || lec.date,
+                canvasCourseId: numId,
+                ...(ses?.videoId ? { videoCourseId: ses.videoId, ivsVideoId: ses.videoId } : {})
+              })
+            }
+          }
+        } catch {
+          /* 容错忽略：部分无录播课程直接返回课件与作业 */
+        }
       } else if (platform === 'audited') {
         const resId = Number(courseId)
         if (!Number.isFinite(resId) || resId <= 0) return []
@@ -1684,8 +1657,8 @@ export function registerAppHandlers(): void {
         const detail = (await vsjtuFetch(V_SJTU_API.auditCourseDetail, {
           method: 'POST',
           body: { resourceId: resId }
-        })) as { body?: AuditCourseDetail }
-        const videos = detail?.body?.videos || []
+        })) as ApiEnvelope<AuditCourseDetail> & { body?: AuditCourseDetail }
+        const videos = detail?.data?.videos || detail?.body?.videos || []
         for (let i = 0; i < videos.length; i++) {
           const v = videos[i]
           items.push({
@@ -1696,19 +1669,47 @@ export function registerAppHandlers(): void {
             auditedVideoId: v.id
           })
         }
+      } else if (platform === 'cnmooc') {
+        const cid = String(courseId || '').trim()
+        if (!cid) return []
+        if (!(await ensureCnmoocLogin())) return []
+        const chapters = await fetchCnmoocChapters(sjtuSession(), cid)
+        for (const ch of chapters) {
+          for (const item of ch.items || []) {
+            const isDoc = /doc|pdf|ppt|text/i.test(item.itemType || '')
+            items.push({
+              id: `cnmooc_${item.itemId}`,
+              title: `[${ch.chapter}] ${item.title}`,
+              kind: isDoc ? 'file' : 'video'
+            })
+          }
+        }
       }
       return q ? items.filter(it => it.title.toLowerCase().includes(q)) : items
     },
-    fetchLectureContent: async ({ platform, videoCourseId, auditedRefId, auditedVideoId }) => {
+    fetchLectureContent: async ({ platform, videoCourseId, ivsVideoId, canvasCourseId, auditedRefId, auditedVideoId }) => {
       if (platform === 'canvas' && videoCourseId) {
         const ses = getCanvasSession()
-        const ensured = await ensureCanvasLtiToken(ses, { videoCourseId })
+        const ensured = await ensureCanvasLtiToken(ses, { canvasCourseId, videoCourseId })
         if (!ensured.token) return { transcriptItems: [], pptSlides: [], officialSummary: null }
-        const [transcriptItems, officialSummary] = await Promise.all([
+        const [transcriptItems, officialSummary, pptSlides] = await Promise.all([
           fetchAiTranscript(ses, ensured.token, videoCourseId).catch(() => []),
-          fetchCanvasTextSummary(ses, ensured.token, videoCourseId).catch(() => null)
+          fetchCanvasTextSummary(ses, ensured.token, videoCourseId).catch(() => null),
+          ivsVideoId
+            ? resolveIvsVideoId(ses, ensured.token, String(ivsVideoId))
+                .then(realId =>
+                  realId && Number.isFinite(realId)
+                    ? fetchPptSliceList(ses, ensured.token!, realId)
+                        .then(slices =>
+                          slices.map((s, idx) => ({ page: idx + 1, text: (s.ocrText || '').trim() }))
+                        )
+                        .catch(() => [])
+                    : []
+                )
+                .catch(() => [])
+            : Promise.resolve([])
         ])
-        return { transcriptItems, pptSlides: [], officialSummary }
+        return { transcriptItems, pptSlides, officialSummary }
       }
       if (platform === 'audited' && (auditedRefId || auditedVideoId)) {
         const [transcriptItems, officialSummary, slices] = await Promise.all([
@@ -1723,6 +1724,96 @@ export function registerAppHandlers(): void {
         }
       }
       return { transcriptItems: [], pptSlides: [], officialSummary: null }
+    },
+    queryTodos: async ({ includeCompleted = true, source = 'all', query }) => {
+      const storeSnap = getPlannerStore().getSnapshot()
+      const completedMap = storeSnap.todoCompletedIds || {}
+      const appSnap = getCopilotAppSnapshot()
+      const derived: TodoItem[] = []
+      const seen = new Set<string>()
+      const now = Date.now()
+
+      for (const ev of appSnap.scheduleEvents || []) {
+        if (ev.type !== 'assignment_ddl' && ev.type !== 'exam') continue
+        const id = `${ev.type}_${ev.id}`
+        if (seen.has(id)) continue
+        seen.add(id)
+        const isExam = ev.type === 'exam'
+        const submitted = ev.submissionStatus === 'submitted' || ev.submissionStatus === 'graded'
+        const dueMs = Date.parse((ev.endTime || ev.startTime || '').replace(' ', 'T'))
+        const examEnded = isExam && Number.isFinite(dueMs) && dueMs < now
+        const isCompleted = id in completedMap ? Boolean(completedMap[id]) : (isExam ? examEnded : submitted)
+        derived.push({
+          id,
+          title: ev.title,
+          courseName: ev.courseName,
+          dueAt: ev.startTime || ev.endTime,
+          source: isExam ? 'exam' : 'canvas',
+          completed: isCompleted,
+          createdAt: 0,
+          submitted
+        })
+      }
+
+      const merged = [...(storeSnap.manualTodos || []), ...derived]
+      const q = (query || '').trim().toLowerCase()
+      return merged.filter(t => {
+        if (!includeCompleted && t.completed) return false
+        if (source !== 'all' && t.source !== source) return false
+        if (q) {
+          const hay = `${t.title} ${t.courseName || ''} ${t.dueAt || ''}`.toLowerCase()
+          if (!hay.includes(q)) return false
+        }
+        return true
+      })
+    },
+    queryJournals: async opts => getPlannerStore().queryJournals(opts),
+    queryResourceLibrary: async ({ query }) => {
+      const catalog = getBackupCatalog()
+      if (!catalog) return { subscriptions: [], matchedResources: [] }
+      const q = (query || '').trim().toLowerCase()
+      const allResources = Object.values(catalog.data.resources || {})
+      const subs = Object.values(catalog.data.subscriptions || {})
+        .filter(s => !q || s.course.name.toLowerCase().includes(q) || s.course.source.toLowerCase().includes(q))
+        .map(s => ({
+          id: s.id,
+          courseName: s.course.name,
+          platform: s.course.source,
+          resourceCount: allResources.filter(r => r.course.key === s.course.key).length,
+          enabled: s.enabled,
+          lastCheckedAt: s.lastCheckedAt
+        }))
+      const matchedResources = allResources
+        .filter(r => !q || r.course.name.toLowerCase().includes(q) || r.spec.fileName.toLowerCase().includes(q))
+        .slice(0, 40)
+        .map(r => {
+          const hasLocal = r.copies?.some(c => c.backend === 'local' && c.status === 'present')
+          const hasCloud = r.copies?.some(c => c.backend === 'cloud' && c.status === 'present')
+          return {
+            courseName: r.course.name,
+            fileName: r.spec.fileName,
+            status: hasLocal ? '已本地归档' : hasCloud ? '已存交大云盘' : '待同步'
+          }
+        })
+      return { subscriptions: subs, matchedResources }
+    },
+    createOrUpdateTodo: async opts => {
+      try {
+        const res = getPlannerStore().addOrUpdateManualTodo(opts)
+        broadcastPlannerChanged(res.snapshot)
+        return { ok: true, todo: res.todo }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    appendDailyJournal: async opts => {
+      try {
+        const res = getPlannerStore().appendJournal(opts)
+        broadcastPlannerChanged(res.snapshot)
+        return { ok: true, entry: res.entry }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
     },
     listCloudDriveDir: async dirPath => {
       const token = getCachedUserToken()
@@ -2220,6 +2311,7 @@ export function registerAppHandlers(): void {
           content: turnRes.content,
           ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
           ...(turnRes.thinkingSec ? { thinkingSec: turnRes.thinkingSec } : {}),
+          ...(turnRes.elapsedSec ? { elapsedSec: turnRes.elapsedSec } : {}),
           ...(turnRes.toolTraces.length > 0 ? { toolTraces: turnRes.toolTraces } : {}),
           ...(turnRes.approvals.length > 0 ? { approvals: turnRes.approvals } : {}),
           ...(turnRes.questions.length > 0 ? { questions: turnRes.questions } : {}),

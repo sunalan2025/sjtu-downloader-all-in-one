@@ -8,7 +8,9 @@ import type {
   PrivateWorkerConfig,
   PrivateWorkerTunnelConfig,
   PendingJumpTarget,
-  FeedbackType
+  FeedbackType,
+  UpdateCheckResult,
+  UpdateProgress
 } from '@shared/types'
 import { DEFAULT_NAMING_TEMPLATE } from '@shared/utils'
 import { APP_DEFAULTS } from '@shared/config/defaults'
@@ -19,6 +21,7 @@ export type WindowCloseAction = 'tray' | 'taskbar' | 'quit'
 export type ExitWhenDownloadingPolicy = 'prompt' | 'background' | 'pause_quit' | 'save_quit'
 export type CourseViewMode = 'grid' | 'list' | 'column'
 export type SetupWizardMode = 'auto' | 'onboarding' | 'whatsnew'
+export type UpdatePhase = 'idle' | 'downloading' | 'ready' | 'failed'
 
 export interface SettingsSlice {
   theme: Theme
@@ -55,16 +58,22 @@ export interface SettingsSlice {
   }
   librarySearchEntries: Array<{
     key: string
+    courseKey?: string
     courseName: string
     platform: string
     itemCount: number
     hasUpdates: boolean
+    fileNames?: string[]
   }>
   activeExplorerContext: Partial<
     Record<'canvas' | 'audited' | 'cnmooc', { courseId?: number | string; categoryId?: string }>
   >
   feedbackModalOpen: boolean
   feedbackModalPrefill: { type?: FeedbackType; description?: string } | null
+  updateInfo: UpdateCheckResult | null
+  updatePhase: UpdatePhase
+  updateProgress: UpdateProgress | null
+  updateError: string | null
 
   setTheme: (t: Theme) => void
   setCourseViewMode: (mode: CourseViewMode) => void
@@ -111,10 +120,12 @@ export interface SettingsSlice {
   setLibrarySearchEntries: (
     entries: Array<{
       key: string
+      courseKey?: string
       courseName: string
       platform: string
       itemCount: number
       hasUpdates: boolean
+      fileNames?: string[]
     }>
   ) => void
   setActiveExplorerContext: (
@@ -123,6 +134,12 @@ export interface SettingsSlice {
   ) => void
   openFeedbackModal: (prefill?: { type?: FeedbackType; description?: string }) => void
   closeFeedbackModal: () => void
+  setUpdateRuntime: (patch: Partial<{
+    updateInfo: UpdateCheckResult | null
+    updatePhase: UpdatePhase
+    updateProgress: UpdateProgress | null
+    updateError: string | null
+  }>) => void
 }
 
 export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> = set => ({
@@ -171,6 +188,10 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
   activeExplorerContext: {},
   feedbackModalOpen: false,
   feedbackModalPrefill: null,
+  updateInfo: null,
+  updatePhase: 'idle',
+  updateProgress: null,
+  updateError: null,
 
   setTheme: theme => set({ theme }),
   setCourseViewMode: courseViewMode => set({ courseViewMode }),
@@ -270,5 +291,6 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
     set({
       feedbackModalOpen: false,
       feedbackModalPrefill: null
-    })
+    }),
+  setUpdateRuntime: patch => set(patch)
 })

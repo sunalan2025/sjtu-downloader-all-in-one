@@ -14,6 +14,7 @@ import type {
   AuditCourseItem,
   AuditCourseVideo,
   Course,
+  DownloadProgress,
   DownloadTaskSpec,
   VideoTask
 } from '@shared/types'
@@ -31,8 +32,9 @@ import {
   type NetdiskFileItem
 } from '../components/NetdiskCourseExplorer'
 
-// 稳定空数组：避免 tasksByCourse[id] 缺失时每次渲染都生成新 [] 引用，破坏子组件 memo
+// 稳定空数组/空对象：避免缺省时每次渲染都生成新引用，破坏子组件 memo 或触发隐藏页签重渲染
 const EMPTY_TASKS: VideoTask[] = []
+const EMPTY_PROGRESS: Record<string, DownloadProgress> = {}
 
 const AuditedItemProgress = memo(function AuditedItemProgress({
   tid,
@@ -64,7 +66,8 @@ const AuditedItemProgress = memo(function AuditedItemProgress({
   )
 })
 
-export function AuditedCourses() {
+export function AuditedCourses(props?: { isActive?: boolean }) {
+  const isActiveView = props?.isActive !== false
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const toggleSelect = useCallback((taskId: string) => {
     setSelected(prev => {
@@ -136,19 +139,12 @@ export function AuditedCourses() {
     })
   }, [courses, searchQuery])
 
-  // PERF: stable key that only changes when the actual task arrays change (not just
-  // the tasksByCourse object reference). This prevents allTasks from recomputing
-  // when course A's tasks update but courses B/C/D's arrays are unchanged.
-  const tasksKey = useMemo(() => {
-    return courses.map(c => `${c.id}:${tasksByCourse[c.id]?.length ?? 0}`).join(',')
-  }, [courses, tasksByCourse])
-  // 把当前所有任务摊平一下，方便全选 / 计数
+  // 把当前所有任务摊平一下，方便全选 / 计数（直接依赖 courses 与 tasksByCourse，避免长度相同但内容变更时漏刷）
   const allTasks = useMemo(() => {
     const out: VideoTask[] = []
     for (const c of courses) out.push(...(tasksByCourse[c.id] ?? []))
     return out
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tasksKey])
+  }, [courses, tasksByCourse])
 
   // 选中任务的 id 列表 —— 喂给 useDownloadStats 做编码统计，
   // 避免顶层订阅整个 progress map 导致每 2s 进度回调都重渲染 Browser + ActionBar
@@ -271,10 +267,10 @@ export function AuditedCourses() {
     })
   }, [])
 
-  // 全任务都到 final 状态时收尾（使用共享 hook）
+  // 全任务都到 final 状态时收尾（使用共享 hook，绑定 audited 批次归属防跨页签干扰）
   // [Bug 29 Fix] 传入 skipWhenEmpty=true：当 selectedTaskIds 为空时不要立即判定完成，
   // 因为 main 进程中的任务可能仍在运行（用户取消全选不会取消已开始的任务）。
-  useDownloadCompletion(trackedTaskIds, stats.active, true, stats.done, stats.failed)
+  useDownloadCompletion(trackedTaskIds, stats.active, true, stats.done, stats.failed, 'audited')
 
   // [Bug Fix] 下载进行中锁定选择：selectedTaskIds 派生自实时 selected，若下载开始后
   // 用户取消勾选部分任务，selectedTaskIds 缩小，剩余选中项跑完就 active===0 →
@@ -460,7 +456,7 @@ export function AuditedCourses() {
     }
 
     if (specs.length === 0 && selectedPptByCourse.size === 0) return
-    setDownloading(true)
+    setDownloading(true, 'audited')
 
     let videoBatchStarted = false
     if (specs.length > 0) {
@@ -706,7 +702,7 @@ export function AuditedCourses() {
       }
       const curLinked = useAppStore.getState().cloudLinkedIds
       if (!useAppStore.getState().downloading) useAppStore.getState().resetBatchTaskIds()
-      setDownloading(true)
+      setDownloading(true, 'audited')
       const result = await submitDownloadBatch([spec], {
         isBothMode: downloadMode === 'both',
         existingCloudLinkedIds: curLinked
@@ -745,7 +741,7 @@ export function AuditedCourses() {
 
   // 批量下载进度环由 NetdiskCourseExplorer / FloatingCommandIsland 基于 batchTaskIds 统一展示
 
-  const progressMap = useAppStore(s => s.progress)
+  const progressMap = useAppStore(s => (isActiveView ? s.progress : EMPTY_PROGRESS))
 
   const netdiskCourses = useMemo<NetdiskCourseItem[]>(() => {
     return filteredCourses.map(c => {

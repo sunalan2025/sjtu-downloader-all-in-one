@@ -956,6 +956,25 @@ export function LecturePreviewModal({
     [lastAssistantMessage, streamingContent, title]
   )
 
+  const handleSaveToDailyJournal = useCallback(
+    (rawContent?: string): void => {
+      const activePreview = previewRef.current
+      const content = (rawContent ?? lastAssistantMessage?.content ?? streamingContent).trim()
+      if (!activePreview || !content) return
+      const now = new Date()
+      const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+      const cleanTitle = cleanSummaryFileBaseName(title)
+      const snippet = `### ${activePreview.courseName} · ${cleanTitle}\n\n${content}`
+      useAppStore.getState().appendJournalSnippet({
+        dateKey: todayKey,
+        snippet,
+        tags: [activePreview.courseName.slice(0, 18)]
+      })
+      setActionMsg('已记入今日日记 ✓')
+    },
+    [lastAssistantMessage, streamingContent, title]
+  )
+
   const handleCopyCurrentTab = useCallback(async (): Promise<void> => {
     const activePreview = previewRef.current
     if (!activePreview) return
@@ -1510,6 +1529,14 @@ export function LecturePreviewModal({
                     <div className="flex flex-wrap items-center justify-end gap-2">
                       <button
                         type="button"
+                        onClick={() => handleSaveToDailyJournal(buildOfficialSummaryMarkdown(title, officialSummary))}
+                        className="rounded-lg border border-accent/35 bg-accent/8 px-2.5 py-1 text-2xs font-medium text-accent hover:bg-accent/15 cursor-pointer"
+                        title="将本讲官方概要摘录到今天的每日日记中"
+                      >
+                        记入今日日记
+                      </button>
+                      <button
+                        type="button"
                         onClick={async () => {
                           if (!window.api?.saveTextFile) return
                           const md = buildOfficialSummaryMarkdown(title, officialSummary)
@@ -1770,6 +1797,15 @@ export function LecturePreviewModal({
                                   className="rounded p-1 text-text-3 hover:bg-surface-2 hover:text-text-1 transition-colors cursor-pointer"
                                 >
                                   <ExportMdIcon />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveToDailyJournal(msg.content)}
+                                  aria-label="记入今日日记"
+                                  title="将此段总结记入今天的每日日记"
+                                  className="rounded px-1.5 py-0.5 text-2xs font-medium text-text-3 hover:bg-accent/10 hover:text-accent transition-colors cursor-pointer"
+                                >
+                                  记入日记
                                 </button>
                                 {isLastAssistant && !generatingAi && prevUserMsg && (
                                   <button

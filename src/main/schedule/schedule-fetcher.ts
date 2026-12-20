@@ -3,11 +3,17 @@
  */
 import { BrowserWindow } from 'electron'
 import type Electron from 'electron'
-import type { ScheduleEvent, ScheduleWeek, ScheduleFetchResult } from '../../shared/types'
+import type {
+  ScheduleEvent,
+  ScheduleWeek,
+  ScheduleFetchResult,
+  JiaowuCourseItem
+} from '../../shared/types'
+import { getClockRangeFromJc, isWeekInZcd, parseWeekNumber } from '../../shared/schedule-zcd'
 import { safeFetch } from '../canvas/safe-fetch'
 import { fetchCanvasUpcomingDeadlines } from './canvas-schedule'
 import { fetchExamEvents, tagExamCourseConflicts, invalidateExamEventsCache } from './exam-service'
-import { invalidateJiaowuLogin } from './jiaowu-adapter'
+import { fetchJiaowuSchedule, invalidateJiaowuLogin } from './jiaowu-adapter'
 import { invalidateStudyAtSjtuLogin } from './study-adapter'
 import { snapshotSjtuSessionCookies } from '../auth'
 
@@ -218,16 +224,15 @@ export function getDefaultSemesterDateRange(): { startDate: string; endDate: str
   const year = now.getFullYear()
   const month = now.getMonth() + 1 // 1-12
 
-  // 粗略判断春/秋季学期
-  // 秋季学期：9 月 ~ 次年 2 月
+  // 秋季学期：9 月 ~ 次年 1 月底（避免次年 2 月底春季预选排课混入当前秋季学期）
   // 春季学期：2 月 ~ 7 月
   // 夏季学期：7 月 ~ 8 月
   let startYear = year
   let startMonth = 9
   let endYear = year + 1
-  let endMonth = 2
+  let endMonth = 1
 
-  if (month >= 2 && month <= 7) {
+  if (month >= 2 && month <= 6) {
     startMonth = 2
     endYear = year
     endMonth = 7
@@ -239,15 +244,16 @@ export function getDefaultSemesterDateRange(): { startDate: string; endDate: str
     startYear = year - 1
     startMonth = 9
     endYear = year
-    endMonth = 2
+    endMonth = 1
   }
 
   const startMonthStr = String(startMonth).padStart(2, '0')
   const endMonthStr = String(endMonth).padStart(2, '0')
+  const lastDayOfEndMonth = String(new Date(endYear, endMonth, 0).getDate()).padStart(2, '0')
 
   return {
     startDate: `${startYear}-${startMonthStr}-01 00:00`,
-    endDate: `${endYear}-${endMonthStr}-28 23:59`
+    endDate: `${endYear}-${endMonthStr}-${lastDayOfEndMonth} 23:59`
   }
 }
 
@@ -437,7 +443,158 @@ export async function fetchCalendarEvents(
     semesterTitle = activeTermWeek?.title || weeks[0]?.title || '秋季学期'
   }
 
-  return { events, weeks, currentWeek, semesterTitle }
+  // 5. 未显式指定日期窗口时，按当前活跃学期教学周过滤课程事件（避免次学期预选课混入当前学期）
+  const hasExplicitRange = Boolean(startDate && endDate)
+  const activeRegularWeeks = weeks.filter(
+    w => !w.title?.includes('假') && (!semesterTitle || w.title === semesterTitle)
+  )
+  const scopedEvents =
+    !hasExplicitRange && activeRegularWeeks.length > 0
+      ? events.filter(ev => {
+          if (ev.type !== 'course' || !ev.startTime) return true
+          const dk = ev.startTime.slice(0, 10)
+          return activeRegularWeeks.some(
+            w => dk >= w.startTime.slice(0, 10) && dk <= w.endTime.slice(0, 10)
+          )
+        })
+      : events
+
+  return { events: scopedEvents, weeks, currentWeek, semesterTitle }
+}
+
+/** 将校历周次标题与起始日期映射为教务网 (xnm, xqm) 参数 */
+export function mapWeekToJiaowuTerm(
+  weekTitle: string,
+  startDate: string
+): { xnm: string; xqm: '3' | '12' | '16' } | null {
+  if (!weekTitle || weekTitle.includes('假')) return null
+  const m = startDate.match(/^(\d{4})-(\d{2})-(\d{2})/)
+  if (!m) return null
+  const year = Number(m[1])
+  const month = Number(m[2])
+  if (weekTitle.includes('秋')) {
+    return { xnm: String(month >= 8 ? year : year - 1), xqm: '3' }
+  }
+  if (weekTitle.includes('春')) {
+    return { xnm: String(year - 1), xqm: '12' }
+  }
+  if (weekTitle.includes('夏')) {
+    return { xnm: String(year - 1), xqm: '16' }
+  }
+  return null
+}
+
+/** 结合教务排课条目与校历周次周一日期，还原每日具体日期时间排课事件 */
+export function expandJiaowuCoursesToDateEvents(
+  courses: JiaowuCourseItem[],
+  termWeeks: ScheduleWeek[],
+  xnm: string,
+  xqm: string,
+  rangeStartDate?: string,
+  rangeEndDate?: string
+): ScheduleEvent[] {
+  const result: ScheduleEvent[] = []
+  const seen = new Set<string>()
+  const minYmd = rangeStartDate ? rangeStartDate.slice(0, 10) : ''
+  const maxYmd = rangeEndDate ? rangeEndDate.slice(0, 10) : ''
+
+  for (const w of termWeeks) {
+    const mondayStr = (w.startTime || '').slice(0, 10)
+    const parts = mondayStr.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+    if (!parts) continue
+    const baseY = Number(parts[1])
+    const baseM = Number(parts[2])
+    const baseD = Number(parts[3])
+    const weekNum = parseWeekNumber(w.week, w.weekEn)
+    if (weekNum === null) continue
+
+    for (const c of courses) {
+      if (!c.kcmc) continue
+      const xqj = parseInt(c.xqj, 10)
+      if (!(xqj >= 1 && xqj <= 7)) continue
+      if (!isWeekInZcd(weekNum, c.zcd)) continue
+
+      const dayDate = new Date(baseY, baseM - 1, baseD + (xqj - 1))
+      const dateStr = `${dayDate.getFullYear()}-${String(dayDate.getMonth() + 1).padStart(2, '0')}-${String(dayDate.getDate()).padStart(2, '0')}`
+      if (minYmd && dateStr < minYmd) continue
+      if (maxYmd && dateStr > maxYmd) continue
+
+      const clocks = getClockRangeFromJc(c.jc)
+      const dedupeKey = `${c.kcmc}|${dateStr}|${clocks.start}`
+      if (seen.has(dedupeKey)) continue
+      seen.add(dedupeKey)
+
+      result.push({
+        id: `jw-${xnm}-${xqm}-${c.kch || c.kcmc}-${dateStr}-${clocks.start}`,
+        title: c.kcmc,
+        courseName: c.kcmc,
+        location: c.cdmc || '',
+        teacher: c.xm || undefined,
+        startTime: `${dateStr} ${clocks.start}`,
+        endTime: `${dateStr} ${clocks.end}`,
+        type: 'course',
+        weekInfo: w.week,
+        description: c.zcd ? `教务排课 · ${c.zcd}` : undefined,
+        calendarName: '往期教务排课'
+      })
+    }
+  }
+  return result
+}
+
+async function backfillMissingCourseEventsFromJiaowu(
+  ses: Electron.Session,
+  weeks: ScheduleWeek[],
+  calEvents: ScheduleEvent[],
+  startDate?: string,
+  endDate?: string
+): Promise<ScheduleEvent[]> {
+  if (weeks.length === 0) return []
+  const termBuckets = new Map<string, { xnm: string; xqm: '3' | '12' | '16'; weeks: ScheduleWeek[] }>()
+
+  for (const w of weeks) {
+    const mapped = mapWeekToJiaowuTerm(w.title, w.startTime)
+    if (!mapped) continue
+    const key = `${mapped.xnm}_${mapped.xqm}`
+    let bucket = termBuckets.get(key)
+    if (!bucket) {
+      bucket = { ...mapped, weeks: [] }
+      termBuckets.set(key, bucket)
+    }
+    bucket.weeks.push(w)
+  }
+
+  const missingTerms: Array<{ xnm: string; xqm: '3' | '12' | '16'; weeks: ScheduleWeek[] }> = []
+  for (const bucket of termBuckets.values()) {
+    const starts = bucket.weeks.map(w => w.startTime.slice(0, 10)).sort()
+    const ends = bucket.weeks.map(w => w.endTime.slice(0, 10)).sort()
+    const minStart = starts[0]
+    const maxEnd = ends[ends.length - 1]
+    const hasCalCourses = calEvents.some(ev => {
+      if (ev.type !== 'course' || !ev.startTime) return false
+      const dk = ev.startTime.slice(0, 10)
+      return dk >= minStart && dk <= maxEnd
+    })
+    if (!hasCalCourses) {
+      missingTerms.push(bucket)
+    }
+  }
+
+  if (missingTerms.length === 0) return []
+
+  const results = await Promise.all(
+    missingTerms.map(async t => {
+      try {
+        const res = await fetchJiaowuSchedule(ses, t.xnm, t.xqm)
+        if (!res.ok || res.courses.length === 0) return []
+        return expandJiaowuCoursesToDateEvents(res.courses, t.weeks, t.xnm, t.xqm, startDate, endDate)
+      } catch {
+        return []
+      }
+    })
+  )
+
+  return results.flat()
 }
 
 export async function fetchAllScheduleEvents(
@@ -473,10 +630,25 @@ export async function fetchAllScheduleEvents(
       }
     }
 
-    // 为考试事件标注与日常排课的时段冲突
-    tagExamCourseConflicts(examEvents, calRes.events)
+    // 当显式传入跨学期/全年区间且校历已清空往期「课程」日历时，自动从教务网 (i.sjtu.edu.cn) 补全往期每天排课
+    let backfilledCourses: ScheduleEvent[] = []
+    if (options?.startDate && options?.endDate && calRes.weeks.length > 0) {
+      backfilledCourses = await backfillMissingCourseEventsFromJiaowu(
+        ses,
+        calRes.weeks,
+        calRes.events,
+        options.startDate,
+        options.endDate
+      )
+    }
 
-    const allEvents = [...calRes.events, ...ddlEvents, ...examEvents]
+    const combinedCalEvents =
+      backfilledCourses.length > 0 ? [...calRes.events, ...backfilledCourses] : calRes.events
+
+    // 为考试事件标注与日常排课的时段冲突
+    tagExamCourseConflicts(examEvents, combinedCalEvents)
+
+    const allEvents = [...combinedCalEvents, ...ddlEvents, ...examEvents]
 
     return {
       ok: true,

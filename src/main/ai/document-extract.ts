@@ -103,6 +103,8 @@ function parseToUnicodeCMap(cmapStr: string): FontCMap {
   return { map, codeHexLen }
 }
 
+const MAX_PDF_INFLATE_BYTES = 16 * 1024 * 1024 // 单流 16MB 解压硬上限，防压缩炸弹 OOM（P1-20）
+
 function decompressPdfStream(stream: PDFStream): Buffer {
   const rawBytes = stream instanceof PDFRawStream ? stream.getContents() : stream.getContents()
   const rawBuf = Buffer.from(rawBytes)
@@ -112,12 +114,12 @@ function decompressPdfStream(stream: PDFStream): Buffer {
     return rawBuf
   }
   try {
-    return inflateSync(rawBuf)
+    return inflateSync(rawBuf, { maxOutputLength: MAX_PDF_INFLATE_BYTES })
   } catch {
     try {
-      return inflateRawSync(rawBuf)
+      return inflateRawSync(rawBuf, { maxOutputLength: MAX_PDF_INFLATE_BYTES })
     } catch {
-      return rawBuf
+      return Buffer.alloc(0)
     }
   }
 }

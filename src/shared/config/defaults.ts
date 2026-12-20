@@ -43,3 +43,20 @@ export const APP_DEFAULTS: AppDefaultsConfig = {
     serverDownloadDir: '~/downloads'
   }
 }
+
+export const AI_CONTEXT_DEFAULTS = {
+  /** 统一上下文窗口上限（128k tokens） */
+  contextWindowTokens: 128_000,
+  /** 自动触发上下文记忆整理阈值（约 78% 即 100k tokens） */
+  compactTriggerTokens: 100_000,
+  /** 自动触发记忆整理的未压缩消息条数兜底上限（约 20 轮对话） */
+  compactTriggerMessages: 40,
+  /** 自动整理记忆后原样保留的最近消息条数（最近 6 轮） */
+  keepRecentMessages: 12,
+  /** 单次回复最大输出 Token 上限 */
+  maxOutputTokens: 8_192,
+  /** 单次工具返回最大字符数上限 */
+  maxToolOutputChars: 24_000,
+  /** 记忆整理摘要输出最大 Token 上限 */
+  compactSummaryMaxTokens: 2_048
+} as const

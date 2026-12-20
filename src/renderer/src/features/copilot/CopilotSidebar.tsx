@@ -11,6 +11,8 @@ import type {
 } from '@shared/types'
 import { formatDate, formatRelativeTime, pickPreferredLiveModel } from '@shared/utils'
 import { useAppStore } from '../../store/app'
+import { buildJournalExcerpt } from '@shared/planner-utils'
+import { AI_CONTEXT_DEFAULTS } from '@shared/config/defaults'
 import { MarkdownRenderer } from '../../components/MarkdownRenderer'
 import {
   CopyMdIcon,
@@ -19,6 +21,7 @@ import {
   RegenerateIcon,
   RollbackIcon
 } from '../../components/ChatActionIcons'
+import { CenteredChevron, CopilotProcessTree } from './CopilotProcessTree'
 
 function formatTokenCount(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0'
@@ -41,6 +44,8 @@ export function useCopilotContextSync(enabled: boolean): void {
     courses,
     cnmoocCourses,
     scheduleEventsCache,
+    manualTodos,
+    journalByDate,
     downloadHistory
   } = useAppStore(
     useShallow(s => ({
@@ -55,6 +60,8 @@ export function useCopilotContextSync(enabled: boolean): void {
       courses: s.courses,
       cnmoocCourses: s.cnmoocCourses,
       scheduleEventsCache: s.scheduleEventsCache,
+      manualTodos: s.manualTodos,
+      journalByDate: s.journalByDate,
       downloadHistory: s.downloadHistory
     }))
   )
@@ -107,7 +114,18 @@ export function useCopilotContextSync(enabled: boolean): void {
             courseName: h.courseName,
             status: h.cloudPath && !h.filePath ? '已转存云盘' : '已完成',
             filePath: h.filePath
-          }))
+          })),
+          manualTodos: manualTodos.slice(0, 120),
+          journalEntries: Object.values(journalByDate)
+            .sort((a, b) => b.dateKey.localeCompare(a.dateKey))
+            .slice(0, 30)
+            .map(j => ({
+              dateKey: j.dateKey,
+              mood: j.mood,
+              tags: j.tags,
+              excerpt: buildJournalExcerpt(j.content, 160),
+              updatedAt: j.updatedAt
+            }))
         })
         .catch(() => undefined)
     }, 350)
@@ -124,7 +142,9 @@ export function useCopilotContextSync(enabled: boolean): void {
     downloadHistory,
     downloadMode,
     enabled,
+    journalByDate,
     localDestRoot,
+    manualTodos,
     scheduleEventsCache
   ])
 }
@@ -151,16 +171,12 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
   const [chatInput, setChatInput] = useState('')
   const [pendingUserMsg, setPendingUserMsg] = useState<AiCopilotMessage | null>(null)
   const [streamingContent, setStreamingContent] = useState('')
-  const [streamingThinking, setStreamingThinking] = useState('')
-  const [streamingThinkingSec, setStreamingThinkingSec] = useState<number | null>(null)
   const [streamingTools, setStreamingTools] = useState<AiToolTrace[]>([])
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null)
   const [pendingApprovals, setPendingApprovals] = useState<AiPendingApproval[]>([])
   const [pendingQuestions, setPendingQuestions] = useState<AiUserQuestionPrompt[]>([])
   const [customQuestionInputs, setCustomQuestionInputs] = useState<Record<string, string>>({})
   const [aiElapsedSec, setAiElapsedSec] = useState(0)
-  const [thinkingExpanded, setThinkingExpanded] = useState(true)
-  const [expandedThinkingIds, setExpandedThinkingIds] = useState<Record<string, boolean>>({})
   const [generating, setGenerating] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
@@ -175,11 +191,11 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
   const activeReqIdRef = useRef<string | null>(null)
   const startTsRef = useRef<number | null>(null)
   const chatScrollRef = useRef<HTMLDivElement>(null)
-  const thinkScrollRef = useRef<HTMLDivElement>(null)
   const chatInputRef = useRef<HTMLInputElement>(null)
   const modelPickerRef = useRef<HTMLDivElement>(null)
   const contextPopoverRef = useRef<HTMLDivElement>(null)
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null)
+  const [pendingDockCollapsed, setPendingDockCollapsed] = useState(false)
 
   const {
     aiProviderPreset,
@@ -262,6 +278,12 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
       if (ev.type === 'status' && ev.status) {
         setStreamingStatus(ev.status)
       } else if (ev.type === 'navigate' && ev.jumpTarget) {
+        if (ev.jumpTarget.scheduleViewMode) {
+          useAppStore.getState().setScheduleViewMode(ev.jumpTarget.scheduleViewMode)
+        }
+        if (ev.jumpTarget.selectedDate) {
+          useAppStore.getState().setSelectedScheduleDate(ev.jumpTarget.selectedDate)
+        }
         setActiveTab(ev.jumpTarget.tab)
         setPendingJumpTarget(ev.jumpTarget)
       } else if (ev.type === 'approval_required' && ev.approval) {
@@ -304,26 +326,13 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
         )
       } else if (ev.type === 'thinking' && ev.thinking) {
         setStreamingStatus(null)
-        setStreamingThinking(prev => prev + ev.thinking)
       } else if (ev.type === 'delta' && ev.delta) {
         setStreamingStatus(null)
-        if (startTsRef.current !== null) {
-          const sec = Math.max(1, Math.round((Date.now() - startTsRef.current) / 1000))
-          setStreamingThinkingSec(prev => {
-            if (prev === null) {
-              setThinkingExpanded(false)
-              return sec
-            }
-            return prev
-          })
-        }
         setStreamingContent(prev => prev + ev.delta)
       } else if (ev.type === 'done') {
         if (ev.session) setActiveSession(ev.session)
         setPendingUserMsg(null)
         setStreamingContent('')
-        setStreamingThinking('')
-        setStreamingThinkingSec(null)
         setStreamingTools([])
         setStreamingStatus(null)
         setPendingApprovals([])
@@ -354,11 +363,6 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
     }, 500)
     return () => window.clearInterval(timer)
   }, [generating])
-
-  useEffect(() => {
-    if (!thinkingExpanded || streamingContent || !thinkScrollRef.current) return
-    thinkScrollRef.current.scrollTop = thinkScrollRef.current.scrollHeight
-  }, [streamingThinking, thinkingExpanded, streamingContent])
 
   useEffect(() => {
     const el = chatScrollRef.current
@@ -424,7 +428,6 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
     cancelActive()
     setErrorMsg(null)
     setViewMode('chat')
-    setExpandedThinkingIds({})
     if (window.api?.ai?.copilotCreateSession) {
       const created = await window.api.ai.copilotCreateSession().catch(() => null)
       setActiveSession(created)
@@ -479,14 +482,11 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
       })
       setGenerating(true)
       setStreamingContent('')
-      setStreamingThinking('')
-      setStreamingThinkingSec(null)
       setStreamingTools([])
       setStreamingStatus(null)
       setPendingApprovals([])
       setPendingQuestions([])
       setAiElapsedSec(0)
-      setThinkingExpanded(true)
 
       try {
         const res = await window.api.ai.copilotSendMessage({
@@ -502,7 +502,6 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
           setActiveSession(res.session)
           setPendingUserMsg(null)
           setStreamingContent('')
-          setStreamingThinking('')
           setStreamingTools([])
           setPendingApprovals([])
           setPendingQuestions([])
@@ -696,9 +695,40 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
   const messages = useMemo(() => activeSession?.messages ?? [], [activeSession?.messages])
   const compactedUpToId = activeSession?.compactedUpToMessageId ?? null
 
-  // 估算当前活动上下文占用（系统指令与工具 + 对话内容 vs 10,000 tokens 自动压缩阈值）
+  const activePendingQuestions = useMemo(
+    () => pendingQuestions.filter(q => q.status === 'pending'),
+    [pendingQuestions]
+  )
+  const resolvedQuestions = useMemo(
+    () => pendingQuestions.filter(q => q.status !== 'pending'),
+    [pendingQuestions]
+  )
+  const activePendingApprovals = useMemo(
+    () => pendingApprovals.filter(ap => ap.status === 'pending'),
+    [pendingApprovals]
+  )
+  const resolvedApprovals = useMemo(
+    () => pendingApprovals.filter(ap => ap.status !== 'pending'),
+    [pendingApprovals]
+  )
+  const activePendingDockKey = useMemo(
+    () =>
+      [
+        ...activePendingQuestions.map(q => q.questionId),
+        ...activePendingApprovals.map(a => a.approvalId)
+      ].join('|'),
+    [activePendingQuestions, activePendingApprovals]
+  )
+
+  useEffect(() => {
+    if (activePendingDockKey) {
+      setPendingDockCollapsed(false)
+    }
+  }, [activePendingDockKey])
+
+  // 估算当前活动上下文占用（系统指令与工具 + 对话内容 vs 128k 上下文窗口）
   const contextMetrics = useMemo(() => {
-    const COMPACT_BUDGET = 10_000
+    const CONTEXT_WINDOW_BUDGET = AI_CONTEXT_DEFAULTS.contextWindowTokens
     const SYSTEM_TOOLS_BASE = 1_100
     let conversationTokens = activeSession?.activeContextTokens ?? 0
     if (conversationTokens === 0 && messages.length > 0) {
@@ -711,10 +741,10 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
     }
     const systemTokens = messages.length > 0 ? SYSTEM_TOOLS_BASE : 0
     const usedTokens = systemTokens + conversationTokens
-    const freeTokens = Math.max(0, COMPACT_BUDGET - usedTokens)
-    const pct = Math.min(100, Math.round((usedTokens / COMPACT_BUDGET) * 100))
-    const systemPct = Math.min(100, (systemTokens / COMPACT_BUDGET) * 100)
-    const convPct = Math.min(100 - systemPct, (conversationTokens / COMPACT_BUDGET) * 100)
+    const freeTokens = Math.max(0, CONTEXT_WINDOW_BUDGET - usedTokens)
+    const pct = Math.min(100, Math.round((usedTokens / CONTEXT_WINDOW_BUDGET) * 100))
+    const systemPct = Math.min(100, (systemTokens / CONTEXT_WINDOW_BUDGET) * 100)
+    const convPct = Math.min(100 - systemPct, (conversationTokens / CONTEXT_WINDOW_BUDGET) * 100)
     const anchorIdx = compactedUpToId ? messages.findIndex(m => m.id === compactedUpToId) : -1
     const activeCount = anchorIdx >= 0 ? messages.length - anchorIdx - 1 : messages.length
     return {
@@ -722,7 +752,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
       systemTokens,
       conversationTokens,
       freeTokens,
-      budget: COMPACT_BUDGET,
+      budget: CONTEXT_WINDOW_BUDGET,
       pct,
       systemPct,
       convPct,
@@ -733,7 +763,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
     }
   }, [activeSession, compactedUpToId, messages])
 
-  // 收起态：仅在页面右下角保留一枚安静的圆形悬浮入口（严格单一功能出口）
+  // 收起态：在页面右下角保留个性化「灵动伴侣徽章」悬浮入口
   if (!open) {
     return (
       <button
@@ -741,15 +771,33 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
         onClick={() => onOpenChange(true)}
         aria-label="打开 AI 助手"
         title="AI 助手"
-        className="fixed bottom-6 right-6 z-[45] flex h-12 w-12 items-center justify-center rounded-full border border-bd-strong bg-surface-1 text-accent shadow-lg transition-all duration-200 hover:scale-105 hover:border-accent/50 hover:bg-accent hover:text-white active:scale-95 cursor-pointer"
+        className="group fixed bottom-6 right-6 z-[45] flex h-12 w-12 items-center justify-center rounded-full border border-bd-strong bg-surface-1 text-accent shadow-lg transition-all duration-200 hover:scale-105 hover:border-accent hover:bg-accent hover:text-white active:scale-95 cursor-pointer"
       >
-        <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-          <path
-            d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"
-            strokeLinecap="round"
-            strokeLinejoin="round"
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-1 rounded-full bg-accent/10 transition-colors group-hover:bg-white/15"
+        />
+        <svg className="relative h-6 w-6 transition-transform duration-200 group-hover:-translate-y-0.5" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          {/* 顶部信号微光小天线 */}
+          <path d="M14 3.5V6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          <circle cx="14" cy="2.8" r="1.4" fill="currentColor" />
+          {/* 圆润桌面伴侣轮廓 */}
+          <rect
+            x="4.5"
+            y="6.5"
+            width="19"
+            height="15.5"
+            rx="7"
+            stroke="currentColor"
+            strokeWidth="2"
+            fill="none"
           />
-          <path d="M18.5 16.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z" fill="currentColor" stroke="none" />
+          {/* 灵动微笑双眼与腮红点 */}
+          <path d="M9.8 14C9.8 12.9 10.6 12.2 11.4 12.2C12.2 12.2 12.6 12.9 12.6 14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          <path d="M15.4 14C15.4 12.9 16.2 12.2 17 12.2C17.8 12.2 18.2 12.9 18.2 14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          {/* 微笑小嘴与小星耀点缀 */}
+          <path d="M12.2 17.3C13.2 18.1 14.8 18.1 15.8 17.3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+          <circle cx="23.2" cy="7.2" r="1.3" fill="currentColor" className="opacity-80" />
         </svg>
       </button>
     )
@@ -926,7 +974,6 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
             )}
 
             {messages.map((msg, idx) => {
-              const thinkingOpen = Boolean(expandedThinkingIds[msg.id])
               const isLastAssistant = msg.role === 'assistant' && idx === messages.length - 1
               const prevUser =
                 msg.role === 'assistant' && idx > 0 && messages[idx - 1]?.role === 'user'
@@ -964,18 +1011,12 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {msg.toolTraces && msg.toolTraces.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1">
-                          {msg.toolTraces.map(tr => (
-                            <span
-                              key={tr.id}
-                              className="inline-flex items-center rounded-md bg-surface-2/80 px-2 py-0.5 text-2xs text-text-3"
-                            >
-                              {tr.label}
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                      <CopilotProcessTree
+                        traces={msg.toolTraces ?? []}
+                        elapsedSec={msg.elapsedSec}
+                        thinkingSec={msg.thinkingSec}
+                        thinking={msg.thinking}
+                      />
 
                       {msg.questions && msg.questions.length > 0 && (
                         <div className="space-y-1.5">
@@ -1047,28 +1088,6 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                         </div>
                       )}
 
-                      {msg.thinking && (
-                        <div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedThinkingIds(prev => ({ ...prev, [msg.id]: !prev[msg.id] }))
-                            }
-                            className="inline-flex items-center gap-1 text-2xs text-text-3 hover:text-text-2 cursor-pointer select-none"
-                          >
-                            <span>
-                              {msg.thinkingSec ? `已思考（用时 ${msg.thinkingSec} 秒）` : '查看思考过程'}
-                            </span>
-                            <span>{thinkingOpen ? '⌃' : '›'}</span>
-                          </button>
-                          {thinkingOpen && (
-                            <div className="mt-1.5 max-h-56 overflow-y-auto border-l-2 border-bd-strong pl-3 text-2xs leading-relaxed text-text-3 whitespace-pre-wrap">
-                              {msg.thinking}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
                       <MarkdownRenderer content={msg.content} />
 
                       {/* 参考图极简纯图标底栏：复制 MD / 导出 .md / 重新生成 + 相对时间 */}
@@ -1131,223 +1150,45 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                 </div>
 
                 <div className="space-y-2.5">
-                  {streamingTools.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1">
-                      {streamingTools.map(tr => (
-                        <span
-                          key={tr.id}
-                          className={`inline-flex items-center rounded-md bg-surface-2/80 px-2 py-0.5 text-2xs text-text-3 ${
-                            tr.status === 'running' ? 'animate-pulse' : ''
-                          }`}
-                        >
-                          {tr.label}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* 交互式向用户询问卡片（灰底突出层次，长选项自动换行不截断） */}
-                  {pendingQuestions.map(q => {
-                    const customVal = customQuestionInputs[q.questionId] || ''
-                    return (
-                      <div
-                        key={q.questionId}
-                        role="region"
-                        aria-label="需要你确认选择"
-                        className="rounded-2xl border border-bd-strong bg-surface-2 p-3.5 space-y-2.5 text-xs shadow-2xs"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="font-semibold text-text-1 whitespace-normal break-words leading-relaxed">
-                            {q.question}
-                          </div>
-                          {q.status !== 'pending' && (
-                            <span className="shrink-0 text-2xs text-text-3">
-                              {q.status === 'answered' ? '已回复' : '已跳过'}
-                            </span>
-                          )}
-                        </div>
-
-                        {q.status === 'pending' ? (
-                          <div className="space-y-1.5">
-                            {q.options.map((opt, i) => (
-                              <button
-                                key={`${q.questionId}_${i}`}
-                                type="button"
-                                onClick={() => void handleResolveQuestion(q.questionId, opt)}
-                                className="flex w-full items-start gap-2.5 rounded-xl border border-bd bg-surface-1 px-3 py-2 text-left transition-colors hover:border-accent/50 hover:bg-accent/5 cursor-pointer"
-                              >
-                                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-surface-2 text-3xs font-medium text-text-2">
-                                  {i + 1}
-                                </span>
-                                <span className="flex-1 min-w-0 text-xs text-text-1 whitespace-normal break-words leading-relaxed">
-                                  {opt}
-                                </span>
-                              </button>
-                            ))}
-
-                            {q.allowCustom !== false && (
-                              <div className="flex items-center gap-1.5 rounded-xl border border-bd bg-surface-1 px-2.5 py-1.5">
-                                <input
-                                  type="text"
-                                  value={customVal}
-                                  onChange={e =>
-                                    setCustomQuestionInputs(prev => ({
-                                      ...prev,
-                                      [q.questionId]: e.target.value
-                                    }))
-                                  }
-                                  onKeyDown={e => {
-                                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && customVal.trim()) {
-                                      e.preventDefault()
-                                      void handleResolveQuestion(q.questionId, customVal.trim())
-                                    }
-                                  }}
-                                  placeholder="其他补充说明…"
-                                  className="input-plain flex-1 min-w-0 text-xs text-text-1 placeholder:text-text-4"
-                                />
-                                <button
-                                  type="button"
-                                  disabled={!customVal.trim()}
-                                  onClick={() => void handleResolveQuestion(q.questionId, customVal.trim())}
-                                  className="shrink-0 rounded-lg bg-accent px-2.5 py-1 text-2xs font-medium text-white hover:bg-accent-light disabled:opacity-40 cursor-pointer"
-                                >
-                                  提交
-                                </button>
-                              </div>
-                            )}
-
-                            <div className="flex justify-end pt-0.5">
-                              <button
-                                type="button"
-                                onClick={() => void handleResolveQuestion(q.questionId, null)}
-                                className="text-2xs text-text-3 hover:text-text-1 cursor-pointer"
-                              >
-                                跳过
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="rounded-xl bg-surface-1/80 px-3 py-2 text-2xs text-text-2 whitespace-normal break-words leading-relaxed">
-                            {q.answer ? `已选择：${q.answer}` : '已跳过此问题'}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-
-                  {/* L1 待确认操作审批卡片（灰底自动换行） */}
-                  {pendingApprovals.map(ap => (
-                    <div
-                      key={ap.approvalId}
-                      role="region"
-                      aria-label="待确认操作"
-                      className="rounded-2xl border border-bd-strong bg-surface-2 p-3.5 space-y-2 text-xs shadow-2xs"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="font-semibold text-text-1 whitespace-normal break-words leading-relaxed">
-                          待确认操作 · {ap.title}
-                        </span>
-                        {ap.status !== 'pending' && (
-                          <span className={ap.status === 'approved' ? 'shrink-0 text-2xs text-success' : 'shrink-0 text-2xs text-text-3'}>
-                            {ap.status === 'approved' ? '已确认执行' : '已取消'}
-                          </span>
-                        )}
-                      </div>
-                      {ap.summary && (
-                        <div className="text-2xs text-text-2 whitespace-normal break-words leading-relaxed">
-                          {ap.summary}
-                        </div>
-                      )}
-                      {ap.editableDir && (
-                        <div className="flex items-start justify-between gap-2 rounded-xl border border-bd bg-surface-1 px-2.5 py-1.5 text-2xs">
-                          <span
-                            className="min-w-0 flex-1 font-mono text-text-1 whitespace-normal break-all leading-relaxed"
-                            title={approvalDirOverrides[ap.approvalId] || ap.editableDir}
-                          >
-                            {approvalDirOverrides[ap.approvalId] || ap.editableDir}
-                          </span>
-                          {ap.status === 'pending' && (
-                            <button
-                              type="button"
-                              onClick={() => void handlePickApprovalDir(ap.approvalId)}
-                              className="shrink-0 text-accent hover:underline cursor-pointer"
-                            >
-                              改选目录
-                            </button>
-                          )}
-                        </div>
-                      )}
-                      {ap.details.length > 0 && (
-                        <ul className="space-y-1 text-2xs text-text-3 pl-3.5 list-disc">
-                          {ap.details.map((line, i) => (
-                            <li key={i} className="whitespace-normal break-words leading-relaxed">
-                              {line}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      {ap.status === 'pending' && (
-                        <div className="flex items-center justify-end gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => void handleResolveApproval(ap.approvalId, false)}
-                            className="rounded-lg border border-bd bg-surface-1 px-3 py-1 text-2xs font-medium text-text-2 hover:bg-surface-3 cursor-pointer"
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleResolveApproval(ap.approvalId, true)}
-                            className="rounded-lg bg-accent px-3 py-1 text-2xs font-semibold text-white hover:bg-accent-light cursor-pointer"
-                          >
-                            确认执行
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-
+                  {/* 执行中单行动态状态（方案 2），可按需点开查看已完成步骤 */}
                   {generating &&
-                    !streamingThinking &&
-                    !streamingContent &&
                     pendingApprovals.every(a => a.status !== 'pending') &&
                     pendingQuestions.every(q => q.status !== 'pending') && (
-                    <div className="flex items-center gap-2 py-1" aria-label="AI 正在思考">
-                      <div className="flex items-center gap-1.5">
-                        <span className="ds-wait-dot" />
-                        <span className="ds-wait-dot" />
-                        <span className="ds-wait-dot" />
-                      </div>
-                      {streamingStatus && <span className="text-2xs text-text-3">{streamingStatus}</span>}
-                    </div>
-                  )}
+                      <CopilotProcessTree
+                        traces={streamingTools}
+                        isLive
+                        elapsedSec={aiElapsedSec}
+                        liveStatus={streamingStatus}
+                      />
+                    )}
 
-                  {streamingThinking && (
-                    <div>
-                      <button
-                        type="button"
-                        onClick={() => setThinkingExpanded(v => !v)}
-                        className="inline-flex items-center gap-1 text-2xs text-text-3 hover:text-text-2 cursor-pointer select-none"
-                      >
-                        <span>
-                          {streamingContent || !generating
-                            ? `已思考（用时 ${Math.max(1, Math.round(streamingThinkingSec ?? aiElapsedSec))} 秒）`
-                            : '正在思考'}
-                        </span>
-                        <span>{thinkingExpanded ? '⌃' : '›'}</span>
-                      </button>
-                      {thinkingExpanded && (
-                        <div
-                          ref={thinkScrollRef}
-                          className={`mt-1.5 border-l-2 border-bd-strong pl-3 text-2xs leading-relaxed text-text-3 whitespace-pre-wrap ${
-                            !streamingContent && generating ? 'ds-think-scroll' : 'max-h-56 overflow-y-auto'
-                          }`}
-                        >
-                          {streamingThinking}
-                        </div>
-                      )}
+                  {/* 已作答的追问与已处理的审批：仅在对话流中保留一行极简状态记录 */}
+                  {resolvedQuestions.map(q => (
+                    <div
+                      key={q.questionId}
+                      className="flex items-center gap-1.5 text-2xs text-text-3 leading-relaxed"
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
+                      <span className="min-w-0 whitespace-normal break-words">
+                        {q.answer ? `已选择：${q.answer}` : `已跳过追问：${q.question}`}
+                      </span>
                     </div>
-                  )}
+                  ))}
+                  {resolvedApprovals.map(ap => (
+                    <div
+                      key={ap.approvalId}
+                      className="flex items-center gap-1.5 text-2xs text-text-3 leading-relaxed"
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          ap.status === 'approved' ? 'bg-emerald-500' : 'bg-zinc-400 dark:bg-zinc-500'
+                        }`}
+                      />
+                      <span className="min-w-0 whitespace-normal break-words">
+                        {ap.status === 'approved' ? `已确认执行 · ${ap.title}` : `已取消操作 · ${ap.title}`}
+                      </span>
+                    </div>
+                  ))}
 
                   {streamingContent && <MarkdownRenderer content={streamingContent} streaming={generating} />}
                 </div>
@@ -1355,8 +1196,195 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
             )}
           </div>
 
-          {/* 底部输入区 + 原地模型选择 + 会话累计 Token */}
-          <div className="border-t border-bd px-3.5 py-3 shrink-0 space-y-2">
+          {/* 底部输入区 + 独立悬浮确认浮层（z-20，脱离对话滚动层紧贴输入框正上方） */}
+          <div className="relative border-t border-bd px-3.5 py-3 shrink-0 space-y-2">
+            {(activePendingQuestions.length > 0 || activePendingApprovals.length > 0) && (
+              <div
+                role="region"
+                aria-label="待处理确认浮层"
+                className="absolute bottom-full left-3 right-3 z-20 mb-2"
+              >
+                {pendingDockCollapsed ? (
+                  <button
+                    type="button"
+                    onClick={() => setPendingDockCollapsed(false)}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-bd-strong bg-surface-1 px-3.5 py-2 text-xs shadow-lg hover:bg-surface-2 transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2 font-medium text-text-1">
+                      <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
+                      <span>
+                        待你确认（{activePendingQuestions.length + activePendingApprovals.length} 项）
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-2xs text-text-3 leading-none">
+                      <span>展开</span>
+                      <CenteredChevron expanded={true} />
+                    </span>
+                  </button>
+                ) : (
+                  <div className="flex max-h-[52vh] flex-col overflow-hidden rounded-2xl border border-bd-strong bg-surface-1 shadow-xl animate-fadeIn">
+                    <div className="flex items-center justify-between gap-2 border-b border-bd bg-surface-2 px-3.5 py-2 shrink-0">
+                      <span className="inline-flex items-center gap-1.5 text-2xs font-semibold text-text-1">
+                        <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                        <span>
+                          {activePendingQuestions.length > 0 && activePendingApprovals.length > 0
+                            ? `待你确认（${activePendingQuestions.length + activePendingApprovals.length} 项）`
+                            : activePendingQuestions.length > 0
+                              ? '需要你确认选择'
+                              : '待确认操作'}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPendingDockCollapsed(true)}
+                        aria-label="收起待确认卡片"
+                        title="暂时收起查看对话"
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs text-text-3 hover:bg-surface-3 hover:text-text-1 cursor-pointer"
+                      >
+                        <span>收起</span>
+                        <CenteredChevron expanded={false} />
+                      </button>
+                    </div>
+
+                    <div className="overflow-y-auto p-3.5 space-y-3 text-xs">
+                      {activePendingQuestions.map(q => {
+                        const customVal = customQuestionInputs[q.questionId] || ''
+                        return (
+                          <div
+                            key={q.questionId}
+                            role="group"
+                            aria-label="需要你确认选择"
+                            className="space-y-2.5"
+                          >
+                            <div className="font-semibold text-text-1 whitespace-normal break-words leading-relaxed">
+                              {q.question}
+                            </div>
+                            <div className="space-y-1.5">
+                              {q.options.map((opt, i) => (
+                                <button
+                                  key={`${q.questionId}_${i}`}
+                                  type="button"
+                                  onClick={() => void handleResolveQuestion(q.questionId, opt)}
+                                  className="flex w-full items-start gap-2.5 rounded-xl border border-bd bg-surface-2 px-3 py-2 text-left transition-colors hover:border-accent/50 hover:bg-accent/5 cursor-pointer"
+                                >
+                                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-surface-1 text-3xs font-medium text-text-2">
+                                    {i + 1}
+                                  </span>
+                                  <span className="flex-1 min-w-0 text-xs text-text-1 whitespace-normal break-words leading-relaxed">
+                                    {opt}
+                                  </span>
+                                </button>
+                              ))}
+
+                              {q.allowCustom !== false && (
+                                <div className="flex items-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-2.5 py-1.5">
+                                  <input
+                                    type="text"
+                                    value={customVal}
+                                    onChange={e =>
+                                      setCustomQuestionInputs(prev => ({
+                                        ...prev,
+                                        [q.questionId]: e.target.value
+                                      }))
+                                    }
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && customVal.trim()) {
+                                        e.preventDefault()
+                                        void handleResolveQuestion(q.questionId, customVal.trim())
+                                      }
+                                    }}
+                                    placeholder="其他补充说明…"
+                                    className="input-plain flex-1 min-w-0 text-xs text-text-1 placeholder:text-text-4"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={!customVal.trim()}
+                                    onClick={() => void handleResolveQuestion(q.questionId, customVal.trim())}
+                                    className="shrink-0 rounded-lg bg-accent px-2.5 py-1 text-2xs font-medium text-white hover:bg-accent-light disabled:opacity-40 cursor-pointer"
+                                  >
+                                    提交
+                                  </button>
+                                </div>
+                              )}
+
+                              <div className="flex justify-end pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResolveQuestion(q.questionId, null)}
+                                  className="text-2xs text-text-3 hover:text-text-1 cursor-pointer"
+                                >
+                                  跳过
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )
+                      })}
+
+                      {activePendingApprovals.map(ap => (
+                        <div
+                          key={ap.approvalId}
+                          role="group"
+                          aria-label="待确认操作"
+                          className="space-y-2 border-t border-bd pt-2.5 first:border-t-0 first:pt-0"
+                        >
+                          <div className="font-semibold text-text-1 whitespace-normal break-words leading-relaxed">
+                            {ap.title}
+                          </div>
+                          {ap.summary && (
+                            <div className="text-2xs text-text-2 whitespace-normal break-words leading-relaxed">
+                              {ap.summary}
+                            </div>
+                          )}
+                          {ap.editableDir && (
+                            <div className="flex items-start justify-between gap-2 rounded-xl border border-bd bg-surface-2 px-2.5 py-1.5 text-2xs">
+                              <span
+                                className="min-w-0 flex-1 font-mono text-text-1 whitespace-normal break-all leading-relaxed"
+                                title={approvalDirOverrides[ap.approvalId] || ap.editableDir}
+                              >
+                                {approvalDirOverrides[ap.approvalId] || ap.editableDir}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handlePickApprovalDir(ap.approvalId)}
+                                className="shrink-0 text-accent hover:underline cursor-pointer"
+                              >
+                                改选目录
+                              </button>
+                            </div>
+                          )}
+                          {ap.details.length > 0 && (
+                            <ul className="space-y-1 text-2xs text-text-3 pl-3.5 list-disc">
+                              {ap.details.map((line, i) => (
+                                <li key={i} className="whitespace-normal break-words leading-relaxed">
+                                  {line}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          <div className="flex items-center justify-end gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleResolveApproval(ap.approvalId, false)}
+                              className="rounded-lg border border-bd bg-surface-2 px-3 py-1 text-2xs font-medium text-text-2 hover:bg-surface-3 cursor-pointer"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleResolveApproval(ap.approvalId, true)}
+                              className="rounded-lg bg-accent px-3 py-1 text-2xs font-semibold text-white hover:bg-accent-light cursor-pointer"
+                            >
+                              确认执行
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex items-center gap-2 rounded-2xl border border-bd bg-surface-1 px-3 py-1.5 shadow-2xs transition-all hover:border-bd-strong focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15">
               <input
                 ref={chatInputRef}
@@ -1416,7 +1444,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                 >
                   <span className="max-w-[160px] truncate">{modelDisplayLabel}</span>
                   {aiProviderPreset === 'qoder' && (
-                    <span className="text-3xs text-text-4">{modelPickerOpen ? '▴' : '▾'}</span>
+                    <CenteredChevron expanded={modelPickerOpen} className="text-text-4" />
                   )}
                 </button>
 

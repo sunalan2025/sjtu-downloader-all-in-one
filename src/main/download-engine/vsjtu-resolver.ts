@@ -19,9 +19,28 @@ export class VsjtuVodResolver {
   private inFlight = new Map<number, Promise<any>>()
   public networkCallCount = 0
   private ttl: number
+  private maxCacheEntries: number
 
-  constructor(ttlMs = 5 * 60 * 1000) {
+  constructor(ttlMs = 5 * 60 * 1000, maxCacheEntries = 500) {
     this.ttl = ttlMs
+    this.maxCacheEntries = maxCacheEntries
+  }
+
+  private setCache(courseId: number, data: any): void {
+    const now = Date.now()
+    if (this.cache.has(courseId)) {
+      this.cache.delete(courseId)
+    }
+    this.cache.set(courseId, { data, ts: now })
+    if (this.cache.size <= this.maxCacheEntries) return
+    for (const [k, v] of this.cache.entries()) {
+      if (now - v.ts >= this.ttl) this.cache.delete(k)
+    }
+    while (this.cache.size > this.maxCacheEntries) {
+      const oldestKey = this.cache.keys().next().value
+      if (oldestKey === undefined) break
+      this.cache.delete(oldestKey)
+    }
   }
 
   async resolveVodStream(
@@ -35,12 +54,13 @@ export class VsjtuVodResolver {
     if (cached && Date.now() - cached.ts < this.ttl) {
       vodData = cached.data
     } else {
+      if (cached) this.cache.delete(courseId)
       let pending = this.inFlight.get(courseId)
       if (!pending) {
         this.networkCallCount++
         pending = fetchFn(courseId)
           .then(data => {
-            this.cache.set(courseId, { data, ts: Date.now() })
+            this.setCache(courseId, data)
             this.inFlight.delete(courseId)
             return data
           })

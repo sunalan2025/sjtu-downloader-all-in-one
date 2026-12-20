@@ -893,7 +893,7 @@ export async function executeCanvasDownload(
   if (selected.size === 0 && !hasCatSel) return
 
   st.resetProgress()
-  st.setDownloading(true)
+  st.setDownloading(true, 'canvas')
   cancelRequestedRef.current = false
 
   const coursesToProcess = collectCourseIds(selected)

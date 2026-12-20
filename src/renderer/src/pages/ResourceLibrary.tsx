@@ -174,10 +174,12 @@ export function ResourceLibrary() {
         const pending = pendingSubscriptionResources(sub, resources)
         return {
           key: sub.id,
+          courseKey: sub.course.key,
           courseName: sub.course.name,
           platform: sources[sub.course.source],
           itemCount: resources.length,
-          hasUpdates: pending.length > 0
+          hasUpdates: pending.length > 0,
+          fileNames: resources.slice(0, 60).map(r => r.spec.fileName)
         }
       })
     )

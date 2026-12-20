@@ -769,15 +769,38 @@ function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms))
 }
 
-const CHINESE_NUM_MAP: Record<string, number> = {
-  '一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
-  '六': 6, '七': 7, '八': 8, '九': 9, '十': 10,
-  '十一': 11, '十二': 12
+const CHINESE_DIGIT_MAP: Record<string, number> = {
+  '零': 0, '〇': 0,
+  '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5,
+  '六': 6, '七': 7, '八': 8, '九': 9
+}
+
+/** 解析 1–999 中文数字（覆盖“第一讲”到“第三十六讲”等完整范围，修复 P2-03） */
+export function parseChineseNumber(raw: string): number {
+  const s = raw.trim()
+  if (!s) return 0
+  if (s === '十') return 10
+  let total = 0
+  let current = 0
+  for (const ch of s) {
+    if (ch in CHINESE_DIGIT_MAP) {
+      current = CHINESE_DIGIT_MAP[ch]
+    } else if (ch === '十') {
+      total += (current || 1) * 10
+      current = 0
+    } else if (ch === '百') {
+      total += (current || 1) * 100
+      current = 0
+    } else {
+      return 0
+    }
+  }
+  return total + current
 }
 
 /** 从 videoName 中提取讲次编号，支持多种命名规范：
  *  1. 标准：第X讲 / 第X次课
- *  2. 中文数字：第一讲 ~ 第十二讲
+ *  2. 中文数字：第一讲 ~ 第九十九讲
  *  3. 英文：Lecture X / Lec X / Class X
  *  4. 独立首尾数字：01_导论 / 导论_01
  */
@@ -787,9 +810,12 @@ export function extractLectureNum(name: string): number {
   const m1 = name.match(/第\s*(\d+)\s*[讲次课]/i)
   if (m1) return Number.parseInt(m1[1], 10)
 
-  // 2. Chinese numbers: 第一讲 ~ 第十二讲
-  const m2 = name.match(/第\s*([一二三四五六七八九十]+)\s*[讲次课]/)
-  if (m2 && CHINESE_NUM_MAP[m2[1]]) return CHINESE_NUM_MAP[m2[1]]
+  // 2. Chinese numbers: 第一讲 ~ 第九十九讲
+  const m2 = name.match(/第\s*([零〇一二两三四五六七八九十百]+)\s*[讲次课]/)
+  if (m2) {
+    const parsed = parseChineseNumber(m2[1])
+    if (parsed > 0) return parsed
+  }
 
   // 3. English: Lecture X / Lec X / Class X
   const m3 = name.match(/(?:lecture|lec|class)\s*(\d+)/i)
@@ -818,13 +844,15 @@ export function extractLectureNum(name: string): number {
 
 const EXTTOOL_TOKEN_TTL = 23 * 60 * 60 * 1000 // 23h（略小于服务端 24h，留安全余量）
 const extToolTokenCache = new Map<number, { token: string; expAt: number }>()
+const extToolInFlight = new Map<number, Promise<string>>()
 
 /** 清空 ExternalTool token 缓存（退出/登出时调用） */
 export function clearExtToolTokenCache(): void {
   extToolTokenCache.clear()
+  extToolInFlight.clear()
 }
 
-/** 取课程级 ExternalTool token：命中缓存直接返回，否则用 moduleItemId 做 LTI 跳转。
+/** 取课程级 ExternalTool token：命中缓存直接返回，否则按课程去重执行一次 LTI 跳转（P2-13）。
  *  moduleItemId 仅用于首次 LTI 跳转，跳转后 token 服务全课所有 fileId。 */
 export async function getExtToolToken(
   ses: Electron.Session,
@@ -834,11 +862,22 @@ export async function getExtToolToken(
   const hit = extToolTokenCache.get(courseId)
   if (hit && Date.now() < hit.expAt) return hit.token
 
-  const tokenId = await launchExtToolLti(ses, courseId, moduleItemId)
-  const token = await getExtToolAccessToken(ses, tokenId)
-  extToolTokenCache.set(courseId, { token, expAt: Date.now() + EXTTOOL_TOKEN_TTL })
-  console.log(`[canvas:exttool] 课程 ${courseId} LTI token 已缓存（24h）`)
-  return token
+  const pending = extToolInFlight.get(courseId)
+  if (pending) return pending
+
+  const job = (async () => {
+    try {
+      const tokenId = await launchExtToolLti(ses, courseId, moduleItemId)
+      const token = await getExtToolAccessToken(ses, tokenId)
+      extToolTokenCache.set(courseId, { token, expAt: Date.now() + EXTTOOL_TOKEN_TTL })
+      console.log(`[canvas:exttool] 课程 ${courseId} LTI token 已缓存（24h）`)
+      return token
+    } finally {
+      extToolInFlight.delete(courseId)
+    }
+  })()
+  extToolInFlight.set(courseId, job)
+  return job
 }
 
 /** 拉取 v.sjtu ExternalTool 视频的 S3 直链 + 元数据。

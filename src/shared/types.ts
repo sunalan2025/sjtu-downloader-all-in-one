@@ -864,6 +864,58 @@ export interface TodoItem {
   createdAt: number
   url?: string
   submitted?: boolean
+  updatedAt?: number
+}
+
+/** 每日日记心情状态 */
+export type JournalMood = 'fulfilled' | 'happy' | 'calm' | 'tired' | 'anxious'
+
+/** 每日日记与学习感想记录 */
+export interface DailyJournalEntry {
+  dateKey: string // YYYY-MM-DD
+  content: string
+  mood?: JournalMood
+  tags: string[]
+  createdAt: number
+  updatedAt: number
+}
+
+/** 个人待办与每日日记主进程统一持久化快照 */
+export interface PersonalPlannerSnapshot {
+  version: 1
+  manualTodos: TodoItem[]
+  todoCompletedIds: Record<string, boolean>
+  journals: Record<string, DailyJournalEntry>
+  updatedAt: number
+  lastCloudSyncAt?: number
+}
+
+/** 学习手账 / 每日日记导出选项 */
+export interface JournalExportOptions {
+  format: 'md' | 'zip'
+  scope: 'day' | 'month' | 'all'
+  dateKey?: string // scope === 'day'
+  yearMonth?: string // scope === 'month', e.g. '2026-12'
+  includeCoursesAndTodos: boolean
+  scheduleEvents?: ScheduleEvent[]
+}
+
+export interface JournalExportResult {
+  ok: boolean
+  path?: string
+  count?: number
+  error?: string
+  cancelled?: boolean
+}
+
+export interface PlannerCloudSyncResult {
+  ok: boolean
+  uploadedFiles: number
+  mergedEntries: number
+  remotePath?: string
+  lastCloudSyncAt?: number
+  snapshot?: PersonalPlannerSnapshot
+  error?: string
 }
 
 /** 课堂音视频 AI 逐字稿片段 */
@@ -984,11 +1036,23 @@ export interface AiSummarizeStreamEvent {
   error?: string
 }
 
+export type AiToolTraceGroup = 'course' | 'schedule' | 'cloud' | 'nav' | 'action'
+
 export interface AiToolTrace {
   id: string
   name: string
   label: string
   status: 'running' | 'done' | 'error'
+  /** 所属执行步骤序号（从 1 开始） */
+  step?: number
+  /** 面向用户的任务阶段归组 */
+  group?: AiToolTraceGroup
+  /** 精简参数目标摘要（如课程名、目录路径、检索词） */
+  target?: string
+  /** 工具返回结果预览（截断至 500 字，供按需展开） */
+  outputPreview?: string
+  /** 单次工具执行耗时（毫秒） */
+  durationMs?: number
 }
 
 export interface AiChatMessage {
@@ -1093,6 +1157,8 @@ export interface AiCopilotMessage extends AiChatMessage {
   usage?: AiTokenUsage
   approvals?: AiPendingApproval[]
   questions?: AiUserQuestionPrompt[]
+  /** 整轮执行总耗时（秒），用于折叠汇总行「已执行 X 秒」 */
+  elapsedSec?: number
 }
 
 export interface AiCopilotSession {
@@ -1166,6 +1232,14 @@ export interface AiCopilotAppSnapshot {
     courseName?: string
     status: string
     filePath?: string
+  }>
+  manualTodos?: TodoItem[]
+  journalEntries?: Array<{
+    dateKey: string
+    mood?: JournalMood
+    tags: string[]
+    excerpt: string
+    updatedAt: number
   }>
   updatedAt: number
 }
@@ -1255,6 +1329,7 @@ export interface PendingJumpTarget {
   settingsNav?: string
   scheduleViewMode?: ScheduleViewMode
   scheduleOverviewTab?: 'courses' | 'activities' | 'assignments'
+  selectedDate?: string
   ts: number
 }
 
@@ -1308,6 +1383,10 @@ export interface IcsExportOptions {
   includeActivities?: boolean
   includeDdl: boolean
   includeExams?: boolean // 是否导出考试安排
+  includePersonalTodos?: boolean // 是否包含个人待办
+  includeJournalSummary?: boolean // 是否附带每日日记摘要
+  personalTodos?: TodoItem[]
+  journals?: Record<string, DailyJournalEntry>
   alarmMinutesBefore: number // 默认 20
   alarmDdlHoursBefore: number // 默认 24
   alarmExamHoursBefore?: number // 默认 24 (考前 24 小时预备)
@@ -1326,18 +1405,18 @@ export interface ScheduleFetchResult {
 
 /** 交大教学信息服务网 (i.sjtu.edu.cn) 返回的官方排课条目 */
 export interface JiaowuCourseItem {
-  kcmc: string      // 课程名称 (如 "生物化学")
+  kcmc: string      // 课程名称 (如 "高等数学")
   jc: string        // 节次 (如 "1-2节", "11-14节")
   xqj: string       // 星期 (1-7)
   xqjmc: string     // 星期名称 (如 "星期一")
   zcd: string       // 上课周次 (如 "1-16周", "1-15周(单)", "第12周")
-  cdmc: string      // 教室地点 (如 "东中院2-203")
-  xm: string        // 任课教师 (如 "冯雁,梁如冰")
-  xf?: string       // 学分 (如 "6", "4.0")
-  jxbmc?: string    // 教学班名称 (如 "(2026-2027-1)-BIO2208-01")
+  cdmc: string      // 教室地点 (如 "东中院1-101")
+  xm: string        // 任课教师 (如 "张老师,李老师")
+  xf?: string       // 学分 (如 "4", "3.0")
+  jxbmc?: string    // 教学班名称 (如 "(2026-2027-1)-MATH1001-01")
   kcbj?: string     // 课程标记 (如 "主修")
-  kclbmc?: string   // 课程类别 (如 "专业类教育课程")
-  kch?: string      // 课程代码 (如 "BIO2208")
+  kclbmc?: string   // 课程类别 (如 "通识类教育课程")
+  kch?: string      // 课程代码 (如 "MATH1001")
 }
 
 /** 教务系统课表查询结果 */

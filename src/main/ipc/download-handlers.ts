@@ -321,7 +321,15 @@ export async function startDownloadBatch(
               ...options,
               mode: 'cloud'
             })
-            if (!result.ok) return result
+            if (!result.ok) {
+              // [P1-03 Fix] both + 私有节点中转派发失败时回滚刚入队的本地任务，避免幽灵下载
+              if (mode === 'both') {
+                for (const s of specs) {
+                  cancelTask(s.taskId)
+                }
+              }
+              return result
+            }
           } else {
             const admissions: DownloadTaskSpec[] = []
             const seen = new Set<string>()

@@ -15,6 +15,25 @@ let progressScheduled = false
 
 /** 主进程下载任务快照注册表：taskId → 最新 DownloadProgress */
 const taskSnapshotRegistry = new Map<string, DownloadProgress>()
+const MAX_SNAPSHOT_ENTRIES = 2000
+
+/** 当快照登记册超过上限时，按插入顺序优先淘汰最早的终态条目（done/skipped/cancelled，其次 error），永不误删进行中任务 */
+function pruneSnapshotRegistryIfNeeded(): void {
+  if (taskSnapshotRegistry.size <= MAX_SNAPSHOT_ENTRIES) return
+  for (const [id, item] of taskSnapshotRegistry.entries()) {
+    if (taskSnapshotRegistry.size <= MAX_SNAPSHOT_ENTRIES) break
+    if (item.state === 'done' || item.state === 'skipped' || item.state === 'cancelled') {
+      taskSnapshotRegistry.delete(id)
+    }
+  }
+  if (taskSnapshotRegistry.size <= MAX_SNAPSHOT_ENTRIES) return
+  for (const [id, item] of taskSnapshotRegistry.entries()) {
+    if (taskSnapshotRegistry.size <= MAX_SNAPSHOT_ENTRIES) break
+    if (item.state === 'error') {
+      taskSnapshotRegistry.delete(id)
+    }
+  }
+}
 
 /** 注册任务元数据（文件名、所属课程名），确保任务生命周期内元数据不丢失 */
 export function registerTaskMeta(taskId: string, meta: { fileName?: string; courseName?: string }): void {
@@ -31,6 +50,7 @@ export function registerTaskMeta(taskId: string, meta: { fileName?: string; cour
       fileName: meta.fileName,
       courseName: meta.courseName
     })
+    pruneSnapshotRegistryIfNeeded()
   }
 }
 
@@ -55,7 +75,7 @@ export function deleteSnapshot(taskId: string): void {
   const baseId = taskId.replace(/_cloud$/, '')
   for (const id of [baseId, baseId + '_cloud']) {
     const item = taskSnapshotRegistry.get(id)
-    if (item && (item.state === 'done' || item.state === 'skipped' || item.state === 'cancelled')) {
+    if (item && (item.state === 'done' || item.state === 'skipped' || item.state === 'cancelled' || item.state === 'error')) {
       taskSnapshotRegistry.delete(id)
     }
   }
@@ -79,6 +99,7 @@ export function emitProgress(p: DownloadProgress): void {
     resumeMode: p.resumeMode ?? existing?.resumeMode
   }
   taskSnapshotRegistry.set(p.taskId, merged)
+  pruneSnapshotRegistryIfNeeded()
   recordBackupProgress(merged)
 
   if (!progressBatch) progressBatch = new Map()

@@ -1256,24 +1256,25 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 403, { ok: false, error: '目标地址不在允许的服务白名单内或属于受限网络地址' })
     }
     try {
-      const targetObj = new URL(targetUrl)
-
-      const forwardHeaders = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) SJTU-Downloader-Worker/1.0',
-        'Accept': '*/*'
-      }
-      if (req.headers.range) {
-        forwardHeaders['Range'] = req.headers.range
-      }
-      if (req.headers.referer) {
-        forwardHeaders['Referer'] = req.headers.referer
-      }
-      if (req.headers.cookie) {
-        const targetHost = targetObj.hostname.toLowerCase()
-        const reqHost = (req.headers.host || '').split(':')[0].toLowerCase()
-        if (targetHost === reqHost || /(^|\.)(sjtu\.edu\.cn|sjtu\.cn|cnmooc\.org)$/i.test(targetHost)) {
-          forwardHeaders['Cookie'] = req.headers.cookie
+      const reqHost = (req.headers.host || '').split(':')[0].toLowerCase()
+      const buildHopHeaders = (hopUrl) => {
+        const hopObj = new URL(hopUrl)
+        const hopHost = hopObj.hostname.toLowerCase()
+        const hopHeaders = {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) SJTU-Downloader-Worker/1.0',
+          'Accept': '*/*'
         }
+        if (req.headers.range) {
+          hopHeaders['Range'] = req.headers.range
+        }
+        if (req.headers.referer) {
+          hopHeaders['Referer'] = req.headers.referer
+        }
+        // [P1-17 Fix] 每一跳重定向独立按当前目标主机判定，跳往 S3 等第三方域时立即剥离会话 Cookie
+        if (req.headers.cookie && (hopHost === reqHost || /(^|\.)(sjtu\.edu\.cn|sjtu\.cn|cnmooc\.org)$/i.test(hopHost))) {
+          hopHeaders['Cookie'] = req.headers.cookie
+        }
+        return hopHeaders
       }
 
       let currentTargetUrl = targetUrl
@@ -1286,7 +1287,7 @@ const server = http.createServer(async (req, res) => {
         }
         upstreamResp = await fetch(currentTargetUrl, {
           method: 'GET',
-          headers: forwardHeaders,
+          headers: buildHopHeaders(currentTargetUrl),
           redirect: 'manual'
         })
         if (upstreamResp.status >= 300 && upstreamResp.status < 400 && upstreamResp.headers.has('location')) {

@@ -55,6 +55,8 @@ export interface CdnFetchCallbacks {
   /** 2xx 响应头到达：返回 true 走骨架的通用 total 解析 + onResponse；
    *  返回 false 表示调用方已自行处理该响应（如云端 CDN 不支持 Range 的 200 回退），骨架直接返回。 */
   onHeaders: (resp: IncomingMessage, status: number, url: string) => boolean
+  /** 206 Content-Range 起点与请求 rangeFrom 不匹配时触发（由调用方决定重建会话重传或失败） */
+  onInvalidRange?: (resp: IncomingMessage, status: number, contentRange: string | undefined) => boolean
   /** 2xx 且未被 onHeaders 拦截：total 已解析完成，消费 body 流（含注册 t.resp 等句柄） */
   onResponse: (resp: IncomingMessage, total: number, status: number) => void
   /** 请求发起时挂句柄（t.req；请求级超时/错误重试由调用方在此注册） */
@@ -119,15 +121,19 @@ export function cdnFetchOnce(
   // Canvas 文件：仅在 oc.sjtu.edu.cn 这一跳注入会话 cookie + oc.sjtu Referer，
   // 让 node:https 从 /files/{id}/download 跟随 302 到 s3 预签名直链。
   // 跟随到 s3.jcloud 时不带 cookie（签名直链自包含，且避免把 Canvas cookie 泄漏给第三方域）。
+  // [P1-17 安全加固] 若走非本机回环的明文 HTTP 代理，严禁发送会话 Cookie，防明文窃取。
+  const isLoopbackProxy =
+    u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1'
+  const allowSessionCookieTransport = !isWorkerProxied || u.protocol === 'https:' || isLoopbackProxy
   const canvasCookie = canvasCookiesByTask.get(ctx.taskId)
-  if (canvasCookie && targetUrlObj.hostname === CANVAS_HOST) {
+  if (allowSessionCookieTransport && canvasCookie && targetUrlObj.hostname === CANVAS_HOST) {
     headers.Cookie = canvasCookie
     headers.Referer = `${CANVAS_BASE_URL}/`
   }
   // 好大学在线：仅对 cnmooc.sjtu.cn 及其子域（含 static.cnmooc 课件）注入会话 cookie。
   // 与 Canvas 互斥（任务来源单一），视频 CDN 直链不在 cnmooc 域 → 不注入。
   const cnmoocCookie = cnmoocCookiesByTask.get(ctx.taskId)
-  if (cnmoocCookie && isCnmoocCookieHost(targetUrlObj.hostname)) {
+  if (allowSessionCookieTransport && cnmoocCookie && isCnmoocCookieHost(targetUrlObj.hostname)) {
     headers.Cookie = cnmoocCookie
     headers.Referer = `${CNMOOC_BASE_URL}/`
   }
@@ -202,8 +208,20 @@ export function cdnFetchOnce(
         // Content-Range: bytes start-end/total
         const cr = resp.headers['content-range']
         const crStr = Array.isArray(cr) ? cr[0] : cr
-        const m = crStr ? /\/(\d+)$/.exec(crStr) : null
-        total = m ? Number(m[1]) : rangeFrom + cl || 0
+        const fullMatch = crStr ? /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(crStr.trim()) : null
+        const crStart = fullMatch ? Number(fullMatch[1]) : -1
+        if (rangeFrom > 0 && (!fullMatch || crStart !== rangeFrom)) {
+          if (cb.onInvalidRange && cb.onInvalidRange(resp, status, crStr)) {
+            return
+          }
+          resp.resume()
+          cb.fail(new Error(`断点续传 Content-Range 起点不匹配（期望 ${rangeFrom}，收到 ${crStr || '缺失'}）`))
+          return
+        }
+        total =
+          fullMatch && fullMatch[3] !== '*'
+            ? Number(fullMatch[3])
+            : rangeFrom + cl || 0
       } else {
         total = cl
       }

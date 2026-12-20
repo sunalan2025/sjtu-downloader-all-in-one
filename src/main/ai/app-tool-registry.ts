@@ -7,10 +7,15 @@ import type {
   AiToolPermissionTier,
   AiUserQuestionPrompt,
   CanvasLectureTextSummary,
+  DailyJournalEntry,
+  JournalMood,
   PendingJumpTarget,
+  ScheduleViewMode,
+  TodoItem,
   TranscriptSegment
 } from '../../shared/types'
 import { formatBytes, formatMindmapOutlineMarkdown, formatTimelineMs, sanitizeFsName } from '../../shared/utils'
+import { buildJournalExcerpt, JOURNAL_MOOD_META, VALID_JOURNAL_MOODS } from '../../shared/planner-utils'
 
 export interface AppToolSchema {
   type: 'function'
@@ -39,6 +44,8 @@ export interface AppToolCourseItem {
   updatedAt?: string
   dueAt?: string
   videoCourseId?: string | number
+  ivsVideoId?: string | number
+  canvasCourseId?: string | number
   auditedRefId?: number
   auditedVideoId?: number
 }
@@ -53,6 +60,8 @@ export interface AppToolRuntimeDeps {
   fetchLectureContent?: (opts: {
     platform: 'canvas' | 'audited'
     videoCourseId?: string | number
+    ivsVideoId?: string | number
+    canvasCourseId?: string | number
     auditedRefId?: number
     auditedVideoId?: number
     query?: string
@@ -61,6 +70,43 @@ export interface AppToolRuntimeDeps {
     pptSlides: Array<{ page: number; text: string }>
     officialSummary?: CanvasLectureTextSummary | null
   }>
+  queryTodos?: (opts: {
+    includeCompleted?: boolean
+    source?: 'all' | 'manual' | 'canvas' | 'exam'
+    query?: string
+  }) => Promise<TodoItem[]>
+  queryJournals?: (opts: {
+    query?: string
+    startDate?: string
+    endDate?: string
+    mood?: JournalMood
+    tag?: string
+    limit?: number
+  }) => Promise<DailyJournalEntry[]>
+  queryResourceLibrary?: (opts: { query?: string }) => Promise<{
+    subscriptions: Array<{
+      id: string
+      courseName: string
+      platform: string
+      resourceCount: number
+      enabled: boolean
+      lastCheckedAt?: number
+    }>
+    matchedResources: Array<{ courseName: string; fileName: string; status: string }>
+  }>
+  createOrUpdateTodo?: (opts: {
+    id?: string
+    title: string
+    dueAt?: string
+    courseName?: string
+    completed?: boolean
+  }) => Promise<{ ok: boolean; todo?: TodoItem; error?: string }>
+  appendDailyJournal?: (opts: {
+    dateKey: string
+    snippet: string
+    mood?: JournalMood
+    tags?: string[]
+  }) => Promise<{ ok: boolean; entry?: DailyJournalEntry; error?: string }>
   listCloudDriveDir?: (dirPath: string) => Promise<{
     path: string
     entries: Array<{ name: string; type: 'dir' | 'file'; size?: number; updatedAt?: string }>
@@ -142,6 +188,8 @@ export function updateCopilotAppSnapshot(raw: Partial<AiCopilotAppSnapshot>): Ai
     cnmoocCourses: Array.isArray(raw.cnmoocCourses) ? raw.cnmoocCourses.slice(0, 200) : [],
     scheduleEvents: Array.isArray(raw.scheduleEvents) ? raw.scheduleEvents.slice(0, 400) : [],
     recentDownloads: Array.isArray(raw.recentDownloads) ? raw.recentDownloads.slice(0, 80) : [],
+    ...(Array.isArray(raw.manualTodos) ? { manualTodos: raw.manualTodos.slice(0, 120) } : {}),
+    ...(Array.isArray(raw.journalEntries) ? { journalEntries: raw.journalEntries.slice(0, 60) } : {}),
     updatedAt: Date.now()
   }
   return latestAppSnapshot
@@ -292,6 +340,8 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
       properties: {
         platform: { type: 'string', enum: ['canvas', 'audited'], description: '讲次所属平台' },
         video_course_id: { type: 'string', description: 'Canvas 讲次 videoCourseId（canvas 平台传入）' },
+        ivs_video_id: { type: 'string', description: '可选：Canvas 讲次 ivsVideoId，用于同步读取 PPT 幻灯片文字' },
+        canvas_course_id: { type: 'string', description: '可选：Canvas 课程 ID' },
         audited_ref_id: { type: 'integer', description: '旁听讲次 refId（audited 平台传入）' },
         audited_video_id: { type: 'integer', description: '旁听讲次 videoId（可选）' },
         query: { type: 'string', description: '可选：在逐字稿中检索的关键词' }
@@ -299,6 +349,52 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
       required: ['platform']
     },
     label: args => (args.query ? `检索课堂内容「${String(args.query).slice(0, 14)}」` : '查阅课堂讲次内容')
+  },
+  {
+    name: 'query_todos',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '查询全部待办事项（包含个人待办、Canvas 作业 DDL 与考试安排），支持按来源、完成状态与关键词筛选。',
+    parameters: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', enum: ['all', 'manual', 'canvas', 'exam'], description: '待办来源，默认 all' },
+        include_completed: { type: 'boolean', description: '是否包含已完成项，默认 true' },
+        query: { type: 'string', description: '可选：关键词筛选' }
+      }
+    },
+    label: args => (args.query ? `检索待办「${String(args.query).slice(0, 14)}」` : '查询待办清单')
+  },
+  {
+    name: 'query_journal',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '检索用户的「每日日记与学习感想」，支持按日期区间、心情、标签或关键词回溯，适合写周报、月报与复盘。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '可选：正文或日期关键词' },
+        start_date: { type: 'string', description: '可选：起始日期 YYYY-MM-DD' },
+        end_date: { type: 'string', description: '可选：结束日期 YYYY-MM-DD' },
+        mood: { type: 'string', enum: ['fulfilled', 'happy', 'calm', 'tired', 'anxious'], description: '可选：按心情筛选' },
+        tag: { type: 'string', description: '可选：按标签筛选（不含 #）' },
+        limit: { type: 'integer', description: '最多返回篇数，默认 15' }
+      }
+    },
+    label: args => (args.query ? `检索每日日记「${String(args.query).slice(0, 14)}」` : '查阅每日日记')
+  },
+  {
+    name: 'query_resource_library',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '只读查询「资源库」中的已订阅课程、自动追更开关状态以及已归档的离线课件/视频清单。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '可选：按课程名或文件名筛选' }
+      }
+    },
+    label: args => (args.query ? `检索资源库「${String(args.query).slice(0, 14)}」` : '查阅资源库订阅与存档')
   },
   {
     name: 'list_cloud_drive',
@@ -339,7 +435,9 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
         course_id: { type: 'string', description: '可选：定位到的课程 ID' },
         cloud_path: { type: 'string', description: '可选：云盘目录路径' },
         query: { type: 'string', description: '可选：定位搜索词' },
-        settings_nav: { type: 'string', description: '可选：设置子页（general/storage/media/ai/network/account/about）' }
+        settings_nav: { type: 'string', description: '可选：设置子页（general/storage/media/ai/network/account/about）' },
+        schedule_view_mode: { type: 'string', enum: ['week', 'semester', 'todo'], description: '可选：切换到日程页时指定子视图（如 todo 直达日历与每日日记）' },
+        selected_date: { type: 'string', description: '可选：切到日历与待办视图时定位选定日期（YYYY-MM-DD）' }
       },
       required: ['tab']
     },
@@ -440,6 +538,41 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
       required: ['file_name', 'content']
     },
     label: args => `申请导出笔记「${String(args.file_name || '笔记.md').slice(0, 20)}」`
+  },
+  {
+    name: 'create_or_update_todo',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '新增一条个人待办事项，或根据 ID 修改标题、截止时间与完成状态。必须经用户点「确认执行」才写入。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '可选：已有待办 ID（传 ID 时更新该条，留空则新增）' },
+        title: { type: 'string', description: '待办事项内容' },
+        due_at: { type: 'string', description: '可选：截止时间（如 "2026-12-20 20:00" 或 "2026-12-20"）' },
+        course_name: { type: 'string', description: '可选：关联课程名' },
+        completed: { type: 'boolean', description: '可选：是否标记为已完成' }
+      },
+      required: ['title']
+    },
+    label: args => `申请记录待办「${String(args.title || '待办').slice(0, 16)}」`
+  },
+  {
+    name: 'append_daily_journal',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '向指定日期的「每日日记」末尾安全追加学习复盘、课堂摘要或心情标签（绝不覆盖已有手写正文）。必须经用户点击「确认执行」才写入。',
+    parameters: {
+      type: 'object',
+      properties: {
+        date_key: { type: 'string', description: '日期 YYYY-MM-DD（例如今天日期）' },
+        snippet: { type: 'string', description: '拟追加的 Markdown 随记内容' },
+        mood: { type: 'string', enum: ['fulfilled', 'happy', 'calm', 'tired', 'anxious'], description: '可选：设置今日心情' },
+        tags: { type: 'array', items: { type: 'string' }, description: '可选：附加标签列表' }
+      },
+      required: ['date_key', 'snippet']
+    },
+    label: args => `申请记入 ${String(args.date_key || '今日')} 日记`
   }
 ]
 
@@ -649,7 +782,7 @@ async function runL0ReadTool(
       `登录状态：${snap.loggedIn ? `已登录（${snap.accountName || '交大用户'}）` : '未登录'}`,
       `当前所在页面：${snap.activeTab}`,
       `已加载课程数：Canvas ${snap.canvasCourses.length} 门｜旁听 ${snap.auditedCourses.length} 门｜CNMOOC ${snap.cnmoocCourses.length} 门`,
-      `已同步日程条数：${snap.scheduleEvents.length} 条`,
+      `已同步日程条数：${snap.scheduleEvents.length} 条｜个人待办 ${(snap.manualTodos || []).length} 条｜每日日记 ${(snap.journalEntries || []).length} 篇`,
       `下载保存模式：${snap.downloadMode || 'local'}`,
       snap.cloudConnected
         ? `交大云盘：已连接${
@@ -718,6 +851,8 @@ async function runL0ReadTool(
       if (item.size && item.size > 0) meta.push(formatBytes(item.size))
       if (item.dueAt) meta.push(`截止:${item.dueAt}`)
       if (item.videoCourseId) meta.push(`videoCourseId=${item.videoCourseId}`)
+      if (item.ivsVideoId) meta.push(`ivsVideoId=${item.ivsVideoId}`)
+      if (item.canvasCourseId) meta.push(`canvasCourseId=${item.canvasCourseId}`)
       if (item.auditedRefId) meta.push(`refId=${item.auditedRefId}`)
       if (item.url) meta.push(`url=${item.url}`)
       return `- ${item.title} (${meta.join(', ')})`
@@ -775,6 +910,8 @@ async function runL0ReadTool(
     const data = await deps.fetchLectureContent({
       platform,
       videoCourseId: args.video_course_id ? String(args.video_course_id) : undefined,
+      ivsVideoId: args.ivs_video_id ? String(args.ivs_video_id) : undefined,
+      canvasCourseId: args.canvas_course_id ? String(args.canvas_course_id) : undefined,
       auditedRefId: args.audited_ref_id ? Number(args.audited_ref_id) : undefined,
       auditedVideoId: args.audited_video_id ? Number(args.audited_video_id) : undefined,
       query: q || undefined
@@ -876,6 +1013,98 @@ async function runL0ReadTool(
       .slice(0, 20)
       .map(d => `- ${d.fileName}${d.courseName ? ` (${d.courseName})` : ''} | ${d.status}`)
       .join('\n')
+  }
+
+  if (name === 'query_todos') {
+    const includeCompleted = args.include_completed !== false
+    const source = (String(args.source || 'all') as 'all' | 'manual' | 'canvas' | 'exam')
+    const q = String(args.query || '').trim().toLowerCase()
+    const items = deps.queryTodos
+      ? await deps.queryTodos({ includeCompleted, source, query: q || undefined })
+      : (snap.manualTodos || []).filter(t => {
+          if (!includeCompleted && t.completed) return false
+          if (source !== 'all' && t.source !== source) return false
+          if (q) {
+            const hay = `${t.title} ${t.courseName || ''} ${t.dueAt || ''}`.toLowerCase()
+            if (!hay.includes(q)) return false
+          }
+          return true
+        })
+    if (items.length === 0) {
+      return '未查询到符合条件的待办事项。'
+    }
+    return `共找到 ${items.length} 条待办（展示前 ${Math.min(items.length, 40)} 条）：\n${items
+      .slice(0, 40)
+      .map(
+        t =>
+          `- [${t.completed ? '已完成' : '待完成'}] (${t.source}) id=${t.id} | ${t.title}${t.courseName ? ` | 课程:${t.courseName}` : ''}${t.dueAt ? ` | 截止:${t.dueAt}` : ''}`
+      )
+      .join('\n')}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  }
+
+  if (name === 'query_journal') {
+    const q = String(args.query || '').trim()
+    const startDate = String(args.start_date || '').trim() || undefined
+    const endDate = String(args.end_date || '').trim() || undefined
+    const mood = typeof args.mood === 'string' && VALID_JOURNAL_MOODS.has(args.mood) ? (args.mood as JournalMood) : undefined
+    const tag = String(args.tag || '').trim() || undefined
+    const limit = Math.max(1, Math.min(Number(args.limit) || 15, 40))
+
+    if (deps.queryJournals) {
+      const entries = await deps.queryJournals({ query: q || undefined, startDate, endDate, mood, tag, limit })
+      if (entries.length === 0) {
+        return '所选条件下暂无每日日记记录。'
+      }
+      return `共检索到 ${entries.length} 篇每日日记：\n${entries
+        .map(e => {
+          const moodLabel = e.mood ? `${JOURNAL_MOOD_META[e.mood].emoji}${JOURNAL_MOOD_META[e.mood].label}` : '未标心情'
+          const tagsLabel = e.tags.length > 0 ? ` | 标签:${e.tags.map(t => `#${t}`).join(' ')}` : ''
+          return `### ${e.dateKey} (${moodLabel}${tagsLabel})\n${e.content.trim().slice(0, 1200) || '（无正文）'}`
+        })
+        .join('\n\n')}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+    }
+
+    const fallback = (snap.journalEntries || []).filter(j => {
+      if (startDate && j.dateKey < startDate) return false
+      if (endDate && j.dateKey > endDate) return false
+      if (mood && j.mood !== mood) return false
+      if (tag && !j.tags.includes(tag)) return false
+      if (q && !`${j.dateKey} ${j.excerpt} ${j.tags.join(' ')}`.toLowerCase().includes(q.toLowerCase())) return false
+      return true
+    })
+    if (fallback.length === 0) return '当前暂无匹配的每日日记摘要。'
+    return fallback
+      .slice(0, limit)
+      .map(j => `- ${j.dateKey} [${j.mood ? JOURNAL_MOOD_META[j.mood].label : '日记'}]: ${buildJournalExcerpt(j.excerpt, 160)}`)
+      .join('\n')
+  }
+
+  if (name === 'query_resource_library') {
+    const q = String(args.query || '').trim()
+    if (!deps.queryResourceLibrary) {
+      return '当前环境暂未连接资源库目录索引。'
+    }
+    const res = await deps.queryResourceLibrary({ query: q || undefined })
+    const parts: string[] = []
+    if (res.subscriptions.length > 0) {
+      parts.push(
+        `【已订阅课程 (${res.subscriptions.length})】\n` +
+          res.subscriptions
+            .slice(0, 30)
+            .map(s => `- [${s.platform}] ${s.courseName} | 已归档 ${s.resourceCount} 项 | 自动同步=${s.enabled ? '开启' : '暂停'}`)
+            .join('\n')
+      )
+    }
+    if (res.matchedResources.length > 0) {
+      parts.push(
+        `【已归档资源 (${res.matchedResources.length})】\n` +
+          res.matchedResources
+            .slice(0, 30)
+            .map(r => `- ${r.courseName} / ${r.fileName} (${r.status})`)
+            .join('\n')
+      )
+    }
+    return parts.join('\n\n') || '资源库当前为空，暂无已订阅课程或归档文件。'
   }
 
   return `未知只读工具：${name}`
@@ -1003,6 +1232,10 @@ export async function executeCopilotToolCall(opts: {
       ...(opts.args.cloud_path ? { cloudPath: String(opts.args.cloud_path) } : {}),
       ...(opts.args.query ? { query: String(opts.args.query) } : {}),
       ...(opts.args.settings_nav ? { settingsNav: String(opts.args.settings_nav) } : {}),
+      ...(opts.args.schedule_view_mode
+        ? { scheduleViewMode: String(opts.args.schedule_view_mode) as ScheduleViewMode }
+        : {}),
+      ...(opts.args.selected_date ? { selectedDate: String(opts.args.selected_date) } : {}),
       ts: Date.now()
     }
     opts.onNavigate?.(target)
@@ -1017,16 +1250,62 @@ export async function executeCopilotToolCall(opts: {
   if (opts.name === 'queue_download') {
     const platform = String(opts.args.platform || '') as 'canvas' | 'audited' | 'cnmooc'
     const courseName = String(opts.args.course_name || '').trim()
+    const isBlockedPrivateDownloadHost = (rawUrl: string): { safe: boolean; host?: string } => {
+      try {
+        const u = new URL(rawUrl)
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return { safe: false }
+        const h = u.hostname.toLowerCase()
+        if (
+          h === 'localhost' ||
+          h === '::1' ||
+          h.endsWith('.local') ||
+          /^127\./.test(h) ||
+          /^10\./.test(h) ||
+          /^169\.254\./.test(h) ||
+          /^192\.168\./.test(h) ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+        ) {
+          return { safe: false, host: h }
+        }
+        return { safe: true, host: h }
+      } catch {
+        return { safe: false }
+      }
+    }
+
     const rawItems = Array.isArray(opts.args.items) ? opts.args.items.slice(0, 20) : []
+    const blockedHosts: string[] = []
     const items = rawItems
       .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
-      .map(it => ({
-        id: String(it.id || ''),
-        title: String(it.title || '未命名文件').slice(0, 100),
-        kind: (it.kind === 'video' || it.kind === 'ppt' ? it.kind : 'file') as 'file' | 'video' | 'ppt',
-        ...(typeof it.url === 'string' && /^https?:\/\//i.test(it.url) ? { url: it.url } : {})
-      }))
+      .map(it => {
+        let safeUrl: string | undefined
+        let hostLabel: string | undefined
+        if (typeof it.url === 'string' && it.url.trim()) {
+          const check = isBlockedPrivateDownloadHost(it.url.trim())
+          if (check.safe) {
+            safeUrl = it.url.trim()
+            hostLabel = check.host
+          } else {
+            blockedHosts.push(check.host || it.url.slice(0, 40))
+          }
+        }
+        return {
+          id: String(it.id || ''),
+          title: String(it.title || '未命名文件').slice(0, 100),
+          kind: (it.kind === 'video' || it.kind === 'ppt' ? it.kind : 'file') as 'file' | 'video' | 'ppt',
+          ...(safeUrl ? { url: safeUrl } : {}),
+          ...(hostLabel ? { hostLabel } : {})
+        }
+      })
       .filter(it => it.id && it.title)
+
+    if (blockedHosts.length > 0) {
+      return {
+        ok: false,
+        output: `安全拦截：下载目标包含受限本机或内网地址（${blockedHosts.slice(0, 3).join(', ')}），已拒绝提交。`,
+        label
+      }
+    }
 
     if (!['canvas', 'audited', 'cnmooc'].includes(platform) || !courseName || items.length === 0) {
       return { ok: false, output: '参数不完整：无法构建下载审批明细，请先用 get_course_items 获取资源列表。', label }
@@ -1061,7 +1340,8 @@ export async function executeCopilotToolCall(opts: {
       toolName: opts.name,
       title: `加入下载队列（${items.length} 项）`,
       summary: `课程：${courseName} · 模式：${modeLabel}`,
-      details: items.slice(0, 8).map(it => `[${it.kind}] ${it.title}`),
+      // [P1-18 Fix] 审批明细显式展示目标主机名，防止提示注入隐藏异常下载域名
+      details: items.slice(0, 8).map(it => `[${it.kind}] ${it.title}${it.hostLabel ? ` (${it.hostLabel})` : ''}`),
       editableDir: effectiveMode !== 'cloud' ? defaultLocalDir : undefined,
       signal: opts.signal,
       onRequired: a => opts.onApprovalRequired?.(a),
@@ -1180,6 +1460,95 @@ export async function executeCopilotToolCall(opts: {
       output: execRes.ok
         ? `已成功导出笔记至：${execRes.filePath || safeFileName}`
         : execRes.error || '导出笔记失败',
+      label,
+      approval: decision.approval
+    }
+  }
+
+  if (opts.name === 'create_or_update_todo') {
+    const title = String(opts.args.title || '').trim()
+    if (!title) {
+      return { ok: false, output: '参数不足：请填写待办标题。', label }
+    }
+    const id = typeof opts.args.id === 'string' && opts.args.id.trim() ? opts.args.id.trim() : undefined
+    const dueAt = typeof opts.args.due_at === 'string' && opts.args.due_at.trim() ? opts.args.due_at.trim() : undefined
+    const courseName =
+      typeof opts.args.course_name === 'string' && opts.args.course_name.trim()
+        ? opts.args.course_name.trim()
+        : undefined
+    const completed = typeof opts.args.completed === 'boolean' ? opts.args.completed : undefined
+
+    const decision = await opts.approvalGate.requestApproval({
+      toolName: opts.name,
+      title: id ? '更新个人待办' : '新建个人待办',
+      summary: `${title}${dueAt ? `（截止 ${dueAt}）` : ''}`,
+      details: [
+        ...(courseName ? [`关联课程：${courseName}`] : []),
+        ...(completed !== undefined ? [`目标状态：${completed ? '标记已完成' : '标记未完成'}`] : []),
+        '确认后将保存至「日程与待办」并纳入云盘同步快照'
+      ],
+      signal: opts.signal,
+      onRequired: a => opts.onApprovalRequired?.(a),
+      onResolved: a => opts.onApprovalResolved?.(a)
+    })
+
+    if (!decision.approved) {
+      return { ok: false, output: '用户取消了此次待办写入操作。', label, approval: decision.approval }
+    }
+    if (!opts.deps.createOrUpdateTodo) {
+      return { ok: false, output: '个人待办持久化服务暂不可用。', label, approval: decision.approval }
+    }
+    const execRes = await opts.deps.createOrUpdateTodo({ id, title, dueAt, courseName, completed })
+    return {
+      ok: execRes.ok,
+      output: execRes.ok
+        ? `已保存个人待办「${execRes.todo?.title || title}」`
+        : execRes.error || '保存待办失败',
+      label,
+      approval: decision.approval
+    }
+  }
+
+  if (opts.name === 'append_daily_journal') {
+    const dateKey = String(opts.args.date_key || '').trim()
+    const snippet = String(opts.args.snippet || '').trim()
+    const mood =
+      typeof opts.args.mood === 'string' && VALID_JOURNAL_MOODS.has(opts.args.mood)
+        ? (opts.args.mood as JournalMood)
+        : undefined
+    const tags = Array.isArray(opts.args.tags)
+      ? opts.args.tags.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
+      : undefined
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !snippet) {
+      return { ok: false, output: '参数不足：需要有效的日期（YYYY-MM-DD）与非空追加正文。', label }
+    }
+
+    const decision = await opts.approvalGate.requestApproval({
+      toolName: opts.name,
+      title: `追加内容到 ${dateKey} 日记`,
+      summary: `${snippet.slice(0, 80)}${snippet.length > 80 ? '…' : ''}`,
+      details: [
+        '安全策略：仅在当天日记末尾追加，绝不覆盖或清空原有手写内容',
+        ...(mood ? [`附带心情：${JOURNAL_MOOD_META[mood].emoji} ${JOURNAL_MOOD_META[mood].label}`] : []),
+        ...(tags && tags.length > 0 ? [`附带标签：${tags.map(t => `#${t}`).join(' ')}`] : [])
+      ],
+      signal: opts.signal,
+      onRequired: a => opts.onApprovalRequired?.(a),
+      onResolved: a => opts.onApprovalResolved?.(a)
+    })
+
+    if (!decision.approved) {
+      return { ok: false, output: '用户取消了写入每日日记。', label, approval: decision.approval }
+    }
+    if (!opts.deps.appendDailyJournal) {
+      return { ok: false, output: '每日日记持久化服务暂不可用。', label, approval: decision.approval }
+    }
+    const execRes = await opts.deps.appendDailyJournal({ dateKey, snippet, mood, tags })
+    return {
+      ok: execRes.ok,
+      output: execRes.ok
+        ? `已将内容追加写入 ${dateKey} 的每日日记。`
+        : execRes.error || '追加每日日记失败',
       label,
       approval: decision.approval
     }

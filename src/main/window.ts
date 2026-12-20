@@ -14,7 +14,7 @@ import { getAccountName, getStudentId } from './auth'
 import { getSpeedEma } from './concurrency'
 import { formatBytes, isSafeExternalUrl } from '../shared/utils'
 import { THEME_TOKENS } from '../shared/theme'
-import { setIpcGuardWindowGetter } from './utils/ipc-guard'
+import { isAllowedRendererOriginUrl, setIpcGuardWindowGetter } from './utils/ipc-guard'
 
 let mainWindow: BrowserWindow | null = null
 let isQuitting = false
@@ -159,13 +159,9 @@ export function createMainWindow(): void {
     return { action: 'deny' }
   })
 
-  // 阻断主窗口顶层导航逃逸：仅允许本地 file:// 或 Vite 开发服务器，防止远程页面直接接管 preload API
+  // 阻断主窗口顶层导航逃逸：精确比对应用 renderer 目录或 Vite 开发服务器 origin（P1-16）
   mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    const isAllowedLocal =
-      navigationUrl.startsWith('file://') ||
-      (Boolean(process.env['ELECTRON_RENDERER_URL']) && navigationUrl.startsWith(process.env['ELECTRON_RENDERER_URL']!))
-
-    if (!isAllowedLocal) {
+    if (!isAllowedRendererOriginUrl(navigationUrl)) {
       event.preventDefault()
       console.warn('[security] 拦截主窗口外部顶层导航:', navigationUrl)
       if (isSafeExternalUrl(navigationUrl)) {

@@ -121,8 +121,26 @@ public class SjtuCanvasPlugin extends Plugin {
     private volatile Runnable cancelSilentCanvasSso;
     private volatile long lastSilentCanvasFailureAt = 0L;
     private volatile boolean verifiedSessionActive = false;
+    private volatile String activeSessionAccountId = "";
 
     private volatile long calendarVerifiedUntil = 0L;
+
+    private void clearSessionCaches() {
+        synchronized (officialWeekCacheLock) {
+            officialWeekRequests.clear();
+            officialWeekExpires.clear();
+        }
+        lastSilentCalendarAttempt = 0L;
+        calendarVerifiedUntil = 0L;
+        courseContextExpiresAt = 0L;
+        courseContextCache = new java.util.ArrayList<>();
+        courseNameCache = new java.util.HashMap<>();
+        synchronized (assignmentCacheLock) {
+            assignmentRequests.clear();
+            assignmentCacheUntil = 0L;
+        }
+        examService.invalidate();
+    }
     private SessionCookieVault sessionVault;
 
     private synchronized SessionCookieVault vault() {
@@ -235,6 +253,16 @@ public class SjtuCanvasPlugin extends Plugin {
                             }
                             JSONObject profile = new JSONObject(body);
                             ok = profile.has("id") || profile.has("name");
+                            if (ok) {
+                                String newLoginId = profile.optString("sis_user_id", "").trim();
+                                if (newLoginId.isEmpty()) newLoginId = profile.optString("login_id", "").trim();
+                                if (newLoginId.isEmpty()) {
+                                    long numId = profile.optLong("id", 0L);
+                                    if (numId > 0L) newLoginId = String.valueOf(numId);
+                                }
+                                clearSessionCaches();
+                                activeSessionAccountId = newLoginId;
+                            }
                         }
                         if (ok) {
                             verifiedSessionActive = true;
@@ -1735,9 +1763,16 @@ public class SjtuCanvasPlugin extends Plugin {
                     }));
                 }
                 JSArray events=new JSArray();
+                long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(18);
                 for(java.util.concurrent.Future<java.util.List<JSObject>> future:futures){
                     try{
-                        for(JSObject event:future.get(10,java.util.concurrent.TimeUnit.SECONDS))
+                        long remainingNs = deadlineNs - System.nanoTime();
+                        if (remainingNs <= 0L && !future.isDone()) {
+                            future.cancel(true);
+                            continue;
+                        }
+                        long waitMs = Math.max(1L, Math.min(10_000L, TimeUnit.NANOSECONDS.toMillis(remainingNs)));
+                        for(JSObject event:future.get(waitMs, TimeUnit.MILLISECONDS))
                             events.put(event);
                     }catch(Exception ignored){future.cancel(true);}
                 }
@@ -2139,11 +2174,19 @@ public class SjtuCanvasPlugin extends Plugin {
                     long numId = profile.optLong("id", 0L);
                     if (numId > 0L) loginId = String.valueOf(numId);
                 }
-                if (!loginId.isEmpty()) result.put("loginId", loginId);
+                if (!loginId.isEmpty()) {
+                    if (!activeSessionAccountId.isEmpty() && !activeSessionAccountId.equals(loginId)) {
+                        clearSessionCaches();
+                    }
+                    activeSessionAccountId = loginId;
+                    result.put("loginId", loginId);
+                }
                 result.put("savedSessionEncrypted", vault().hasSavedSession());
                 call.resolve(result);
             } catch (CanvasAuthException expired) {
                 verifiedSessionActive = false;
+                activeSessionAccountId = "";
+                clearSessionCaches();
                 JSObject result = new JSObject();
                 result.put("loggedIn", false);
                 call.resolve(result);
@@ -2260,13 +2303,27 @@ public class SjtuCanvasPlugin extends Plugin {
                     destination = new FileOutputStream(temp);
                 }
                 long total = Math.max(0, info.optLong("size", 0));
+                long expectedLength = -1L;
                 long bytes = 0;
                 try (OutputStream output = destination) {
                     connection = connect(url, BASE);
                     if (connection.getResponseCode() / 100 != 2)
                         throw new Exception("下载 HTTP " + connection.getResponseCode());
+                    String finalHost = connection.getURL() != null ? connection.getURL().getHost() : "";
+                    if ("jaccount.sjtu.edu.cn".equalsIgnoreCase(finalHost)) {
+                        throw new CanvasAuthException("登录会话已失效，请重新登录");
+                    }
+                    String contentType = connection.getContentType();
+                    String lowerName = name.toLowerCase(Locale.ROOT);
+                    boolean expectsHtml = lowerName.endsWith(".html") || lowerName.endsWith(".htm");
+                    if (!expectsHtml && contentType != null && contentType.toLowerCase(Locale.ROOT).contains("text/html")) {
+                        throw new Exception("下载内容异常（服务器返回了网页），请重新登录后重试");
+                    }
                     long length = connection.getContentLengthLong();
-                    if (length > 0) total = length;
+                    if (length > 0) {
+                        total = length;
+                        expectedLength = length;
+                    }
                     byte[] buffer = new byte[64 * 1024];
                     try (InputStream input = connection.getInputStream()) {
                         int count;
@@ -2289,6 +2346,12 @@ public class SjtuCanvasPlugin extends Plugin {
                     if (connection != null) connection.disconnect();
                 }
                 if (cancelled.get()) throw new Exception("用户取消下载");
+                if (bytes <= 0) {
+                    throw new Exception("下载文件内容为空");
+                }
+                if (expectedLength > 0 && bytes < expectedLength) {
+                    throw new Exception("下载未完成（已接收 " + bytes + " / " + expectedLength + " 字节），请重试");
+                }
                 JSObject result;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     result = finishPendingPublicDownload(pending,name,publicFolder);
@@ -2615,24 +2678,12 @@ public class SjtuCanvasPlugin extends Plugin {
         AgendaBackgroundSync.logout(getContext());
         Runnable cancelSilent = cancelSilentCalendarSso;
         if (cancelSilent != null) getActivity().runOnUiThread(cancelSilent);
-        synchronized (officialWeekCacheLock) {
-            officialWeekRequests.clear();
-            officialWeekExpires.clear();
-        }
         Runnable cancelCanvas = cancelSilentCanvasSso;
         if (cancelCanvas != null) cancelCanvas.run();
         lastSilentCanvasFailureAt = 0L;
         verifiedSessionActive = false;
-        lastSilentCalendarAttempt = 0L;
-        calendarVerifiedUntil = 0L;
-        courseContextExpiresAt=0L;
-        courseContextCache=new java.util.ArrayList<>();
-        courseNameCache=new java.util.HashMap<>();
-        synchronized (assignmentCacheLock) {
-            assignmentRequests.clear();
-            assignmentCacheUntil=0L;
-        }
-        examService.invalidate();
+        activeSessionAccountId = "";
+        clearSessionCaches();
 
         io.execute(() -> {
             vault().clearSavedSession();

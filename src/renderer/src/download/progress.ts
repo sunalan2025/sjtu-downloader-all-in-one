@@ -151,7 +151,7 @@ export function computeBatchStats(
   let uploading = 0
 
   // 计算有效活跃计数与批量统计：当存在已链接 _cloud 镜像时始终按双端聚合，不依赖设置面板当前 downloadMode
-  const effectiveIsBoth = isBoth || Object.keys(cloudLinkedIds).some(id => taskIds.includes(id))
+  const effectiveIsBoth = isBoth || taskIds.some(id => Boolean(cloudLinkedIds[id]))
   for (const id of taskIds) {
     const local = progress[id]
     const ls = local?.state
@@ -264,7 +264,7 @@ export function restoreDownloadSnapshot(snapshot: DownloadProgress[]): {
     // （NetdiskCourseExplorer 的 batchProgress selector 以 s.downloading 为门槛）、
     // Enter 提交守卫失效、完成通知也不会弹出。收尾由 useGlobalDownloadCompletion
     // 接管（页面级 hook 在重载后因 selected 为空 + skipWhenEmpty 不会收尾）。
-    if (!store.downloading) store.setDownloading(true)
+    if (!store.downloading) store.setDownloading(true, 'recovery')
     restoredBatchActive = true
   }
   return { activeIds, cloudLinks }

@@ -535,7 +535,7 @@ export function FloatingCommandIsland({
               <div
                 role="menu"
                 data-testid="floating-cta-more-menu"
-                className="absolute bottom-full right-0 mb-2 w-60 rounded-2xl border border-bd-strong bg-surface-1 dark:bg-[#1e1e22] p-1.5 shadow-xl z-50"
+                className="absolute bottom-full right-0 mb-2 w-60 rounded-2xl border border-bd-strong bg-surface-1 p-1.5 shadow-xl z-50"
               >
                 <button
                   type="button"

@@ -48,6 +48,8 @@ export interface TaskRuntime {
   /** [B2 Fix] 在途的 retry setTimeout 句柄；pause/cancel/quit 时由 destroyLocalHandles 统一 clearTimeout，
    *  避免 cancel 后定时器仍触发 fetchOnce 发出幽灵请求、quit 后访问已清理 runtime。 */
   retryTimers: Set<ReturnType<typeof setTimeout>>
+  /** 退避睡眠的早退回调：pause/cancel 时唤醒等待中的 Promise 防止 runTask 永不 settle */
+  retrySettlers?: Set<() => void>
 }
 
 export interface CloudTaskRuntime {
@@ -187,6 +189,28 @@ export function sharedActiveCount(): number {
   return active.size + cloudActive.size + getHlsActive()
 }
 
+// 统一调度器唤醒注册表（打破 local.ts / cloud.ts / canvas/orchestrator.ts 循环依赖，确保任意槽位释放都能唤醒全部队列）
+let localSchedulerFn: (() => void) | null = null
+let cloudSchedulerFn: (() => void) | null = null
+let hlsSlotNotifierFn: (() => void) | null = null
+
+export function registerDownloadSchedulers(hooks: {
+  scheduleLocal?: () => void
+  scheduleCloud?: () => void
+  notifyHlsSlot?: () => void
+}): void {
+  if (hooks.scheduleLocal) localSchedulerFn = hooks.scheduleLocal
+  if (hooks.scheduleCloud) cloudSchedulerFn = hooks.scheduleCloud
+  if (hooks.notifyHlsSlot) hlsSlotNotifierFn = hooks.notifyHlsSlot
+}
+
+/** 任一本地/云盘/HLS 槽位释放或并发数变化后统一唤醒所有等待队列 */
+export function rescheduleAllQueues(): void {
+  hlsSlotNotifierFn?.()
+  localSchedulerFn?.()
+  cloudSchedulerFn?.()
+}
+
 /** 是否有进行中（含排队/暂停）的下载任务。用于判断点最小化/关闭时是否需要弹确认窗。
  *  paused 也计入：关闭会丢失暂停态（进度不持久化），故有暂停任务时同样提示。
  *  renderer 在弹出 Mac 风格确认窗前通过 window:has-ongoing-tasks IPC 查询此结果。 */
@@ -207,9 +231,16 @@ export function destroyLocalHandles(t: TaskRuntime, reason: string): void {
   try { t.req?.destroy(new Error(reason)) } catch { /* ignore */ }
   try { t.ws?.destroy() } catch { /* ignore */ }
   try { t.cancel?.() } catch { /* ignore */ }
-  // [B2 Fix] 清理在途 retry 定时器，防 cancel/quit 后幽灵请求与退出后访问已清理 runtime
+  // [B2 Fix] 清理在途 retry 定时器并立即唤醒等待中的退避 Promise，防 cancel/quit 后挂起与泄漏 .part
   t.retryTimers.forEach(timer => clearTimeout(timer))
   t.retryTimers.clear()
+  if (t.retrySettlers) {
+    const settlers = Array.from(t.retrySettlers)
+    t.retrySettlers.clear()
+    for (const wake of settlers) {
+      try { wake() } catch { /* ignore */ }
+    }
+  }
   t.req = undefined
   t.resp = undefined
   t.ws = undefined
@@ -252,6 +283,7 @@ export async function resolveDirectUrl(
   t: { spec: DownloadTaskSpec; state: DownloadState; total: number; filePath?: string; partPath?: string },
   isCloud: boolean
 ): Promise<boolean> {
+  const isHalted = (): boolean => t.state === 'paused' || t.state === 'cancelled'
   const src = t.spec.source as string | undefined
 
   // canvas-files：url 可能在 resume 时被清空（reEnqueueLocal/Cloud 强制重解析），
@@ -301,7 +333,7 @@ export async function resolveDirectUrl(
       if (!cookieHeader) throw new Error('Canvas 会话 cookie 为空，请重新登录后重试')
       canvasCookiesByTask.set(t.spec.taskId, cookieHeader)
     } catch (err) {
-      if (t.state === 'cancelled') return false
+      if (isHalted()) return false
       t.state = 'error'
       const msg = err instanceof Error ? err.message : String(err)
       emitProgress({ taskId: t.spec.taskId, state: 'error', received: 0, total: 0, message: msg.slice(0, 240) })
@@ -322,12 +354,13 @@ export async function resolveDirectUrl(
     } catch {
       /* cookie 拉取失败不致命：视频 CDN 直链可能本就不需要 cookie */
     }
+    if (isHalted()) return false
 
     // 懒解析直链（url 已填则跳过）
     if (!t.spec.url) {
       const cs = t.spec as CanvasDownloadTaskSpec
       if (cs.cnmoocItemId) {
-        if (t.state !== 'cancelled') {
+        if (!isHalted()) {
           t.state = 'downloading'
           emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: 0, total: 0, message: '解析资源直链…' })
         }
@@ -337,7 +370,7 @@ export async function resolveDirectUrl(
             itemType: cs.cnmoocItemType ?? '10',
             title: t.spec.fileName
           })
-          if (t.state === 'cancelled') return false
+          if (isHalted()) return false
           if (!r?.url) throw new Error('未获取到资源直链')
 
           // 资源类型过滤：仅视频/仅课件时不匹配则标 skipped
@@ -369,7 +402,7 @@ export async function resolveDirectUrl(
             }
           }
         } catch (err) {
-          if (t.state === 'cancelled') return false
+          if (isHalted()) return false
           t.state = 'error'
           const msg = err instanceof Error ? err.message : String(err)
           emitProgress({ taskId: t.spec.taskId, state: 'error', received: 0, total: 0, message: msg.slice(0, 240) })
@@ -379,6 +412,8 @@ export async function resolveDirectUrl(
     }
   }
 
+  // [P0-02 Fix] 严禁提前 return true 绕过底部统一 pause/cancel 守卫
+  if (isHalted()) return false
   if (t.spec.url) return true
 
   // Canvas 课堂视频：按 videoId 解析流直链（带缓存，同 videoId 教师+PPT 共享一次解析）
@@ -521,7 +556,7 @@ export async function resolveDirectUrl(
   }
 
   // 被 pause/cancel 则中止（await 期间用户可能点了暂停/取消）
-  return t.state !== 'paused' && t.state !== 'cancelled'
+  return !isHalted()
 }
 
 /** 从 spec 数组移除指定 taskId 的项 */

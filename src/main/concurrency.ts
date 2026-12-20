@@ -37,6 +37,9 @@ export function setRendererEmitter(fn: (channel: string, data: unknown) => void)
 export function setRescheduleCallback(fn: () => void): void {
   reschedule = fn
 }
+export function triggerRescheduleAll(): void {
+  reschedule?.()
+}
 export function setIsQuittingGetter(fn: () => boolean): void {
   isQuittingGetter = fn
 }
@@ -137,6 +140,9 @@ const NETWORK_BACKOFF_MS = 30_000
 export function noteNetworkError(): void {
   networkErrorStreak++
   if (networkResumeTimer) { clearTimeout(networkResumeTimer); networkResumeTimer = undefined }
+  if (networkErrorStreak >= 3) {
+    ensureNetworkResumeTimer()
+  }
 }
 
 export function noteNetworkRecovery(): void {

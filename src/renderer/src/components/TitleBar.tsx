@@ -6,8 +6,9 @@ import { Segmented, type SegmentedOption } from './Segmented'
 import { formatBytes, TriCheckbox } from './DownloadUI'
 import { handleWindowAction } from './WindowConfirmModal'
 import { IconCloud, IconDownload, IconLibrary, IconSettings } from './Icons'
-import type { ActiveTab, UpdateCheckResult, UpdateProgress } from '@shared/types'
+import type { ActiveTab } from '@shared/types'
 import { buildMergedTodoItems, getUrgentTodoCount } from '../pages/schedule/todo-utils'
+import { aggregateTaskState } from '../download/progress'
 import { UnifiedSearchBar } from './CommandPaletteModal'
 
 /** 应用主题：直接设置 data-theme，瞬时切换（无过渡动画）。 */
@@ -61,13 +62,15 @@ function TransferStatusCapsule({
       let receivedBytes = 0
       for (const p of Object.values(s.progress)) {
         if (p.taskId.endsWith('_cloud') || p.taskId.includes('_scan_')) continue
-        if (p.state === 'downloading' || p.state === 'pending' || p.state === 'paused') {
+        const cloudId = s.cloudLinkedIds[p.taskId]
+        const agg = aggregateTaskState(p, cloudId ? s.progress[cloudId] : undefined)
+        if (agg.state === 'downloading' || agg.state === 'pending' || agg.state === 'paused') {
           active++
-          if (p.total > 0) {
-            totalBytes += p.total
-            receivedBytes += p.received
+          if (agg.total > 0) {
+            totalBytes += agg.total
+            receivedBytes += agg.received
           }
-        } else if (p.state === 'done' || p.state === 'skipped') {
+        } else if (agg.state === 'done' || agg.state === 'skipped') {
           done++
         }
       }
@@ -445,48 +448,94 @@ function WindowsCaptionButtons() {
   )
 }
 
-/** 新版本提醒徽章：启动时检查 GitHub releases/latest，有新版显示在标题旁。
- *  支持应用内自动更新：下载安装包 → 静默安装 → 退出当前进程释放文件锁 → 安装器启动新版本。
- *  状态机：idle（有新版待下载）→ downloading → ready（可安装）→ installUpdate 后 app.quit；
- *  任何阶段失败 → failed（重试 / 前往下载兜底）。
- *  autoDownloadUpdate 开启时 mount 自动下载，下载完停在 ready 等用户确认（不自动重启打断使用）。
- *  网络失败/无新版时静默不显示；主进程 1h 缓存节流避免重复请求。 */
+/** 新版本提醒徽章：启动检查 + 每 4 小时后台静默复查，状态收口到全局 Store 与设置页同步。
+ *  autoDownloadUpdate 开启时自动后台下载，就绪后弹一次系统通知并显示「重启更新」（不自动强关打断使用）。 */
+const UPDATE_POLL_INTERVAL_MS = 4 * 60 * 60 * 1000
+
 function UpdateBadge() {
-  const [info, setInfo] = useState<UpdateCheckResult | null>(null)
-  const [phase, setPhase] = useState<'idle' | 'downloading' | 'ready' | 'failed'>('idle')
-  const [progress, setProgress] = useState<UpdateProgress | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const {
+    info,
+    phase,
+    progress,
+    error,
+    autoDownloadUpdate,
+    setAutoDownloadUpdate,
+    setUpdateRuntime
+  } = useAppStore(
+    useShallow(s => ({
+      info: s.updateInfo,
+      phase: s.updatePhase,
+      progress: s.updateProgress,
+      error: s.updateError,
+      autoDownloadUpdate: s.autoDownloadUpdate,
+      setAutoDownloadUpdate: s.setAutoDownloadUpdate,
+      setUpdateRuntime: s.setUpdateRuntime
+    }))
+  )
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
-  const autoDownloadUpdate = useAppStore(s => s.autoDownloadUpdate)
-  const setAutoDownloadUpdate = useAppStore(s => s.setAutoDownloadUpdate)
+  const notifiedVersionRef = useRef<string | null>(null)
 
   const startDownload = (): void => {
-    setProgress(null)
-    setError(null)
-    setPhase('downloading')
-    void window.api.downloadUpdate()
+    setUpdateRuntime({
+      updateProgress: null,
+      updateError: null,
+      updatePhase: 'downloading'
+    })
+    void window.api.downloadUpdate().then(res => {
+      if (res && !res.ok && res.error) {
+        setUpdateRuntime({ updatePhase: 'failed', updateError: res.error })
+      }
+    }).catch(err => {
+      setUpdateRuntime({
+        updatePhase: 'failed',
+        updateError: err instanceof Error ? err.message : '下载启动失败'
+      })
+    })
   }
 
   useEffect(() => {
     let cancelled = false
-    void window.api.checkUpdate().then(r => {
-      if (cancelled) return
-      setInfo(r)
-      // 自动下载：开启且当前平台有匹配资产时，mount 即开始下载
-      if (r.hasUpdate && r.asset && autoDownloadUpdate) startDownload()
-    }).catch(() => undefined)
-    return () => { cancelled = true }
+    const runCheck = (force = false): void => {
+      void window.api.checkUpdate(force ? { force: true } : undefined).then(r => {
+        if (cancelled) return
+        const st = useAppStore.getState()
+        // 后台自动复查若暂时失败，保留已有有效新版提示，不冲掉已检测到的版本
+        if (r.error && st.updateInfo?.hasUpdate) return
+        setUpdateRuntime({ updateInfo: r })
+        if (r.hasUpdate && r.asset && st.autoDownloadUpdate && st.updatePhase === 'idle') {
+          startDownload()
+        }
+      }).catch(() => undefined)
+    }
+
+    runCheck(false)
+    const timer = window.setInterval(() => runCheck(true), UPDATE_POLL_INTERVAL_MS)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 订阅主进程下载事件驱动状态机
+  // 订阅主进程下载事件驱动共享状态机
   useEffect(() => {
-    const offP = window.api.onUpdateProgress(p => { setProgress(p); setPhase('downloading') })
-    const offR = window.api.onUpdateReady(() => { setPhase('ready'); setProgress(null) })
-    const offF = window.api.onUpdateFailed(e => { setPhase('failed'); setError(e.error) })
+    const offP = window.api.onUpdateProgress(p => {
+      setUpdateRuntime({ updateProgress: p, updatePhase: 'downloading' })
+    })
+    const offR = window.api.onUpdateReady(() => {
+      setUpdateRuntime({ updatePhase: 'ready', updateProgress: null, updateError: null })
+      const ver = useAppStore.getState().updateInfo?.latestVersion
+      if (ver && notifiedVersionRef.current !== ver) {
+        notifiedVersionRef.current = ver
+        void window.api.notify('新版本已就绪', `v${ver} 已下载完成，点击顶栏「重启更新」即可安装`).catch(() => undefined)
+      }
+    })
+    const offF = window.api.onUpdateFailed(e => {
+      setUpdateRuntime({ updatePhase: 'failed', updateError: e.error })
+    })
     return () => { offP(); offR(); offF() }
-  }, [])
+  }, [setUpdateRuntime])
 
   useClickOutside(ref, () => setOpen(false), { enabled: open })
 
@@ -496,7 +545,7 @@ function UpdateBadge() {
   const badgeText =
     phase === 'downloading'
       ? (progress?.percent ? `下载 ${Math.round(progress.percent)}%` : '下载中…')
-      : phase === 'ready' ? '已就绪'
+      : phase === 'ready' ? '重启更新'
         : phase === 'failed' ? '更新失败'
           : `新版 v${info.latestVersion}`
 
@@ -553,7 +602,7 @@ function UpdateBadge() {
             </div>
           )}
 
-          {/* idle：立即安装 + 自动下载开关 + 前往下载兜底 */}
+          {/* idle：下载更新 + 自动下载开关 + 前往下载兜底 */}
           {phase === 'idle' && (
             <>
               <button
@@ -562,7 +611,7 @@ function UpdateBadge() {
                 disabled={!hasAsset}
                 className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs font-semibold text-white shadow-glow-sm transition-all hover:bg-accent-light active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {hasAsset ? '立即安装' : '当前平台暂不支持自动更新'}
+                {hasAsset ? '下载更新' : '当前平台暂不支持自动更新'}
               </button>
               {hasAsset && (
                 <label className="mt-2 flex items-center gap-2 text-2xs text-text-3 cursor-pointer select-none">
@@ -576,7 +625,7 @@ function UpdateBadge() {
                     className="sr-only"
                   />
                   <TriCheckbox state={autoDownloadUpdate ? 'all' : 'none'} />
-                  <span>以后检测到新版自动下载</span>
+                  <span>以后检测到新版后台自动下载</span>
                 </label>
               )}
               <button
@@ -584,7 +633,7 @@ function UpdateBadge() {
                 onClick={() => { if (info.releaseUrl) void window.api.openExternal(info.releaseUrl) }}
                 className="mt-2 inline-flex h-7 w-full items-center justify-center gap-1.5 text-2xs text-text-4 transition-colors hover:text-text-2"
               >
-                浏览器打开 GitHub Releases
+                前往发布页手动下载
               </button>
             </>
           )}
@@ -593,21 +642,24 @@ function UpdateBadge() {
           {phase === 'downloading' && (
             <button
               type="button"
-              onClick={() => { void window.api.cancelUpdate(); setPhase('idle'); setProgress(null) }}
+              onClick={() => {
+                void window.api.cancelUpdate()
+                setUpdateRuntime({ updatePhase: 'idle', updateProgress: null })
+              }}
               className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3 text-xs font-medium text-text-2 transition-all hover:bg-surface-3"
             >
               取消下载
             </button>
           )}
 
-          {/* ready：立即安装并重启（主进程 spawn 安装器后 app.quit） */}
+          {/* ready：安装并重启（主进程 spawn 安装器后 app.quit） */}
           {phase === 'ready' && (
             <button
               type="button"
               onClick={() => { void window.api.installUpdate() }}
               className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs font-semibold text-white shadow-glow-sm transition-all hover:bg-accent-light active:scale-[0.98]"
             >
-              立即安装并重启
+              安装并重启
             </button>
           )}
 

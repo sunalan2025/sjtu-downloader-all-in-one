@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useRef } from 'react'
 import { useAppStore } from '../store/app'
+import type { DownloadBatchOwner } from '../store/slices/download-slice'
 import { useShallow } from 'zustand/shallow'
 import { restoreDownloadSnapshot, computeBatchStats, isRestoredBatchActive, clearRestoredBatchActive } from '../download/progress'
 import type { ActiveTab } from '@shared/types'
@@ -58,11 +59,13 @@ export function useDownloadCompletion(
   activeCount: number,
   skipWhenEmpty = false,
   doneCount?: number,
-  failedCount?: number
+  failedCount?: number,
+  owner?: Exclude<DownloadBatchOwner, null>
 ): void {
-  const { downloading, setDownloading } = useAppStore(
+  const { downloading, downloadBatchOwner, setDownloading } = useAppStore(
     useShallow(s => ({
       downloading: s.downloading,
+      downloadBatchOwner: s.downloadBatchOwner,
       setDownloading: s.setDownloading
     }))
   )
@@ -75,6 +78,8 @@ export function useDownloadCompletion(
 
   useEffect(() => {
     if (!downloading) return
+    // Keep-Alive 多页签隔离：仅由发起本次批次的页面负责收尾与通知，避免隐藏页签提前置位或重复弹窗
+    if (owner && downloadBatchOwner !== null && downloadBatchOwner !== owner) return
     if (skipWhenEmpty && selectedTaskIds.length === 0) return
     // [Bug Fix] 移除 selectedTaskIds.length === 0 的短路判断。
     // 用户可能先全选→开始下载→然后取消全选，此时 selectedTaskIds 为空
@@ -93,7 +98,7 @@ export function useDownloadCompletion(
         window.api.notify('下载完成', body).catch(() => undefined)
       }
     }
-  }, [downloading, selectedTaskIds, activeCount, setDownloading, skipWhenEmpty, doneCount, failedCount])
+  }, [downloading, downloadBatchOwner, owner, selectedTaskIds, activeCount, setDownloading, skipWhenEmpty, doneCount, failedCount])
 }
 
 // ─── useGlobalDownloadCompletion ───────────────────────────────
@@ -120,6 +125,10 @@ export function useGlobalDownloadCompletion(): void {
   useEffect(() => {
     if (!downloading || !isRestoredBatchActive()) return
     const store = useAppStore.getState()
+    if (store.downloadBatchOwner && store.downloadBatchOwner !== 'recovery') {
+      clearRestoredBatchActive()
+      return
+    }
     const ids = store.batchTaskIds
     if (ids.length === 0) {
       // 无批次集（如全部已被移除）→ 直接收尾

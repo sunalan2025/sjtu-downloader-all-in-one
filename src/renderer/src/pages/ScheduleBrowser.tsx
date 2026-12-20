@@ -8,7 +8,8 @@ import type {
   ScheduleWeek,
   IcsExportOptions,
   JiaowuCourseItem,
-  JiaowuScheduleResult
+  JiaowuScheduleResult,
+  JournalExportOptions
 } from '@shared/types'
 
 export * from './schedule/schedule-types'
@@ -30,6 +31,8 @@ import { ScheduleHeaderBar } from './schedule/components/ScheduleHeaderBar'
 import { WeekScheduleView } from './schedule/components/WeekScheduleView'
 import { SemesterScheduleView } from './schedule/components/SemesterScheduleView'
 import { TodoBoardView } from './schedule/components/TodoBoardView'
+import { QuickAddTodoFab } from './schedule/components/QuickAddTodoFab'
+import { getTodayLocalDateKey } from './schedule/calendar-utils'
 import { buildMergedTodoItems } from './schedule/todo-utils'
 import { useScheduleWeekGrid, useScheduleSemesterGrid } from './schedule/useScheduleGridData'
 
@@ -60,6 +63,12 @@ export function ScheduleBrowser() {
   const setScheduleEventsCache = useAppStore(s => s.setScheduleEventsCache)
   const manualTodos = useAppStore(s => s.manualTodos)
   const todoCompletedIds = useAppStore(s => s.todoCompletedIds)
+  const journalByDate = useAppStore(s => s.journalByDate)
+  const lastJournalCloudSyncAt = useAppStore(s => s.lastJournalCloudSyncAt)
+  const selectedScheduleDate = useAppStore(s => s.selectedScheduleDate)
+  const setSelectedScheduleDate = useAppStore(s => s.setSelectedScheduleDate)
+  const applyPlannerSnapshot = useAppStore(s => s.applyPlannerSnapshot)
+  const cloudDestRoot = useAppStore(s => s.cloudDestRoot)
   const pendingJumpTarget = useAppStore(s => s.pendingJumpTarget)
   const setPendingJumpTarget = useAppStore(s => s.setPendingJumpTarget)
   const activeTab = useAppStore(s => s.activeTab)
@@ -79,16 +88,15 @@ export function ScheduleBrowser() {
       if (pendingJumpTarget.scheduleOverviewTab) {
         setOverviewTab(pendingJumpTarget.scheduleOverviewTab)
       }
+      if (pendingJumpTarget.selectedDate) {
+        setSelectedScheduleDate(pendingJumpTarget.selectedDate)
+      }
       if (pendingJumpTarget.query) {
         setGlobalSearchQuery(pendingJumpTarget.query)
       }
       setPendingJumpTarget(null)
     }
-  }, [pendingJumpTarget, setViewMode, setGlobalSearchQuery, setPendingJumpTarget])
-
-  // Apple 日历图层开关：排课、讲座/活动、作业 DDL（已持久化）
-  const layerFilter = useAppStore(s => s.scheduleLayerFilter)
-  const setLayerFilter = useAppStore(s => s.setScheduleLayerFilter)
+  }, [pendingJumpTarget, setViewMode, setSelectedScheduleDate, setGlobalSearchQuery, setPendingJumpTarget])
 
   // 学期总览子标签：'courses' (按课程聚合) | 'activities' (讲座与活动) | 'assignments' (作业时间轴)
   const [overviewTab, setOverviewTab] = useState<'courses' | 'activities' | 'assignments'>('courses')
@@ -130,6 +138,8 @@ export function ScheduleBrowser() {
   const [includeActivities, setIncludeActivities] = useState(true)
   const [includeDdl, setIncludeDdl] = useState(true)
   const [includeExams, setIncludeExams] = useState(true)
+  const [includePersonalTodos, setIncludePersonalTodos] = useState(true)
+  const [includeJournalSummary, setIncludeJournalSummary] = useState(false)
   const [alarmMinutesBefore, setAlarmMinutesBefore] = useState(20)
   const [alarmDdlHoursBefore, setAlarmDdlHoursBefore] = useState(24)
   const [exporting, setExporting] = useState(false)
@@ -365,7 +375,7 @@ export function ScheduleBrowser() {
       baseMonday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - day, 0, 0, 0)
     }
 
-    const todayStr = new Date().toISOString().slice(0, 10)
+    const todayStr = getTodayLocalDateKey()
     const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
     const pad = (n: number) => String(n).padStart(2, '0')
 
@@ -383,22 +393,11 @@ export function ScheduleBrowser() {
     })
   }, [isCurrentMode, selectedWeekObj])
 
-  // 图层过滤后的当前活跃事件
-  const activeEvents = useMemo(() => {
-    return events.filter(e => {
-      if (e.type === 'course' && !layerFilter.course) return false
-      if (e.type === 'activity' && !layerFilter.activity) return false
-      if (e.type === 'assignment_ddl' && !layerFilter.ddl) return false
-      if (e.type === 'exam' && !layerFilter.exam) return false
-      return true
-    })
-  }, [events, layerFilter])
-
-  // 核心：基于交大 6 大标准时段 + CSS Grid 跨行贯通分配
+  // 默认全量展示（已移除图层过滤）
   const { dayClusters, dayTopEvents, hasAnyTopEvents, occupiedSlots, hasNoonEvents } =
     useScheduleWeekGrid(
       isCurrentMode,
-      activeEvents,
+      events,
       weekDays,
       currentJiaowuResult,
       selectedJiaowuWeek
@@ -674,7 +673,12 @@ export function ScheduleBrowser() {
 
   // 导出 ICS 日历
   const handleExport = async () => {
-    if (events.length === 0) {
+    const journalCount = Object.keys(journalByDate).length
+    if (
+      events.length === 0 &&
+      !(includePersonalTodos && manualTodos.length > 0) &&
+      !(includeJournalSummary && journalCount > 0)
+    ) {
       window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: '当前暂无可导出的日程', type: 'info' } }))
       return
     }
@@ -686,6 +690,10 @@ export function ScheduleBrowser() {
         includeActivities,
         includeDdl,
         includeExams,
+        includePersonalTodos,
+        includeJournalSummary,
+        personalTodos: includePersonalTodos ? manualTodos : undefined,
+        journals: includeJournalSummary ? journalByDate : undefined,
         alarmMinutesBefore,
         alarmDdlHoursBefore
       }
@@ -715,6 +723,56 @@ export function ScheduleBrowser() {
     }
   }
 
+  const handleExportJournals = async (opts: Omit<JournalExportOptions, 'scheduleEvents'>) => {
+    try {
+      const res = await window.api.planner.exportJournals({
+        ...opts,
+        scheduleEvents: events
+      })
+      if (res.cancelled) return
+      if (!res.ok || !res.path) {
+        throw new Error(res.error || '导出学习手账失败')
+      }
+      setExportedPath(res.path)
+      setExportCount(res.count || 0)
+      window.dispatchEvent(
+        new CustomEvent('app:toast', {
+          detail: {
+            message: `已导出学习手账（${res.count || 0} 篇日记）`,
+            type: 'success'
+          }
+        })
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '导出学习手账失败'
+      window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: msg, type: 'error' } }))
+    }
+  }
+
+  const handleSyncPlannerCloud = async () => {
+    try {
+      const res = await window.api.planner.syncCloud({
+        cloudDestRoot,
+        scheduleEvents: events
+      })
+      if (!res.ok) {
+        throw new Error(res.error || '同步至交大云盘失败')
+      }
+      if (res.snapshot) applyPlannerSnapshot(res.snapshot)
+      window.dispatchEvent(
+        new CustomEvent('app:toast', {
+          detail: {
+            message: `已同步至交大云盘 ${res.remotePath || ''}（更新 ${res.uploadedFiles} 份文件）`,
+            type: 'success'
+          }
+        })
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '同步至交大云盘失败'
+      window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: msg, type: 'error' } }))
+    }
+  }
+
   const ddlSubmittedCount = useMemo(() => {
     return ddlEvents.filter(
       d => d.submissionStatus === 'submitted' || d.submissionStatus === 'graded'
@@ -731,12 +789,6 @@ export function ScheduleBrowser() {
         onViewModeChange={setViewMode}
         pendingTodoCount={pendingTodoCount}
         isCurrentMode={isCurrentMode}
-        layerFilter={layerFilter}
-        onToggleLayer={key => setLayerFilter(f => ({ ...f, [key]: !f[key] }))}
-        courseEventsCount={courseEvents.length}
-        activityEventsCount={activityEvents.length}
-        ddlEventsCount={ddlEvents.length}
-        examEventsCount={examEvents.length}
         studentName={currentJiaowuResult?.studentName}
         studentId={currentJiaowuResult?.studentId}
         onOpenExportModal={() => setShowExportModal(true)}
@@ -822,10 +874,17 @@ export function ScheduleBrowser() {
             searchQuery={searchQuery}
           />
         ) : viewMode === 'todo' ? (
-          <TodoBoardView events={events} searchQuery={searchQuery} />
+          <TodoBoardView
+            events={events}
+            weeks={weeks}
+            searchQuery={searchQuery}
+            handleOpenCourseModal={handleOpenCourseModal}
+            onOpenExportModal={() => setShowExportModal(true)}
+          />
         ) : (
           <SemesterScheduleView
             isCurrentMode={isCurrentMode}
+            semesterTitle={semesterTitle}
             uniqueCourseNames={uniqueCourseNames}
             courseEventsCount={courseEvents.length}
             activityEventsCount={activityEvents.length}
@@ -857,6 +916,9 @@ export function ScheduleBrowser() {
         )}
       </div>
 
+      {/* ─── 右下角快捷添加日程浮钮（位于 AI 伴侣图标正上方） ─── */}
+      <QuickAddTodoFab />
+
       {/* ─── 导出日历配置弹窗 ─── */}
       <ScheduleExportModal
         isOpen={showExportModal}
@@ -869,10 +931,16 @@ export function ScheduleBrowser() {
         setIncludeDdl={setIncludeDdl}
         includeExams={includeExams}
         setIncludeExams={setIncludeExams}
+        includePersonalTodos={includePersonalTodos}
+        setIncludePersonalTodos={setIncludePersonalTodos}
+        includeJournalSummary={includeJournalSummary}
+        setIncludeJournalSummary={setIncludeJournalSummary}
         courseEventsCount={courseEvents.length}
         activityEventsCount={activityEvents.length}
         ddlEventsCount={ddlEvents.length}
         examEventsCount={examEvents.length}
+        personalTodosCount={manualTodos.length}
+        journalCount={Object.keys(journalByDate).length}
         alarmMinutesBefore={alarmMinutesBefore}
         setAlarmMinutesBefore={setAlarmMinutesBefore}
         alarmDdlHoursBefore={alarmDdlHoursBefore}
@@ -881,6 +949,10 @@ export function ScheduleBrowser() {
         exportCount={exportCount}
         exporting={exporting}
         onExport={() => void handleExport()}
+        activeDateKey={selectedScheduleDate || getTodayLocalDateKey()}
+        lastCloudSyncAt={lastJournalCloudSyncAt}
+        onExportJournals={handleExportJournals}
+        onSyncPlannerCloud={handleSyncPlannerCloud}
       />
 
       {/* ─── 课程全学期课表详情弹窗 ─── */}

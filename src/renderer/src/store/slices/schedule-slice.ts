@@ -1,5 +1,13 @@
 import type { StateCreator } from 'zustand'
-import type { ScheduleEvent, ScheduleViewMode, TodoItem } from '@shared/types'
+import type {
+  DailyJournalEntry,
+  JournalMood,
+  PersonalPlannerSnapshot,
+  ScheduleEvent,
+  ScheduleViewMode,
+  TodoItem
+} from '@shared/types'
+import { hasJournalContent, isValidDateKey, normalizeJournalTags } from '@shared/planner-utils'
 import type { AppState } from '../app'
 
 export interface ScheduleSlice {
@@ -8,8 +16,12 @@ export interface ScheduleSlice {
   scheduleLayerFilter: { course: boolean; activity: boolean; ddl: boolean; exam: boolean }
   scheduleExpandNoonSlot: boolean
   scheduleEventsCache: ScheduleEvent[]
+  selectedScheduleDate: string | null
   todoCompletedIds: Record<string, boolean>
   manualTodos: TodoItem[]
+  journalByDate: Record<string, DailyJournalEntry>
+  lastJournalCloudSyncAt?: number
+  plannerHydrated: boolean
   ddlReminderEnabled: boolean
   ddlReminderHoursBefore: number
   notifiedTodoKeys: Record<string, number>
@@ -27,6 +39,21 @@ export interface ScheduleSlice {
   ) => void
   setScheduleExpandNoonSlot: (expand: boolean) => void
   setScheduleEventsCache: (events: ScheduleEvent[]) => void
+  setSelectedScheduleDate: (dateKey: string | null) => void
+  applyPlannerSnapshot: (snapshot: PersonalPlannerSnapshot) => void
+  upsertJournalEntry: (input: {
+    dateKey: string
+    content: string
+    mood?: JournalMood | null
+    tags?: string[]
+  }) => void
+  appendJournalSnippet: (input: {
+    dateKey: string
+    snippet: string
+    mood?: JournalMood
+    tags?: string[]
+  }) => void
+  deleteJournalEntry: (dateKey: string) => void
   toggleTodoCompleted: (id: string, completed?: boolean) => void
   addManualTodo: (title: string, dueAt?: string, courseName?: string) => void
   removeManualTodo: (id: string) => void
@@ -35,14 +62,22 @@ export interface ScheduleSlice {
   markTodosNotified: (keys: string[]) => void
 }
 
-export const createScheduleSlice: StateCreator<AppState, [], [], ScheduleSlice> = set => ({
+function getPlannerBridge() {
+  return typeof window !== 'undefined' ? window.api?.planner : undefined
+}
+
+export const createScheduleSlice: StateCreator<AppState, [], [], ScheduleSlice> = (set, get) => ({
   scheduleSelectedSemesterKey: 'current',
   scheduleViewMode: 'week',
   scheduleLayerFilter: { course: true, activity: true, ddl: true, exam: true },
   scheduleExpandNoonSlot: false,
   scheduleEventsCache: [],
+  selectedScheduleDate: null,
   todoCompletedIds: {},
   manualTodos: [],
+  journalByDate: {},
+  lastJournalCloudSyncAt: undefined,
+  plannerHydrated: false,
   ddlReminderEnabled: true,
   ddlReminderHoursBefore: 24,
   notifiedTodoKeys: {},
@@ -64,7 +99,67 @@ export const createScheduleSlice: StateCreator<AppState, [], [], ScheduleSlice> 
     })),
   setScheduleExpandNoonSlot: scheduleExpandNoonSlot => set({ scheduleExpandNoonSlot }),
   setScheduleEventsCache: scheduleEventsCache => set({ scheduleEventsCache }),
-  toggleTodoCompleted: (id, completed) =>
+  setSelectedScheduleDate: selectedScheduleDate => set({ selectedScheduleDate }),
+  applyPlannerSnapshot: snapshot =>
+    set({
+      manualTodos: snapshot.manualTodos || [],
+      todoCompletedIds: snapshot.todoCompletedIds || {},
+      journalByDate: snapshot.journals || {},
+      lastJournalCloudSyncAt: snapshot.lastCloudSyncAt,
+      plannerHydrated: true
+    }),
+  upsertJournalEntry: input => {
+    if (!isValidDateKey(input.dateKey)) return
+    set(state => {
+      const existing = state.journalByDate[input.dateKey]
+      const now = Date.now()
+      const nextMood = input.mood === null ? undefined : (input.mood ?? existing?.mood)
+      const nextTags = Array.isArray(input.tags) ? normalizeJournalTags(input.tags) : existing?.tags ?? []
+      const candidate: DailyJournalEntry = {
+        dateKey: input.dateKey,
+        content: String(input.content || ''),
+        ...(nextMood ? { mood: nextMood } : {}),
+        tags: nextTags,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now
+      }
+      const nextMap = { ...state.journalByDate }
+      if (hasJournalContent(candidate)) nextMap[input.dateKey] = candidate
+      else delete nextMap[input.dateKey]
+      return { journalByDate: nextMap }
+    })
+    void getPlannerBridge()
+      ?.upsertJournal(input)
+      .catch(() => undefined)
+  },
+  appendJournalSnippet: input => {
+    if (!isValidDateKey(input.dateKey)) return
+    const snippet = String(input.snippet || '').trim()
+    if (!snippet) return
+    const existing = get().journalByDate[input.dateKey]
+    const mergedContent = existing?.content?.trim()
+      ? `${existing.content.trimEnd()}\n\n${snippet}`
+      : snippet
+    const mergedTags = normalizeJournalTags([...(existing?.tags ?? []), ...(input.tags ?? [])])
+    get().upsertJournalEntry({
+      dateKey: input.dateKey,
+      content: mergedContent,
+      mood: input.mood ?? existing?.mood,
+      tags: mergedTags
+    })
+  },
+  deleteJournalEntry: dateKey => {
+    set(state => {
+      if (!state.journalByDate[dateKey]) return {}
+      const next = { ...state.journalByDate }
+      delete next[dateKey]
+      return { journalByDate: next }
+    })
+    void getPlannerBridge()
+      ?.deleteJournal(dateKey)
+      .catch(() => undefined)
+  },
+  toggleTodoCompleted: (id, completed) => {
     set(state => {
       const manualIdx = state.manualTodos.findIndex(t => t.id === id)
       if (manualIdx >= 0) {
@@ -73,7 +168,8 @@ export const createScheduleSlice: StateCreator<AppState, [], [], ScheduleSlice> 
             ? {
                 ...t,
                 completed: completed ?? !t.completed,
-                completedAt: (completed ?? !t.completed) ? Date.now() : undefined
+                completedAt: (completed ?? !t.completed) ? Date.now() : undefined,
+                updatedAt: Date.now()
               }
             : t
         )
@@ -84,26 +180,45 @@ export const createScheduleSlice: StateCreator<AppState, [], [], ScheduleSlice> 
       if (nextVal) nextMap[id] = true
       else delete nextMap[id]
       return { todoCompletedIds: nextMap }
-    }),
-  addManualTodo: (title, dueAt, courseName) =>
+    })
+    void getPlannerBridge()
+      ?.toggleTodo(id, completed)
+      .catch(() => undefined)
+  },
+  addManualTodo: (title, dueAt, courseName) => {
+    const trimmed = title.trim()
+    if (!trimmed) return
     set(state => {
-      const trimmed = title.trim()
-      if (!trimmed) return {}
+      const now = Date.now()
       const item: TodoItem = {
-        id: `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        id: `manual_${now}_${Math.random().toString(36).slice(2, 7)}`,
         title: trimmed,
         courseName: courseName?.trim() || undefined,
         dueAt: dueAt?.trim() || undefined,
         source: 'manual',
         completed: false,
-        createdAt: Date.now()
+        createdAt: now,
+        updatedAt: now
       }
-      return { manualTodos: [item, ...state.manualTodos].slice(0, 200) }
-    }),
-  removeManualTodo: id =>
+      return { manualTodos: [item, ...state.manualTodos].slice(0, 300) }
+    })
+    void getPlannerBridge()
+      ?.addTodo({ title: trimmed, dueAt, courseName })
+      .then(res => {
+        if (res?.ok && res.snapshot) {
+          get().applyPlannerSnapshot(res.snapshot)
+        }
+      })
+      .catch(() => undefined)
+  },
+  removeManualTodo: id => {
     set(state => ({
       manualTodos: state.manualTodos.filter(t => t.id !== id)
-    })),
+    }))
+    void getPlannerBridge()
+      ?.removeTodo(id)
+      .catch(() => undefined)
+  },
   setDdlReminderEnabled: ddlReminderEnabled => set({ ddlReminderEnabled }),
   setDdlReminderHoursBefore: ddlReminderHoursBefore =>
     set({ ddlReminderHoursBefore: Math.max(1, Math.min(168, ddlReminderHoursBefore)) }),
