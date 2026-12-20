@@ -2,7 +2,7 @@
 
 SJTU Downloader for Android 将课程资源与校园日程放在手机和平板上，提供 Material You 明暗主题、系统取色和随屏幕调整的导航。
 
-[下载 Android 1.0.2 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.2/SJTU-Downloader-Android-v1.0.2.apk) · [正式版说明](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.2)
+[下载 Android 1.0.3 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.3/SJTU-Downloader-Android-v1.0.3.apk) · [正式版说明](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.3)
 
 ## 主要功能
 
@@ -37,7 +37,7 @@ SJTU Downloader for Android 将课程资源与校园日程放在手机和平板�
 
 ## 更新与源码
 
-Android 与桌面端使用独立安装包与版本号。从 Android 1.0.1 起支持在“下载 → 偏好设置 → 应用更新”内检查官方发布、下载安装包并自动核对 SHA-256 校验和后覆盖升级；首次应用内安装需按系统提示允许安装未知应用。Android 1.0.2 可直接覆盖安装 1.0.0、1.0.1 及同签名旧版，保留登录、个人日程及偏好设置，不要先卸载旧版。
+Android 与桌面端使用独立安装包与版本号。从 Android 1.0.1 起支持在“下载 → 偏好设置 → 应用更新”内检查官方发布、下载安装包并自动核对 SHA-256 校验和后覆盖升级；首次应用内安装需按系统提示允许安装未知应用。Android 1.0.3 可直接覆盖安装 1.0.0 至 1.0.2 及同签名旧版，保留登录、个人日程及偏好设置，不要先卸载旧版。
 
 现有直装版本沿用历史公开的固定签名，以保持升级兼容；它不属于私密生产签名。请从本仓库正式 Release 获取 APK，并核对同一发布的 `SHA256SUMS.txt`。
 
