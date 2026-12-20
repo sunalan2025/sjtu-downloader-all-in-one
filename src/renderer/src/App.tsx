@@ -175,6 +175,12 @@ export default function App() {
     }
   }, [copilotOpen])
 
+  useEffect(() => {
+    const onOpenCopilot = (): void => setCopilotOpen(true)
+    window.addEventListener('app:open-copilot', onOpenCopilot)
+    return () => window.removeEventListener('app:open-copilot', onOpenCopilot)
+  }, [])
+
   const prevFeedbackModalRef = useRef(false)
   useEffect(() => {
     if (prevFeedbackModalRef.current !== feedbackModalOpen) {

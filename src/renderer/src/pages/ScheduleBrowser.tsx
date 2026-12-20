@@ -31,9 +31,11 @@ import { ScheduleHeaderBar } from './schedule/components/ScheduleHeaderBar'
 import { WeekScheduleView } from './schedule/components/WeekScheduleView'
 import { SemesterScheduleView } from './schedule/components/SemesterScheduleView'
 import { TodoBoardView } from './schedule/components/TodoBoardView'
+import { JournalBoardView } from './schedule/components/JournalBoardView'
 import { QuickAddTodoFab } from './schedule/components/QuickAddTodoFab'
+import { hasJournalContent } from '@shared/planner-utils'
 import { getTodayLocalDateKey } from './schedule/calendar-utils'
-import { buildMergedTodoItems } from './schedule/todo-utils'
+import { buildMergedTodoItems, getUrgentTodoCount } from './schedule/todo-utils'
 import { useScheduleWeekGrid, useScheduleSemesterGrid } from './schedule/useScheduleGridData'
 
 export function ScheduleBrowser() {
@@ -45,6 +47,7 @@ export function ScheduleBrowser() {
   const [selectedWeekKey, setSelectedWeekKey] = useState<string>('')
   const [semesterTitle, setSemesterTitle] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
+  const [scheduleRefreshNonce, setScheduleRefreshNonce] = useState(0)
   const handleRelogin = useRelogin()
 
   // 学期选择器状态：'current' 为实时交我办+Canvas，其余如 '2026_3' 为教务系统历年课表（已持久化）
@@ -76,8 +79,13 @@ export function ScheduleBrowser() {
   const setGlobalSearchQuery = useAppStore(s => s.setGlobalSearchQuery)
 
   const pendingTodoCount = useMemo(
-    () => buildMergedTodoItems(events, manualTodos, todoCompletedIds).filter(i => !i.completed).length,
+    () => getUrgentTodoCount(buildMergedTodoItems(events, manualTodos, todoCompletedIds), 48),
     [events, manualTodos, todoCompletedIds]
+  )
+
+  const journalCount = useMemo(
+    () => Object.values(journalByDate).filter(e => hasJournalContent(e)).length,
+    [journalByDate]
   )
 
   useEffect(() => {
@@ -106,9 +114,6 @@ export function ScheduleBrowser() {
   const [expandSemesterNoonSlot, setExpandSemesterNoonSlot] = useState<boolean>(false)
   const searchQuery = activeTab === 'schedule' ? globalSearchQuery : ''
   const [expandedCourseNames, setExpandedCourseNames] = useState<Set<string>>(new Set())
-
-  // 未标注日期作业（无 due_at 也无 lock_at）指示胶囊与浮窗
-  const [showUndatedPopover, setShowUndatedPopover] = useState(false)
 
   // Apple 风格悬浮卡片 (Hover Popover)
   const [hoveredCourseItem, setHoveredCourseItem] = useState<{
@@ -149,8 +154,12 @@ export function ScheduleBrowser() {
 
   // 加载当前学期（交我办 + Canvas）
   const loadSchedule = useCallback(async (isRefresh = false) => {
-    if (isRefresh) setRefreshing(true)
-    else setLoading(true)
+    if (isRefresh) {
+      setRefreshing(true)
+      setScheduleRefreshNonce(n => n + 1)
+    } else {
+      setLoading(true)
+    }
     setError(null)
     try {
       const res = await window.api.schedule.fetchEvents()
@@ -322,11 +331,6 @@ export function ScheduleBrowser() {
   const activityEvents = useMemo(() => events.filter(e => e.type === 'activity'), [events])
   const ddlEvents = useMemo(() => events.filter(e => e.type === 'assignment_ddl'), [events])
   const examEvents = useMemo(() => events.filter(e => e.type === 'exam'), [events])
-  // 筛选既无 due_at 也无 lock_at 的活跃作业（无截止时限容灾）
-  const undatedAssignments = useMemo(() => {
-    if (!isCurrentMode) return []
-    return ddlEvents.filter(e => !e.startTime)
-  }, [isCurrentMode, ddlEvents])
 
   const uniqueCourseNames = useMemo(() => {
     const set = new Set<string>()
@@ -788,6 +792,7 @@ export function ScheduleBrowser() {
         viewMode={viewMode}
         onViewModeChange={setViewMode}
         pendingTodoCount={pendingTodoCount}
+        journalCount={journalCount}
         isCurrentMode={isCurrentMode}
         studentName={currentJiaowuResult?.studentName}
         studentId={currentJiaowuResult?.studentId}
@@ -804,8 +809,14 @@ export function ScheduleBrowser() {
         jiaowuLoading={jiaowuLoading}
       />
 
-      {/* ─── 主体区 ─── */}
-      <div className="ui-content space-y-4">
+      {/* ─── 主体区（日记视图采用全铺无外框两栏布局） ─── */}
+      <div
+        className={
+          viewMode === 'journal' && !loading && !jiaowuLoading && !error
+            ? 'min-h-0 min-w-0 flex-1 overflow-hidden flex flex-col'
+            : 'ui-content space-y-4'
+        }
+      >
         {loading || jiaowuLoading ? (
           <div className="flex h-72 flex-col items-center justify-center gap-3 text-text-3">
             <Spinner className="h-8 w-8 text-accent" />
@@ -857,9 +868,6 @@ export function ScheduleBrowser() {
             currentJiaowuResult={currentJiaowuResult}
             selectedJiaowuWeek={selectedJiaowuWeek}
             setSelectedJiaowuWeek={setSelectedJiaowuWeek}
-            undatedAssignments={undatedAssignments}
-            showUndatedPopover={showUndatedPopover}
-            setShowUndatedPopover={setShowUndatedPopover}
             weekDays={weekDays}
             dayTopEvents={dayTopEvents}
             hasAnyTopEvents={hasAnyTopEvents}
@@ -878,8 +886,22 @@ export function ScheduleBrowser() {
             events={events}
             weeks={weeks}
             searchQuery={searchQuery}
+            refreshNonce={scheduleRefreshNonce}
             handleOpenCourseModal={handleOpenCourseModal}
-            onOpenExportModal={() => setShowExportModal(true)}
+          />
+        ) : viewMode === 'journal' ? (
+          <JournalBoardView
+            events={events}
+            searchQuery={searchQuery}
+            onOpenCourseModal={handleOpenCourseModal}
+            onExportDayMarkdown={dateKey =>
+              handleExportJournals({
+                format: 'md',
+                scope: 'day',
+                dateKey,
+                includeCoursesAndTodos: true
+              })
+            }
           />
         ) : (
           <SemesterScheduleView
@@ -916,8 +938,8 @@ export function ScheduleBrowser() {
         )}
       </div>
 
-      {/* ─── 右下角快捷添加日程浮钮（位于 AI 伴侣图标正上方） ─── */}
-      <QuickAddTodoFab />
+      {/* ─── 右下角快捷添加日程浮钮（仅在课程与待办视图显示，避免与日记页直写入口争宠） ─── */}
+      {viewMode !== 'journal' && <QuickAddTodoFab />}
 
       {/* ─── 导出日历配置弹窗 ─── */}
       <ScheduleExportModal

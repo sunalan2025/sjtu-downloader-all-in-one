@@ -23,6 +23,34 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_CHANGELOG: ReleaseNoteEntry[] = [
   {
+    version: '2.5.8',
+    headline: '独立学习日记板块、日程极简去框与 AI 助手全模块协同',
+    summary: '将每日日记设为日程中的独立标签页并简化整体边框，修复年日历跨学期同步卡顿与月历行高空白问题，同时开放更多应用内 AI 助手操作与问题反馈预填功能。',
+    features: [
+      {
+        title: '独立「日记」板块与无外框简洁日程',
+        whereToUse: '日程 → 日记 / 日历与待办 / 周视图 / 学期视图',
+        description:
+          '将日记拆分至独立标签页，左侧提供迷你月历与筛选，右侧支持直接点击正文编辑与 / 快捷输入；周视图、学期视图与日历待办整体去除外层圆角框线，月日历高度会按当月实际周数自然贴合。',
+        target: { tab: 'schedule', scheduleViewMode: 'journal' }
+      },
+      {
+        title: '修复年日历同步卡顿与统一角标计数',
+        whereToUse: '日程 → 日历与待办',
+        description:
+          '修复未认证部分往期学期时年日历重复触发请求导致的卡顿，改为只在刷新或重新登录后补全；清理无截止日期展示，使顶栏与子页待办角标计数一致。',
+        target: { tab: 'schedule', scheduleViewMode: 'todo' }
+      },
+      {
+        title: 'AI 助手全模块操作与问题反馈自动起草',
+        whereToUse: '主页右下角 AI 助手 / 反馈与建议',
+        description:
+          'AI 助手现可直接在对话中协助查询教务课表与作业详情、管理交大云盘与本地下载目录（删除一律移入回收站并带有红色高危确认卡）、管理资料库订阅、导出日历或手账以及调节常见偏好设置，并支持将问题描述整理为预填反馈表单。',
+        target: { tab: 'settings', settingsNav: 'about' }
+      }
+    ]
+  },
+  {
     version: '2.5.7',
     headline: '日历与待办重构、每日日记手账及跨模块协同升级',
     summary: '将原学期总览与待办清单合二为一，推出等宽高月/年日历视图、内置每日日记、学习手账导出与云盘同步，并全面修复 AI 助手与全站全局搜索能力。',

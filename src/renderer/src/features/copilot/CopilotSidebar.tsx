@@ -40,6 +40,16 @@ export function useCopilotContextSync(enabled: boolean): void {
     cloudDestRoot,
     localDestRoot,
     downloadMode,
+    theme,
+    concurrency,
+    maxDownloadSpeedKBps,
+    ddlReminderEnabled,
+    ddlReminderHoursBefore,
+    aiProviderPreset,
+    aiModel,
+    pptSaveImages,
+    autoDownloadUpdate,
+    fileConflictStrategy,
     canvasCourses,
     courses,
     cnmoocCourses,
@@ -56,6 +66,16 @@ export function useCopilotContextSync(enabled: boolean): void {
       cloudDestRoot: s.cloudDestRoot,
       localDestRoot: s.localDestRoot,
       downloadMode: s.downloadMode,
+      theme: s.theme,
+      concurrency: s.concurrency,
+      maxDownloadSpeedKBps: s.maxDownloadSpeedKBps,
+      ddlReminderEnabled: s.ddlReminderEnabled,
+      ddlReminderHoursBefore: s.ddlReminderHoursBefore,
+      aiProviderPreset: s.aiProviderPreset,
+      aiModel: s.aiModel,
+      pptSaveImages: s.pptSaveImages,
+      autoDownloadUpdate: s.autoDownloadUpdate,
+      fileConflictStrategy: s.fileConflictStrategy,
       canvasCourses: s.canvasCourses,
       courses: s.courses,
       cnmoocCourses: s.cnmoocCourses,
@@ -81,6 +101,16 @@ export function useCopilotContextSync(enabled: boolean): void {
           cloudDestRoot,
           localDestRoot,
           downloadMode,
+          theme,
+          concurrency,
+          maxDownloadSpeedKBps,
+          ddlReminderEnabled,
+          ddlReminderHoursBefore,
+          aiProviderPreset,
+          aiModel,
+          pptSaveImages,
+          autoDownloadUpdate,
+          fileConflictStrategy,
           canvasCourses: canvasCourses.map(c => ({
             id: c.courseId,
             name: c.name,
@@ -132,20 +162,30 @@ export function useCopilotContextSync(enabled: boolean): void {
     return () => window.clearTimeout(timer)
   }, [
     activeTab,
+    aiModel,
+    aiProviderPreset,
     auth,
+    autoDownloadUpdate,
     canvasCourses,
     cloudDestRoot,
     cloudSpaceInfo,
     cloudUserToken,
     cnmoocCourses,
+    concurrency,
     courses,
+    ddlReminderEnabled,
+    ddlReminderHoursBefore,
     downloadHistory,
     downloadMode,
     enabled,
+    fileConflictStrategy,
     journalByDate,
     localDestRoot,
     manualTodos,
-    scheduleEventsCache
+    maxDownloadSpeedKBps,
+    pptSaveImages,
+    scheduleEventsCache,
+    theme
   ])
 }
 
@@ -223,6 +263,19 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
+  useEffect(() => {
+    const onOpenCopilot = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ draft?: string }>).detail
+      setViewMode('chat')
+      if (detail?.draft) {
+        setChatInput(detail.draft)
+      }
+      window.setTimeout(() => chatInputRef.current?.focus(), 60)
+    }
+    window.addEventListener('app:open-copilot', onOpenCopilot)
+    return () => window.removeEventListener('app:open-copilot', onOpenCopilot)
+  }, [])
+
   const refreshSessions = useCallback(async (): Promise<AiCopilotSessionMeta[]> => {
     if (!window.api?.ai?.copilotListSessions) return []
     try {
@@ -286,6 +339,35 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
         }
         setActiveTab(ev.jumpTarget.tab)
         setPendingJumpTarget(ev.jumpTarget)
+      } else if (ev.type === 'feedback_prefill' && ev.feedbackPrefill) {
+        useAppStore.getState().openFeedbackModal(ev.feedbackPrefill)
+      } else if (ev.type === 'preferences_updated' && ev.preferencesPatch) {
+        const p = ev.preferencesPatch
+        const st = useAppStore.getState()
+        if (p.theme) st.setTheme(p.theme)
+        if (p.localDestRoot !== undefined) st.setLocalDestRoot(p.localDestRoot)
+        if (p.cloudDestRoot !== undefined) st.setCloudDestRoot(p.cloudDestRoot)
+        if (p.downloadMode) st.setDownloadMode(p.downloadMode)
+        if (typeof p.concurrency === 'number') st.setConcurrency(p.concurrency)
+        if (typeof p.maxDownloadSpeedKBps === 'number') st.setMaxDownloadSpeedKBps(p.maxDownloadSpeedKBps)
+        if (typeof p.ddlReminderEnabled === 'boolean') st.setDdlReminderEnabled(p.ddlReminderEnabled)
+        if (typeof p.ddlReminderHoursBefore === 'number') st.setDdlReminderHoursBefore(p.ddlReminderHoursBefore)
+        if (p.aiModel) st.setAiConfig({ aiModel: p.aiModel })
+        if (typeof p.pptSaveImages === 'boolean') st.setPptSaveImages(p.pptSaveImages)
+        if (typeof p.autoDownloadUpdate === 'boolean') st.setAutoDownloadUpdate(p.autoDownloadUpdate)
+        if (p.fileConflictStrategy) st.setFileConflictStrategy(p.fileConflictStrategy)
+      } else if (ev.type === 'refresh_triggered' && ev.refreshTarget) {
+        if (ev.refreshTarget === 'schedule') {
+          void window.api?.schedule
+            ?.fetchEvents?.()
+            .then(res => {
+              if (res?.ok && Array.isArray(res.events)) {
+                useAppStore.getState().setScheduleEventsCache(res.events)
+              }
+            })
+            .catch(() => undefined)
+        }
+        window.dispatchEvent(new CustomEvent('app:copilot-refresh', { detail: { target: ev.refreshTarget } }))
       } else if (ev.type === 'approval_required' && ev.approval) {
         const incoming = ev.approval
         setPendingApprovals(prev => [...prev.filter(a => a.approvalId !== incoming.approvalId), incoming])
@@ -1041,10 +1123,20 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                           {msg.approvals.map(ap => (
                             <div
                               key={ap.approvalId}
-                              className="rounded-xl border border-bd bg-surface-2/70 px-3 py-2 text-2xs text-text-2"
+                              className={`rounded-xl border px-3 py-2 text-2xs text-text-2 ${
+                                ap.danger
+                                  ? 'border-rose-500/35 bg-rose-500/5'
+                                  : 'border-bd bg-surface-2/70'
+                              }`}
                             >
                               <div className="flex items-center justify-between gap-2">
-                                <span className="font-medium text-text-1 whitespace-normal break-words">{ap.title}</span>
+                                <span
+                                  className={`font-medium whitespace-normal break-words ${
+                                    ap.danger ? 'text-rose-500' : 'text-text-1'
+                                  }`}
+                                >
+                                  {ap.title}
+                                </span>
                                 <div className="flex items-center gap-2 shrink-0">
                                   {ap.status === 'approved' &&
                                     ap.queuedTaskIds &&
@@ -1225,13 +1317,19 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                   <div className="flex max-h-[52vh] flex-col overflow-hidden rounded-2xl border border-bd-strong bg-surface-1 shadow-xl animate-fadeIn">
                     <div className="flex items-center justify-between gap-2 border-b border-bd bg-surface-2 px-3.5 py-2 shrink-0">
                       <span className="inline-flex items-center gap-1.5 text-2xs font-semibold text-text-1">
-                        <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            activePendingApprovals.some(a => a.danger) ? 'bg-rose-500 animate-pulse' : 'bg-accent'
+                          }`}
+                        />
                         <span>
                           {activePendingQuestions.length > 0 && activePendingApprovals.length > 0
                             ? `待你确认（${activePendingQuestions.length + activePendingApprovals.length} 项）`
                             : activePendingQuestions.length > 0
                               ? '需要你确认选择'
-                              : '待确认操作'}
+                              : activePendingApprovals.some(a => a.danger)
+                                ? '高危操作待确认'
+                                : '待你确认（常规操作）'}
                         </span>
                       </span>
                       <button
@@ -1325,11 +1423,26 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                         <div
                           key={ap.approvalId}
                           role="group"
-                          aria-label="待确认操作"
-                          className="space-y-2 border-t border-bd pt-2.5 first:border-t-0 first:pt-0"
+                          aria-label={ap.danger ? '高危操作待确认' : '待确认操作'}
+                          className={`space-y-2 pt-2.5 first:pt-0 ${
+                            ap.danger
+                              ? 'rounded-xl border border-rose-500/40 bg-rose-500/5 p-3'
+                              : 'border-t border-bd first:border-t-0'
+                          }`}
                         >
-                          <div className="font-semibold text-text-1 whitespace-normal break-words leading-relaxed">
-                            {ap.title}
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {ap.danger && (
+                              <span className="inline-flex items-center rounded-md border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-500">
+                                高危风险
+                              </span>
+                            )}
+                            <span
+                              className={`font-semibold whitespace-normal break-words leading-relaxed ${
+                                ap.danger ? 'text-rose-500' : 'text-text-1'
+                              }`}
+                            >
+                              {ap.title}
+                            </span>
                           </div>
                           {ap.summary && (
                             <div className="text-2xs text-text-2 whitespace-normal break-words leading-relaxed">
@@ -1373,7 +1486,11 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
                             <button
                               type="button"
                               onClick={() => void handleResolveApproval(ap.approvalId, true)}
-                              className="rounded-lg bg-accent px-3 py-1 text-2xs font-semibold text-white hover:bg-accent-light cursor-pointer"
+                              className={`rounded-lg px-3 py-1 text-2xs font-semibold text-white cursor-pointer ${
+                                ap.danger
+                                  ? 'bg-rose-600 hover:bg-rose-500'
+                                  : 'bg-accent hover:bg-accent-light'
+                              }`}
                             >
                               确认执行
                             </button>

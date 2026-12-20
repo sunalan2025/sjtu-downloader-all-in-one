@@ -8,7 +8,7 @@ import type {
   PrivateWorkerConfig,
   PrivateWorkerTunnelConfig,
   PendingJumpTarget,
-  FeedbackType,
+  FeedbackModalPrefill,
   UpdateCheckResult,
   UpdateProgress
 } from '@shared/types'
@@ -69,7 +69,7 @@ export interface SettingsSlice {
     Record<'canvas' | 'audited' | 'cnmooc', { courseId?: number | string; categoryId?: string }>
   >
   feedbackModalOpen: boolean
-  feedbackModalPrefill: { type?: FeedbackType; description?: string } | null
+  feedbackModalPrefill: FeedbackModalPrefill | null
   updateInfo: UpdateCheckResult | null
   updatePhase: UpdatePhase
   updateProgress: UpdateProgress | null
@@ -132,7 +132,7 @@ export interface SettingsSlice {
     tab: 'canvas' | 'audited' | 'cnmooc',
     ctx: { courseId?: number | string; categoryId?: string }
   ) => void
-  openFeedbackModal: (prefill?: { type?: FeedbackType; description?: string }) => void
+  openFeedbackModal: (prefill?: FeedbackModalPrefill) => void
   closeFeedbackModal: () => void
   setUpdateRuntime: (patch: Partial<{
     updateInfo: UpdateCheckResult | null

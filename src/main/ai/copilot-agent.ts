@@ -5,6 +5,9 @@ import type {
   AiToolTrace,
   AiToolTraceGroup,
   AiUserQuestionPrompt,
+  CopilotPreferencesPatch,
+  CopilotRefreshTarget,
+  FeedbackModalPrefill,
   PendingJumpTarget
 } from '../../shared/types'
 import {
@@ -91,23 +94,42 @@ export function classifyToolTraceGroup(toolName: string): AiToolTraceGroup {
     case 'query_schedule':
     case 'query_todos':
     case 'query_journal':
+    case 'fetch_jiaowu_schedule':
       return 'schedule'
     case 'list_cloud_drive':
+    case 'search_cloud_drive':
+    case 'list_cloud_trash':
     case 'get_transfer_status':
       return 'cloud'
     case 'navigate_app':
     case 'ask_user_question':
+    case 'open_feedback_form':
+    case 'open_local_path':
+    case 'open_cloud_web':
+    case 'check_app_update':
+    case 'refresh_courses_or_schedule':
       return 'nav'
     case 'queue_download':
     case 'control_transfer':
     case 'export_markdown_note':
     case 'create_or_update_todo':
     case 'append_daily_journal':
+    case 'download_cloud_entries':
+    case 'manage_cloud_drive':
+    case 'manage_local_files':
+    case 'manage_resource_subscription':
+    case 'summarize_lecture_note':
+    case 'export_schedule_or_journal':
+    case 'sync_planner_to_cloud':
+    case 'update_app_preferences':
       return 'action'
     case 'list_courses':
     case 'get_course_items':
     case 'search_lecture_content':
+    case 'get_canvas_assignment_detail':
     case 'query_resource_library':
+    case 'list_local_downloads':
+    case 'get_app_settings':
     case 'get_app_context':
     default:
       return 'course'
@@ -120,11 +142,14 @@ function extractToolTargetSummary(toolName: string, args: Record<string, unknown
     case 'list_courses':
       return pick('query') || pick('platform') || undefined
     case 'get_course_items':
+    case 'get_canvas_assignment_detail':
       return pick('query') || (args.course_id ? `课程 #${String(args.course_id)}` : undefined)
     case 'search_lecture_content':
       return pick('query') || undefined
     case 'query_schedule':
       return pick('query') || pick('type') || undefined
+    case 'fetch_jiaowu_schedule':
+      return pick('xnm') ? `${pick('xnm')}-${pick('xqm') || '全部'}` : undefined
     case 'query_todos':
       return pick('query') || pick('source') || undefined
     case 'query_journal':
@@ -136,9 +161,29 @@ function extractToolTargetSummary(toolName: string, args: Record<string, unknown
     case 'append_daily_journal':
       return pick('date_key') || undefined
     case 'list_cloud_drive':
+    case 'open_cloud_web':
       return pick('path') || '/'
+    case 'search_cloud_drive':
+      return pick('keyword') || undefined
+    case 'list_local_downloads':
+      return pick('sub_dir') || pick('query') || undefined
+    case 'open_local_path':
+    case 'manage_local_files':
+      return pick('rel_path') || undefined
+    case 'manage_cloud_drive':
+      return pick('target_path') || pick('trash_id') || pick('action') || undefined
+    case 'manage_resource_subscription':
+      return pick('course_name') || pick('id') || pick('action') || undefined
+    case 'summarize_lecture_note':
+      return pick('lecture_title') || pick('course_name') || undefined
+    case 'export_schedule_or_journal':
+      return pick('target') || undefined
+    case 'refresh_courses_or_schedule':
+      return pick('target') || undefined
     case 'navigate_app':
       return pick('tab') || undefined
+    case 'open_feedback_form':
+      return pick('type') || undefined
     case 'queue_download':
       return pick('course_name') || undefined
     case 'export_markdown_note':
@@ -235,22 +280,25 @@ export function buildCopilotSystemPrompt(
   const nowStr = new Date().toLocaleString('zh-CN', { hour12: false })
   const baseRole = customSystemPrompt?.trim()
     ? customSystemPrompt.trim()
-    : '你是上海交通大学课程下载器内置的「AI 助手」，能够通过声明式工具安全查询用户的课程、课件、作业 DDL、考试安排、个人待办、每日日记、资源库订阅、课堂逐字稿与 PPT 要点、交大云盘目录和下载进度，并在用户确认后辅助完成下载入队、待办增改、日记复盘追加与笔记导出。'
+    : '你是上海交通大学课程下载器内置的全功能「AI 助手」，能够安全查询与自动化操作应用各模块：包括 Canvas/旁听/CNMOOC 课程、课件与作业详情、教务实时课表与日程待办、每日日记与手账导出、资料库自动订阅与查漏补缺、课堂 AI 总结笔记生成、交大云盘全管理（搜索/下载/新建目录/重命名/移动/回收站还原与移入）、课程下载目录整理与回收站清理、应用外观及非敏感设置调节、以及脱敏诊断反馈起草。'
 
   const contextLines = [
     `- 当前时间：${nowStr}`,
     `- 当前所在页面：${snap.activeTab}`,
     `- 登录状态：${snap.loggedIn ? `已登录（${snap.accountName || '交大用户'}）` : '未登录'}`,
+    `- 当前配置概览：主题=${snap.theme === 'light' ? '浅色' : '深色'}｜下载目录=${snap.localDestRoot || '系统默认下载目录/SJTU课程'}｜下载去向=${snap.downloadMode || 'local'}`,
     `- 已缓存数据：Canvas ${snap.canvasCourses.length} 门｜旁听 ${snap.auditedCourses.length} 门｜CNMOOC ${snap.cnmoocCourses.length} 门｜日程 ${snap.scheduleEvents.length} 条｜个人待办 ${(snap.manualTodos || []).length} 条｜每日日记 ${(snap.journalEntries || []).length} 篇｜云盘${snap.cloudConnected ? '已连接' : '未连接'}`
   ]
 
   const guardrails = [
     '安全与交互铁律：',
-    '- L0 只读工具与页面导航可直接按需调用；不要用完全相同的参数重复调用同一个工具。',
-    '- 当需求有多个候选对象或歧义（如多门同名课程、下载全部还是部分讲义、保存位置待定）时，优先调用 `ask_user_question` 弹出清晰选项卡片让用户点选，而不是盲猜。',
-    '- 涉及下载入队、暂停/恢复传输、导出笔记等 L1 写操作时，请直接调用对应工具（如 `queue_download` 支持传入 `save_mode: "local"` 和 `local_dest_dir`），系统会自动向用户弹出审批卡片，只有用户点「确认执行」后才会生效。不需要先切到设置页改配置。',
-    '- 若用户拒绝或取消了某项审批，请尊重用户决定，不要反复再次触发同一写操作。',
-    '- 绝不索取或推测密码、Cookie、JWT Token 或密钥；无法通过工具确认的事实请如实告知，不得编造课程、作业时间或成绩。',
+    '- L0 只读工具与页面导航/定位工具可直接按需调用；不要用完全相同的参数重复调用同一个工具。',
+    '- 所有写入、文件删改、目录调整、资料库订阅变更、生成总结笔记、导出、云盘操作与设置修改工具，均需经用户点击确认卡批准后才会实际执行；涉及移入回收站、文件移动或移除订阅的高危动作会自动弹出红色高危确认卡。',
+    '- 删除操作一律仅移入系统回收站或云盘回收站，绝不彻底粉碎；本地文件整理严格限定在课程下载目录内部，设置课程下载目录时绝不可与系统盘根目录、Windows/Program Files、AppData 或桌面/下载根目录重合。',
+    '- 当用户向你描述应用 Bug、报错或功能建议并希望反馈时，可先调用 `get_sanitized_logs` 排查近期脱敏运行日志，再调用 `open_feedback_form` 自动归纳问题类型、现象描述与复现步骤并弹出预填好的反馈窗口。',
+    '- 当需求有多个候选对象或歧义（如多门同名课程、下载全部还是部分讲义、目录待定）时，优先调用 `ask_user_question` 弹出清晰选项卡片让用户点选，而不是盲猜。',
+    '- 若用户拒绝或取消了某项审批，请尊重用户决定，不要反复再次触发同一操作。',
+    '- 绝不索取、读取或输出密码、Cookie、JWT Token、API Key，也不得尝试执行终端或系统脚本命令；无法通过工具确认的事实请如实告知。',
     '- 所有数学与物理公式一律使用标准 Markdown LaTeX：行内 `$...$`，独立块 `$$...$$`；回答简洁、直接、结构清晰，严禁输出任何原始 XML/DSML 工具调用标记。'
   ].join('\n')
 
@@ -535,6 +583,9 @@ export async function runCopilotAgentTurn(opts: {
   onQuestionRequired?: (prompt: AiUserQuestionPrompt) => void
   onQuestionResolved?: (prompt: AiUserQuestionPrompt) => void
   onNavigate?: (target: PendingJumpTarget) => void
+  onFeedbackPrefill?: (prefill: FeedbackModalPrefill) => void
+  onPreferencesUpdated?: (patch: CopilotPreferencesPatch) => void
+  onRefreshTriggered?: (target: CopilotRefreshTarget) => void
   onDelta?: (chunk: string) => void
   onCompacted?: (summary: string, upToMessageId: string) => void
 }): Promise<{
@@ -739,6 +790,9 @@ export async function runCopilotAgentTurn(opts: {
           questionGate: opts.questionGate,
           signal: opts.signal,
           onNavigate: opts.onNavigate,
+          onFeedbackPrefill: opts.onFeedbackPrefill,
+          onPreferencesUpdated: opts.onPreferencesUpdated,
+          onRefreshTriggered: opts.onRefreshTriggered,
           onApprovalRequired: opts.onApprovalRequired,
           onApprovalResolved: opts.onApprovalResolved,
           onQuestionRequired: opts.onQuestionRequired,

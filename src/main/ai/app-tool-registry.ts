@@ -1,13 +1,21 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import type {
   ActiveTab,
   AiCopilotAppSnapshot,
   AiPendingApproval,
+  AiSummaryStyle,
   AiToolPermissionTier,
   AiUserQuestionPrompt,
   CanvasLectureTextSummary,
+  CopilotPreferencesPatch,
+  CopilotRefreshTarget,
   DailyJournalEntry,
+  DownloadMode,
+  FeedbackModalPrefill,
+  FeedbackType,
   JournalMood,
   PendingJumpTarget,
   ScheduleViewMode,
@@ -116,6 +124,7 @@ export interface AppToolRuntimeDeps {
     active: Array<{ taskId: string; fileName: string; status: string; percent?: number; speedBps?: number }>
     recent: Array<{ taskId: string; fileName: string; courseName?: string; status: string }>
   }>
+  getSanitizedLogs?: (limit?: number) => string
   enqueueDownload?: (opts: {
     platform: 'canvas' | 'audited' | 'cnmooc'
     courseId?: string | number
@@ -125,13 +134,142 @@ export interface AppToolRuntimeDeps {
     items: Array<{ id: string; title: string; kind: 'file' | 'video' | 'ppt'; url?: string }>
   }) => Promise<{ ok: boolean; count?: number; taskIds?: string[]; message?: string; error?: string }>
   controlTransfer?: (opts: {
-    action: 'pause' | 'resume'
+    action: 'pause' | 'resume' | 'cancel'
     taskId?: string
   }) => Promise<{ ok: boolean; message?: string; error?: string }>
   exportMarkdownNote?: (opts: {
     fileName: string
     content: string
   }) => Promise<{ ok: boolean; filePath?: string; error?: string }>
+  searchCloudDrive?: (opts: {
+    keyword: string
+    limit?: number
+  }) => Promise<Array<{ name: string; path: string; type: 'dir' | 'file'; size?: number; modificationTime?: string }>>
+  listCloudTrash?: (opts: {
+    page?: number
+  }) => Promise<Array<{ id: string; name: string; path: string; type: 'dir' | 'file'; size?: number; deletedTime?: string }>>
+  downloadCloudEntries?: (opts: {
+    entries: Array<{ path: string; type: 'dir' | 'file'; name?: string; size?: number }>
+    localDestDir?: string
+    useSubfolder?: boolean
+  }) => Promise<{ ok: boolean; count?: number; message?: string; error?: string }>
+  manageCloudDrive?: (opts: {
+    action: 'mkdir' | 'rename' | 'move' | 'delete' | 'restore_trash'
+    targetPath?: string
+    newName?: string
+    destDir?: string
+    isDir?: boolean
+    trashId?: string
+  }) => Promise<{ ok: boolean; message?: string; error?: string }>
+  listLocalDownloads?: (opts: {
+    subDir?: string
+    query?: string
+    limit?: number
+  }) => Promise<{
+    ok: boolean
+    rootDir: string
+    currentDir: string
+    entries: Array<{ name: string; relPath: string; type: 'dir' | 'file'; size?: number; mtimeMs?: number }>
+    error?: string
+  }>
+  manageLocalFiles?: (opts: {
+    action: 'rename' | 'move' | 'trash'
+    relPath: string
+    newName?: string
+    destRelDir?: string
+  }) => Promise<{ ok: boolean; message?: string; error?: string }>
+  openLocalPath?: (opts: {
+    relPath?: string
+    revealInFolder?: boolean
+  }) => Promise<{ ok: boolean; resolvedPath?: string; error?: string }>
+  openCloudWeb?: (opts: { path?: string }) => Promise<{ ok: boolean; error?: string }>
+  fetchJiaowuSchedule?: (opts: {
+    xnm?: string
+    xqm?: string
+  }) => Promise<{
+    ok: boolean
+    termTitle?: string
+    courses?: Array<{
+      kcmc: string
+      teacher?: string
+      location?: string
+      weeks?: string
+      dayOfWeek?: number
+      periodRange?: string
+      kch?: string
+    }>
+    error?: string
+  }>
+  getCanvasAssignmentDetail?: (opts: {
+    courseId: number | string
+    assignmentId?: number | string
+    query?: string
+  }) => Promise<{
+    ok: boolean
+    assignments: Array<{
+      id: number
+      name: string
+      dueAt?: string
+      pointsPossible?: number
+      submissionTypes?: string[]
+      submitted?: boolean
+      score?: number | null
+      descriptionText?: string
+      htmlUrl?: string
+    }>
+    error?: string
+  }>
+  manageResourceSubscription?: (opts: {
+    action: 'save' | 'remove' | 'check' | 'fill'
+    id?: string
+    source?: 'canvas' | 'cnmooc' | 'audited'
+    courseId?: string
+    courseName?: string
+    term?: string
+    files?: boolean
+    videos?: boolean
+    perspective?: 'teacher' | 'ppt' | 'all'
+    enabled?: boolean
+    autoDownload?: boolean
+    intervalMinutes?: number
+  }) => Promise<{ ok: boolean; message?: string; count?: number; error?: string }>
+  summarizeLectureNote?: (opts: {
+    platform: 'canvas' | 'audited'
+    courseId: number | string
+    courseName: string
+    term?: string
+    lectureTitle: string
+    videoCourseId?: string | number
+    ivsVideoId?: string | number
+    auditedRefId?: number
+    auditedVideoId?: number
+    saveToFile?: boolean
+    saveMode?: DownloadMode
+    style?: AiSummaryStyle
+  }) => Promise<{ ok: boolean; filePath?: string; cloudPath?: string; markdown?: string; error?: string }>
+  exportScheduleOrJournal?: (opts: {
+    target: 'ics' | 'journal'
+    format?: 'md' | 'zip'
+    startDate?: string
+    endDate?: string
+    includeCourses?: boolean
+    includeActivities?: boolean
+    includeAssignments?: boolean
+    includePersonalTodos?: boolean
+    includeJournalSummary?: boolean
+  }) => Promise<{ ok: boolean; filePath?: string; count?: number; error?: string }>
+  syncPlannerToCloud?: () => Promise<{ ok: boolean; message?: string; uploadedFiles?: number; error?: string }>
+  checkAppUpdate?: (opts?: { force?: boolean }) => Promise<{
+    ok: boolean
+    hasUpdate?: boolean
+    latestVersion?: string
+    currentVersion?: string
+    notes?: string
+    error?: string
+  }>
+  updateAppPreferences?: (
+    patch: CopilotPreferencesPatch
+  ) => Promise<{ ok: boolean; applied: CopilotPreferencesPatch; message?: string; error?: string }>
 }
 
 const ALLOWED_NAV_TABS: ReadonlySet<ActiveTab> = new Set([
@@ -199,7 +337,7 @@ export function getCopilotAppSnapshot(): AiCopilotAppSnapshot {
   return latestAppSnapshot
 }
 
-/** 校验用户或 AI 指定的本地保存目录是否安全（必须为绝对路径，硬拦截系统目录、根目录与敏感凭据目录） */
+/** 校验用户或 AI 指定的本地保存目录是否安全（必须为绝对路径，硬拦截磁盘根目录、系统高危目录与用户个人文件夹根目录） */
 export function validateSafeLocalDownloadDir(rawDir: string): {
   ok: boolean
   resolvedPath?: string
@@ -213,29 +351,112 @@ export function validateSafeLocalDownloadDir(rawDir: string): {
   }
   const normalized = path.resolve(trimmed)
   const parsed = path.parse(normalized)
+  const trimCompare = (p: string): string => p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
+  const lowerSlash = trimCompare(normalized)
   // 禁止直接写入磁盘根目录（如 C:\ 或 /）
-  if (normalized.replace(/[\\/]+$/, '').toLowerCase() === parsed.root.replace(/[\\/]+$/, '').toLowerCase()) {
+  if (lowerSlash === trimCompare(parsed.root)) {
     return { ok: false, error: '为保护磁盘安全，不允许直接保存到磁盘根目录，请指定具体子文件夹' }
   }
-  const lowerSlash = normalized.replace(/\\/g, '/').toLowerCase()
   const blockedPatterns = [
     /^\/?(?:[a-z]:)?\/windows(?:\/|$)/i,
     /^\/?(?:[a-z]:)?\/program files(?: \(x86\))?(?:\/|$)/i,
     /^\/?(?:[a-z]:)?\/programdata(?:\/|$)/i,
     /^\/?(?:[a-z]:)?\/system volume information(?:\/|$)/i,
     /^\/?(?:[a-z]:)?\/\$recycle\.bin(?:\/|$)/i,
+    /^\/?(?:[a-z]:)?\/recovery(?:\/|$)/i,
+    /^\/?(?:[a-z]:)?\/boot(?:\/|$)/i,
+    /^\/?(?:[a-z]:)?\/users\/?$/i,
+    /^\/?(?:[a-z]:)?\/users\/[^/]+$/i,
+    /^\/?(?:[a-z]:)?\/users\/[^/]+\/(?:desktop|documents|downloads|pictures|videos|music|onedrive|favorites|contacts|links)$/i,
+    /^\/home\/?$/i,
+    /^\/home\/[^/]+$/i,
+    /^\/home\/[^/]+\/(?:desktop|documents|downloads|pictures|videos|music)$/i,
     /\/appdata(?:\/|$)/i,
     /\/\.ssh(?:\/|$)/i,
     /\/\.gnupg(?:\/|$)/i,
     /\/\.aws(?:\/|$)/i,
     /\/\.gemini(?:\/|$)/i,
     /\/\.kube(?:\/|$)/i,
-    /^\/(?:system|library|usr|bin|sbin|etc|var|private|dev|proc|sys)(?:\/|$)/i
+    /\/\.config(?:\/|$)/i,
+    /^\/(?:system|library|usr|bin|sbin|etc|var|private|dev|proc|sys|root)(?:\/|$)/i
   ]
   if (blockedPatterns.some(re => re.test(lowerSlash))) {
-    return { ok: false, error: '安全拦截：禁止写入系统受保护目录或敏感配置目录' }
+    return {
+      ok: false,
+      error: '安全拦截：课程下载目录不可与系统高危目录、凭据目录或桌面/下载根目录重合，请使用专门子文件夹（如 Downloads\\SJTU课程）'
+    }
+  }
+  try {
+    const home = homedir()
+    if (home) {
+      const homeNorm = trimCompare(path.resolve(home))
+      if (lowerSlash === homeNorm) {
+        return { ok: false, error: '安全拦截：不允许直接将用户主目录作为下载目录' }
+      }
+      for (const sub of ['desktop', 'documents', 'downloads']) {
+        if (lowerSlash === `${homeNorm}/${sub}`) {
+          return { ok: false, error: `安全拦截：请在该目录下新建专门子文件夹（例如 ${path.join(home, sub, 'SJTU课程')}）` }
+        }
+      }
+    }
+  } catch {
+    /* ignore homedir resolution failures in restricted envs */
   }
   return { ok: true, resolvedPath: normalized }
+}
+
+/** 校验并解析严格位于课程下载根目录（localRoot）内部的相对路径，防穿越与符号链接逃逸 */
+export function resolveInsideLocalRoot(
+  localRoot: string,
+  relPath: string,
+  options?: { allowRoot?: boolean; mustExist?: boolean }
+): { ok: boolean; rootDir?: string; targetPath?: string; relPath?: string; error?: string } {
+  const rootCheck = validateSafeLocalDownloadDir(localRoot)
+  if (!rootCheck.ok || !rootCheck.resolvedPath) {
+    return { ok: false, error: rootCheck.error || '当前课程下载目录未通过安全校验' }
+  }
+  const rootDir = rootCheck.resolvedPath
+  const cleanedRel = (relPath || '').trim()
+  if (cleanedRel.includes('\0')) {
+    return { ok: false, error: '路径包含非法空字符' }
+  }
+  if (!cleanedRel || cleanedRel === '.' || cleanedRel === '/' || cleanedRel === '\\') {
+    if (options?.allowRoot) {
+      return { ok: true, rootDir, targetPath: rootDir, relPath: '' }
+    }
+    return { ok: false, error: '拒绝操作整个课程下载根目录，请指定根目录内的具体文件或子文件夹' }
+  }
+  if (path.isAbsolute(cleanedRel)) {
+    return { ok: false, error: '出于安全边界要求，请传入相对于当前课程下载目录的路径' }
+  }
+  const candidate = path.resolve(rootDir, cleanedRel)
+  const rel = path.relative(rootDir, candidate)
+  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (rel === '' && options?.allowRoot) {
+      return { ok: true, rootDir, targetPath: rootDir, relPath: '' }
+    }
+    return { ok: false, error: '安全拦截：目标路径越界，仅允许操作当前课程下载目录内部的文件' }
+  }
+  if (existsSync(rootDir)) {
+    const realRoot = realpathSync(rootDir)
+    if (existsSync(candidate)) {
+      const realCandidate = realpathSync(candidate)
+      const realRel = path.relative(realRoot, realCandidate)
+      if (!realRel || realRel === '.' || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        return { ok: false, error: '安全拦截：检测到符号链接指向课程下载目录之外，已拒绝操作' }
+      }
+    } else if (options?.mustExist) {
+      return { ok: false, error: `未找到目标文件或目录：${cleanedRel}` }
+    }
+  } else if (options?.mustExist) {
+    return { ok: false, error: `当前课程下载目录尚不存在：${rootDir}` }
+  }
+  return {
+    ok: true,
+    rootDir,
+    targetPath: candidate,
+    relPath: rel.replace(/\\/g, '/')
+  }
 }
 
 /** 校验导出路径严格落在基准目录内部，杜绝路径穿越 */
@@ -417,6 +638,19 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
     parameters: { type: 'object', properties: {} },
     label: () => '查看传输进度与历史'
   },
+  {
+    name: 'get_sanitized_logs',
+    tier: 'L0_READ',
+    mcpExposed: false,
+    description: '只读读取应用最近脱敏运行日志与错误摘要（仅应用内用于协助用户排查异常并整理反馈，已自动隐藏密码、Cookie 与令牌）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: '可选：最近日志条数（默认 80，最多 200）' }
+      }
+    },
+    label: () => '读取近期脱敏运行日志'
+  },
 
   // ─── L0 页面导航（仅应用内免确认，不暴露给外部 MCP） ───
   {
@@ -436,8 +670,12 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
         cloud_path: { type: 'string', description: '可选：云盘目录路径' },
         query: { type: 'string', description: '可选：定位搜索词' },
         settings_nav: { type: 'string', description: '可选：设置子页（general/storage/media/ai/network/account/about）' },
-        schedule_view_mode: { type: 'string', enum: ['week', 'semester', 'todo'], description: '可选：切换到日程页时指定子视图（如 todo 直达日历与每日日记）' },
-        selected_date: { type: 'string', description: '可选：切到日历与待办视图时定位选定日期（YYYY-MM-DD）' }
+        schedule_view_mode: {
+          type: 'string',
+          enum: ['week', 'semester', 'todo', 'journal'],
+          description: '可选：切换到日程页时指定子视图（如 todo 直达日历与待办，journal 直达每日日记）'
+        },
+        selected_date: { type: 'string', description: '可选：定位日历或日记的选定日期（YYYY-MM-DD）' }
       },
       required: ['tab']
     },
@@ -466,6 +704,32 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
       required: ['question', 'options']
     },
     label: () => '等待你选择偏好'
+  },
+  {
+    name: 'open_feedback_form',
+    tier: 'L0_NAV',
+    mcpExposed: false,
+    description: '当用户描述应用问题、报错异常或提出改进建议时，自动归类并预填「提交反馈与建议」窗口（反馈类型、问题描述与复现步骤），方便用户核对日志后手动提交。',
+    parameters: {
+      type: 'object',
+      properties: {
+        type: {
+          type: 'string',
+          enum: ['bug', 'feature', 'auth', 'ai', 'other'],
+          description: '反馈类型：bug=问题反馈，feature=功能建议，auth=登录与账号异常，ai=AI助手与模型问题，other=其他意见'
+        },
+        description: {
+          type: 'string',
+          description: '清晰、结构化的问题描述或功能建议正文（可附带从脱敏日志中提取的关键报错线索）'
+        },
+        steps: {
+          type: 'string',
+          description: '可选：按步骤整理的操作路径与复现步骤（如 1. 打开… → 2. 点击…）'
+        }
+      },
+      required: ['type', 'description']
+    },
+    label: () => '整理并打开反馈表单'
   },
 
   // ─── L1 状态变更（仅应用内可见，必须通过审批闸门经用户手动点「确认执行」才可执行；MCP 硬禁止） ───
@@ -513,16 +777,21 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
     name: 'control_transfer',
     tier: 'L1_CONFIRM',
     mcpExposed: false,
-    description: '暂停或恢复正在进行的下载/转存任务（不提供取消或删除数据功能）。必须经用户点击「确认执行」才生效。',
+    description: '暂停、恢复或取消正在进行的下载/转存任务。必须经用户点击「确认执行」才生效；cancel 操作会弹出红色高危确认卡。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['pause', 'resume'], description: '操作类型：pause 暂停 / resume 恢复' },
+        action: { type: 'string', enum: ['pause', 'resume', 'cancel'], description: '操作类型：pause 暂停 / resume 恢复 / cancel 取消' },
         task_id: { type: 'string', description: '可选：具体任务 ID；留空表示全部活动任务' }
       },
       required: ['action']
     },
-    label: args => (args.action === 'resume' ? '申请恢复下载任务' : '申请暂停下载任务')
+    label: args =>
+      args.action === 'cancel'
+        ? '申请取消下载任务'
+        : args.action === 'resume'
+          ? '申请恢复下载任务'
+          : '申请暂停下载任务'
   },
   {
     name: 'export_markdown_note',
@@ -573,6 +842,345 @@ export const APP_TOOL_DEFINITIONS: readonly AppToolDefinition[] = [
       required: ['date_key', 'snippet']
     },
     label: args => `申请记入 ${String(args.date_key || '今日')} 日记`
+  },
+  // ─── 新增全应用只读工具（L0_READ） ───
+  {
+    name: 'search_cloud_drive',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '按关键词全局检索交大云盘中的文件或文件夹路径。',
+    parameters: {
+      type: 'object',
+      properties: {
+        keyword: { type: 'string', description: '文件名或文件夹关键词' },
+        limit: { type: 'number', description: '最多返回条数，默认 20，上限 50' }
+      },
+      required: ['keyword']
+    },
+    label: args => `正在全局搜索云盘「${String(args.keyword || '').slice(0, 20)}」`
+  },
+  {
+    name: 'list_cloud_trash',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '查看交大云盘回收站中可恢复的已删除文件与文件夹。',
+    parameters: {
+      type: 'object',
+      properties: {
+        page: { type: 'number', description: '页码，默认 1' }
+      }
+    },
+    label: () => '正在查看云盘回收站'
+  },
+  {
+    name: 'list_local_downloads',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '浏览当前课程下载目录（localDestRoot）内的子文件夹和已下载文件清单，支持关键词过滤。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sub_dir: { type: 'string', description: '可选：相对下载根目录的子路径，留空表示根目录' },
+        query: { type: 'string', description: '可选：按文件或目录名模糊过滤' },
+        limit: { type: 'number', description: '可选：最多展示条数，默认 50' }
+      }
+    },
+    label: args => `正在查看本地课程目录${args.sub_dir ? `「${String(args.sub_dir)}」` : ''}`
+  },
+  {
+    name: 'fetch_jiaowu_schedule',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '从交大教学管理信息服务平台查询指定学年学期的实时课表、上课时间地点、教师与选课信息。',
+    parameters: {
+      type: 'object',
+      properties: {
+        xnm: { type: 'string', description: '可选：学年起始年份（如 "2026"），留空查当前学期' },
+        xqm: { type: 'string', description: '可选：学期代码（"3"=秋、"12"=春、"16"=夏），留空查当前学期' }
+      }
+    },
+    label: args => `正在查询教务课表${args.xnm ? ` (${String(args.xnm)})` : ''}`
+  },
+  {
+    name: 'get_canvas_assignment_detail',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '读取指定 Canvas 课程的作业详细要求、分值、提交状态及教师说明文本。',
+    parameters: {
+      type: 'object',
+      properties: {
+        course_id: { type: 'string', description: 'Canvas 课程 ID' },
+        assignment_id: { type: 'string', description: '可选：指定作业 ID' },
+        query: { type: 'string', description: '可选：按作业标题关键词筛选' }
+      },
+      required: ['course_id']
+    },
+    label: args => `正在读取课程 #${String(args.course_id || '')} 作业详情`
+  },
+  {
+    name: 'get_app_settings',
+    tier: 'L0_READ',
+    mcpExposed: true,
+    description: '查看应用当前生效的非敏感配置（深浅主题、课程下载目录、默认保存方式、并发与限速、DDL 提醒、AI 模型等；绝不含任何密码、Cookie 或密钥）。',
+    parameters: {
+      type: 'object',
+      properties: {}
+    },
+    label: () => '正在读取当前应用设置'
+  },
+  // ─── 新增安全导航与刷新工具（L0_NAV，仅应用内 Copilot 可用） ───
+  {
+    name: 'open_local_path',
+    tier: 'L0_NAV',
+    mcpExposed: false,
+    description: '在系统文件管理器中定位或打开当前课程下载目录（或其中的特定课程子文件夹/文件，已阻止打开可执行程序）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        rel_path: { type: 'string', description: '可选：相对于课程下载根目录的子路径，留空直接打开下载根目录' },
+        reveal_in_folder: { type: 'boolean', description: '是否仅定位所在文件夹并选中文件（默认 true）' }
+      }
+    },
+    label: args => `在文件夹中打开${args.rel_path ? `「${String(args.rel_path)}」` : '课程下载目录'}`
+  },
+  {
+    name: 'open_cloud_web',
+    tier: 'L0_NAV',
+    mcpExposed: false,
+    description: '在浏览器中打开交大云盘网页端指定目录，便于用户直接在线预览或分享。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '可选：云盘路径，例如 /SJTU课程' }
+      }
+    },
+    label: () => '正在打开交大云盘网页端'
+  },
+  {
+    name: 'check_app_update',
+    tier: 'L0_NAV',
+    mcpExposed: false,
+    description: '立即检查当前应用是否有可用的新版安装包与更新日志。',
+    parameters: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean', description: '是否忽略缓存强制重新向 GitHub Release 查询（默认 true）' }
+      }
+    },
+    label: () => '正在检查应用更新'
+  },
+  {
+    name: 'refresh_courses_or_schedule',
+    tier: 'L0_NAV',
+    mcpExposed: false,
+    description: '通知界面立即刷新指定模块（Canvas 课程 / 旁听课程 / CNMOOC / 日程课表 / 云盘 / 资料库）的实时数据。',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          enum: ['canvas', 'audited', 'cnmooc', 'schedule', 'cloudpan', 'library'],
+          description: '需要刷新的模块名称'
+        }
+      },
+      required: ['target']
+    },
+    label: args => `正在刷新「${String(args.target || '数据')}」列表`
+  },
+  // ─── 新增全模块可确认执行工具（L1_CONFIRM，外部 MCP 彻底屏蔽） ───
+  {
+    name: 'download_cloud_entries',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '将交大云盘中的文件或文件夹加入本地下载队列。必须经用户点击「确认执行」才开始下载。',
+    parameters: {
+      type: 'object',
+      properties: {
+        entries: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: '云盘完整路径，如 /SJTU课程/大学物理/第1讲.pdf' },
+              type: { type: 'string', enum: ['file', 'dir'], description: '类型：file 或 dir' },
+              name: { type: 'string', description: '可选：显示名称' },
+              size: { type: 'number', description: '可选：文件字节数' }
+            },
+            required: ['path', 'type']
+          },
+          description: '拟下载的云盘条目数组'
+        },
+        local_dest_dir: { type: 'string', description: '可选：本地目标目录（必须为安全的绝对路径）' },
+        use_subfolder: { type: 'boolean', description: '是否按来源路径建立子文件夹（默认 false）' }
+      },
+      required: ['entries']
+    },
+    label: args => `申请从云盘下载 ${Array.isArray(args.entries) ? args.entries.length : 1} 项`
+  },
+  {
+    name: 'manage_cloud_drive',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '管理交大云盘内容：mkdir 新建目录、rename 重命名、move 移动、delete 移入云盘回收站（高危红卡）、restore_trash 从云盘回收站还原。禁止彻底粉碎。必须经用户批准才执行。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['mkdir', 'rename', 'move', 'delete', 'restore_trash'],
+          description: '操作类型'
+        },
+        target_path: { type: 'string', description: '目标云盘路径（mkdir/rename/move/delete 必填，如 /SJTU课程/旧名称）' },
+        new_name: { type: 'string', description: 'rename 时必填的新文件名/目录名（不可含路径斜杠）' },
+        dest_dir: { type: 'string', description: 'move 时必填的目标文件夹路径，如 /SJTU课程/物理资料' },
+        is_dir: { type: 'boolean', description: '目标是否为文件夹（rename/delete 时建议传 true/false）' },
+        trash_id: { type: 'string', description: 'restore_trash 时必填的回收站条目 ID（来自 list_cloud_trash）' }
+      },
+      required: ['action']
+    },
+    label: args => {
+      const act = String(args.action || '')
+      if (act === 'delete') return '申请将云盘内容移入回收站'
+      if (act === 'move') return '申请移动云盘文件'
+      if (act === 'restore_trash') return '申请还原云盘回收站条目'
+      if (act === 'rename') return '申请重命名云盘条目'
+      return '申请在云盘新建目录'
+    }
+  },
+  {
+    name: 'manage_local_files',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '整理或清理当前课程下载目录（localDestRoot）内部的文件与子文件夹：rename 重命名、move 归类移动、trash 移入系统回收站（高危红卡，可从系统回收站还原）。绝不允许操作下载目录之外的系统路径或永久粉碎文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['rename', 'move', 'trash'], description: '操作类型：rename / move / trash' },
+        rel_path: { type: 'string', description: '相对于课程下载根目录的目标文件或子文件夹路径' },
+        new_name: { type: 'string', description: 'rename 时必填的新名称（不可含路径分隔符）' },
+        dest_rel_dir: { type: 'string', description: 'move 时必填的目标相对子目录（空字符串表示下载根目录）' }
+      },
+      required: ['action', 'rel_path']
+    },
+    label: args =>
+      args.action === 'trash'
+        ? '申请将本地课程文件移入回收站'
+        : args.action === 'move'
+          ? '申请整理移动本地课程文件'
+          : '申请重命名本地课程文件'
+  },
+  {
+    name: 'manage_resource_subscription',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '管理「资料库」自动订阅：save 新建/启停/修改订阅、check 立即检查资料库更新、fill 补全历史遗漏文件、remove 移除订阅（高危红卡）。必须经用户确认才执行。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['save', 'remove', 'check', 'fill'], description: '操作类型' },
+        id: { type: 'string', description: '订阅 ID（remove / check / fill 必填；save 更新时可选）' },
+        source: { type: 'string', enum: ['canvas', 'cnmooc', 'audited'], description: 'save 时必填的课程来源' },
+        course_id: { type: 'string', description: 'save 时必填的课程 ID' },
+        course_name: { type: 'string', description: 'save 时必填的课程名称' },
+        term: { type: 'string', description: '可选：学期' },
+        files: { type: 'boolean', description: '是否订阅课件文件（默认 true，旁听课程为 false）' },
+        videos: { type: 'boolean', description: '是否订阅课程视频（默认 false，旁听课程必为 true）' },
+        perspective: { type: 'string', enum: ['teacher', 'ppt', 'all'], description: '视频视角偏好（默认 all）' },
+        enabled: { type: 'boolean', description: '是否开启定时自动检查更新（默认 true）' },
+        auto_download: { type: 'boolean', description: '发现新资源时是否自动加入下载（默认 false）' },
+        interval_minutes: { type: 'number', description: '检查间隔（分钟，5~10080，默认 30）' }
+      },
+      required: ['action']
+    },
+    label: args => {
+      const act = String(args.action || '')
+      if (act === 'remove') return '申请移除资料库订阅'
+      if (act === 'fill') return '申请补全历史遗漏文件'
+      if (act === 'check') return '申请检查资料库更新'
+      return '申请保存资料库订阅'
+    }
+  },
+  {
+    name: 'summarize_lecture_note',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '调用课程 AI 总结管线为指定讲次（Canvas 或旁听）生成完整课程总结笔记并保存为 Markdown 文件。必须经用户确认才执行。',
+    parameters: {
+      type: 'object',
+      properties: {
+        platform: { type: 'string', enum: ['canvas', 'audited'], description: '课程平台：canvas 或 audited' },
+        course_id: { type: 'string', description: '课程 ID' },
+        course_name: { type: 'string', description: '课程名称' },
+        term: { type: 'string', description: '可选：学期名称' },
+        lecture_title: { type: 'string', description: '讲次标题（如 第3讲）' },
+        video_course_id: { type: 'string', description: 'Canvas 视频课程 ID（来自 get_course_items）' },
+        ivs_video_id: { type: 'string', description: 'Canvas IVS 视频 ID（来自 get_course_items）' },
+        audited_ref_id: { type: 'number', description: '旁听课程 refId' },
+        audited_video_id: { type: 'number', description: '旁听课程 videoId' },
+        save_to_file: { type: 'boolean', description: '是否自动写入本地/云盘课程总结目录（默认 true）' },
+        save_mode: { type: 'string', enum: ['local', 'cloud', 'both'], description: '保存位置模式，默认跟随设置' },
+        style: { type: 'string', enum: ['study_guide', 'detailed', 'exam_cram'], description: '总结风格（默认 study_guide）' }
+      },
+      required: ['platform', 'course_id', 'course_name', 'lecture_title']
+    },
+    label: args => `申请生成「${String(args.lecture_title || '课堂')}」总结笔记`
+  },
+  {
+    name: 'export_schedule_or_journal',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '导出 .ics 标准日历文件（供导入系统日历/手机日历）或导出 Markdown/ZIP 学习手账归档包。必须经用户确认才弹出保存窗口导出。',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', enum: ['ics', 'journal'], description: '导出目标：ics 日历或 journal 日记手账' },
+        format: { type: 'string', enum: ['md', 'zip'], description: '导出手账格式（仅 journal 有效，默认 md）' },
+        start_date: { type: 'string', description: '可选：起始日期 YYYY-MM-DD' },
+        end_date: { type: 'string', description: '可选：结束日期 YYYY-MM-DD' },
+        include_courses: { type: 'boolean', description: '导出日历时是否包含课程（默认 true）' },
+        include_activities: { type: 'boolean', description: '导出日历时是否包含讲座活动（默认 true）' },
+        include_assignments: { type: 'boolean', description: '导出日历时是否包含作业 DDL（默认 true）' },
+        include_personal_todos: { type: 'boolean', description: '导出日历时是否包含个人待办（默认 true）' },
+        include_journal_summary: { type: 'boolean', description: '导出日历时是否附带每日日记摘要（默认 false）' }
+      },
+      required: ['target']
+    },
+    label: args => (args.target === 'journal' ? '申请导出每日日记手账' : '申请导出 .ics 课程日历')
+  },
+  {
+    name: 'sync_planner_to_cloud',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '将本地个人待办与每日日记立即备份并同步至交大云盘。必须经用户确认才执行。',
+    parameters: {
+      type: 'object',
+      properties: {}
+    },
+    label: () => '申请备份并同步日程与日记到云盘'
+  },
+  {
+    name: 'update_app_preferences',
+    tier: 'L1_CONFIRM',
+    mcpExposed: false,
+    description: '修改应用非敏感偏好设置（深浅外观 theme、课程下载目录 local_dest_dir、云盘备份目录 cloud_dest_dir、下载方式 download_mode、并发数 concurrency、限速 max_download_speed_kbps、DDL 提醒开关与提前小时数、默认 AI 模型 ai_model、PPT 附图保存 ppt_save_images、自动检查下载更新 auto_download_update、重名文件处理策略 file_conflict_strategy）。不可触及任何密码、Cookie 或密钥；课程下载目录严格禁止与系统高危文件夹或桌面/下载根目录重合。',
+    parameters: {
+      type: 'object',
+      properties: {
+        theme: { type: 'string', enum: ['dark', 'light', 'system'], description: '外观主题：dark 深色 / light 浅色 / system 跟随系统' },
+        local_dest_dir: { type: 'string', description: '新的本地课程下载目录（必须为安全的专门子文件夹绝对路径）' },
+        cloud_dest_dir: { type: 'string', description: '云盘保存根目录（以 / 开头）' },
+        download_mode: { type: 'string', enum: ['local', 'cloud', 'both'], description: '默认下载去向' },
+        concurrency: { type: 'number', description: '同时下载数（1~8）' },
+        max_download_speed_kbps: { type: 'number', description: '全局下载限速 KB/s（0 表示不限速）' },
+        ddl_reminder_enabled: { type: 'boolean', description: '是否开启 DDL 截止前系统通知提醒' },
+        ddl_reminder_hours_before: { type: 'number', description: '提前多少小时提醒（1~168）' },
+        ai_model: { type: 'string', description: '默认 AI 模型 ID' },
+        ppt_save_images: { type: 'boolean', description: '下载 PPT 时是否同步保留原图文件' },
+        auto_download_update: { type: 'boolean', description: '发现新版时是否后台自动下载更新' },
+        file_conflict_strategy: { type: 'string', enum: ['skip', 'overwrite'], description: '遇到重名文件时的处理方式' }
+      }
+    },
+    label: () => '申请修改应用设置'
   }
 ]
 
@@ -627,6 +1235,7 @@ export class ApprovalGate {
     title: string
     summary: string
     details: string[]
+    danger?: boolean
     editableDir?: string
     signal?: AbortSignal
     onRequired: (approval: AiPendingApproval) => void
@@ -638,6 +1247,7 @@ export class ApprovalGate {
       title: opts.title,
       summary: opts.summary,
       details: opts.details.slice(0, 12),
+      ...(opts.danger ? { danger: true } : {}),
       ...(opts.editableDir ? { editableDir: opts.editableDir } : {}),
       createdAt: Date.now(),
       status: 'pending'
@@ -1107,6 +1717,108 @@ async function runL0ReadTool(
     return parts.join('\n\n') || '资源库当前为空，暂无已订阅课程或归档文件。'
   }
 
+  if (name === 'get_sanitized_logs') {
+    const rawLimit = Number(args.limit)
+    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(10, Math.round(rawLimit))) : 80
+    const text = deps.getSanitizedLogs?.(limit)?.trim()
+    return text || '当前暂无可用的脱敏运行日志。'
+  }
+
+  if (name === 'search_cloud_drive') {
+    const keyword = String(args.keyword || '').trim()
+    if (!keyword) return '请输入有效的搜索关键词。'
+    if (!deps.searchCloudDrive) {
+      return snap.cloudConnected ? '当前环境暂未挂载云盘全局搜索服务。' : '交大云盘尚未连接，请先在设置或云盘页免密连接。'
+    }
+    const rawLimit = Number(args.limit)
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.round(rawLimit))) : 20
+    const hits = await deps.searchCloudDrive({ keyword, limit })
+    if (hits.length === 0) return `交大云盘中未搜到包含「${keyword}」的文件或文件夹。`
+    return `云盘全局搜索「${keyword}」命中 ${hits.length} 项：\n${hits
+      .map(it => `- [${it.type === 'dir' ? '目录' : '文件'}] ${it.path}${it.type === 'file' && it.size ? ` (${formatBytes(it.size)})` : ''}`)
+      .join('\n')}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  }
+
+  if (name === 'list_cloud_trash') {
+    if (!deps.listCloudTrash) {
+      return snap.cloudConnected ? '当前环境暂未挂载云盘回收站查询服务。' : '交大云盘尚未连接。'
+    }
+    const page = Math.max(1, Math.round(Number(args.page) || 1))
+    const items = await deps.listCloudTrash({ page })
+    if (items.length === 0) return '交大云盘回收站当前为空。'
+    return `交大云盘回收站第 ${page} 页（${items.length} 项）：\n${items
+      .slice(0, 40)
+      .map(it => `- [${it.type === 'dir' ? '目录' : '文件'}] id=${it.id} | ${it.name} | 原路径:${it.path}`)
+      .join('\n')}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  }
+
+  if (name === 'list_local_downloads') {
+    if (!deps.listLocalDownloads) {
+      return `当前课程下载目录为：${snap.localDestRoot || '系统下载目录/SJTU课程'}（暂未挂载本地列目录桥接）。`
+    }
+    const subDir = typeof args.sub_dir === 'string' ? args.sub_dir.trim() : ''
+    const query = typeof args.query === 'string' ? args.query.trim() : ''
+    const rawLimit = Number(args.limit)
+    const limit = Number.isFinite(rawLimit) ? Math.min(120, Math.max(1, Math.round(rawLimit))) : 50
+    const res = await deps.listLocalDownloads({ subDir: subDir || undefined, query: query || undefined, limit })
+    if (!res.ok) return res.error || '读取本地课程目录失败'
+    if (res.entries.length === 0) return `目录「${res.currentDir}」暂无匹配的文件或子文件夹。`
+    return `课程下载目录（${res.currentDir}，共展示 ${res.entries.length} 项）：\n${res.entries
+      .map(e => `- [${e.type === 'dir' ? '目录' : '文件'}] ${e.relPath}${e.type === 'file' && typeof e.size === 'number' ? ` (${formatBytes(e.size)})` : ''}`)
+      .join('\n')}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  }
+
+  if (name === 'fetch_jiaowu_schedule') {
+    if (!deps.fetchJiaowuSchedule) {
+      return '当前环境暂未挂载实时教务课表接口。'
+    }
+    const xnm = typeof args.xnm === 'string' && args.xnm.trim() ? args.xnm.trim() : undefined
+    const xqm = typeof args.xqm === 'string' && args.xqm.trim() ? args.xqm.trim() : undefined
+    const res = await deps.fetchJiaowuSchedule({ xnm, xqm })
+    if (!res.ok) return res.error || '获取教务课表失败'
+    const courses = res.courses || []
+    if (courses.length === 0) return `教务平台（${res.termTitle || '所选学期'}）暂无排课记录。`
+    const weekNames = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+    return `教务实时课表（${res.termTitle || '当前学期'} · ${courses.length} 条排课）：\n${courses
+      .slice(0, 60)
+      .map(c => `- ${c.kcmc} | ${weekNames[c.dayOfWeek || 0] || ''} 第${c.periodRange || '?'}节 | ${c.weeks || ''} | ${c.location || '未排教室'} | ${c.teacher || ''}`)
+      .join('\n')}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  }
+
+  if (name === 'get_canvas_assignment_detail') {
+    const courseId = String(args.course_id || '').trim()
+    if (!courseId) return '请提供 Canvas 课程 ID。'
+    if (!deps.getCanvasAssignmentDetail) return '当前环境暂未挂载 Canvas 作业详情接口。'
+    const res = await deps.getCanvasAssignmentDetail({
+      courseId,
+      assignmentId: args.assignment_id ? String(args.assignment_id).trim() : undefined,
+      query: typeof args.query === 'string' ? args.query.trim() || undefined : undefined
+    })
+    if (!res.ok) return res.error || '获取 Canvas 作业详情失败'
+    if (res.assignments.length === 0) return `课程 #${courseId} 暂无匹配的作业信息。`
+    return `Canvas 课程 #${courseId} 作业详情（${res.assignments.length} 项）：\n${res.assignments
+      .slice(0, 20)
+      .map(a => {
+        const status = a.submitted ? (a.score != null ? `已评分(${a.score}/${a.pointsPossible ?? '-'})` : '已提交') : '未提交'
+        return `### ${a.name} (ID: ${a.id})\n- 截止：${a.dueAt || '无'} | 满分：${a.pointsPossible ?? '-'} | 状态：${status}\n- 要求：${a.descriptionText?.trim() || '（教师未填写正文说明）'}`
+      })
+      .join('\n\n')}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  }
+
+  if (name === 'get_app_settings') {
+    return [
+      `外观主题：${snap.theme === 'light' ? '浅色 (light)' : snap.theme === 'system' ? '跟随系统 (system)' : '深色 (dark)'}`,
+      `课程下载目录：${snap.localDestRoot || '系统下载目录/SJTU课程'}`,
+      `云盘保存目录：${snap.cloudDestRoot || '/SJTU课程'}`,
+      `默认保存方式：${snap.downloadMode || 'local'}`,
+      `并发下载数：${snap.concurrency ?? 3}`,
+      `限速设置：${snap.maxDownloadSpeedKBps ? `${snap.maxDownloadSpeedKBps} KB/s` : '不限速 (0)'}`,
+      `DDL 截止提醒：${snap.ddlReminderEnabled === false ? '关闭' : `开启（提前 ${snap.ddlReminderHoursBefore ?? 24} 小时）`}`,
+      `默认 AI 服务：${snap.aiProviderPreset || 'qoder'} / 模型=${snap.aiModel || '自动选择'}`,
+      `PPT 保留原图：${snap.pptSaveImages ? '开启' : '关闭'}｜自动更新下载：${snap.autoDownloadUpdate === false ? '关闭' : '开启'}｜重名策略：${snap.fileConflictStrategy || 'skip'}`
+    ].join('\n')
+  }
+
   return `未知只读工具：${name}`
 }
 
@@ -1148,6 +1860,49 @@ export async function executeMcpToolCall(
  * - L0_NAV：白名单校验后触发应用内导航跳转
  * - L1_CONFIRM：通过 ApprovalGate 暂停等待用户手动点「确认执行」，拒绝/取消则绝不执行
  */
+async function requestAndRunL1Action<T extends { ok: boolean; error?: string }>(opts: {
+  toolName: string
+  label: string
+  title: string
+  summary: string
+  details: string[]
+  danger?: boolean
+  editableDir?: string
+  signal?: AbortSignal
+  approvalGate: ApprovalGate
+  onApprovalRequired?: (approval: AiPendingApproval) => void
+  onApprovalResolved?: (approval: AiPendingApproval) => void
+  unavailableMessage: string
+  cancelMessage: string
+  run?: (overrides?: ApprovalResolutionOverrides) => Promise<T>
+  formatSuccess: (res: T) => string
+}): Promise<{ ok: boolean; output: string; label: string; approval?: AiPendingApproval }> {
+  const decision = await opts.approvalGate.requestApproval({
+    toolName: opts.toolName,
+    title: opts.title,
+    summary: opts.summary,
+    details: opts.details,
+    danger: opts.danger,
+    editableDir: opts.editableDir,
+    signal: opts.signal,
+    onRequired: a => opts.onApprovalRequired?.(a),
+    onResolved: a => opts.onApprovalResolved?.(a)
+  })
+  if (!decision.approved) {
+    return { ok: false, output: opts.cancelMessage, label: opts.label, approval: decision.approval }
+  }
+  if (!opts.run) {
+    return { ok: false, output: opts.unavailableMessage, label: opts.label, approval: decision.approval }
+  }
+  const execRes = await opts.run(decision.overrides)
+  return {
+    ok: execRes.ok,
+    output: execRes.ok ? opts.formatSuccess(execRes) : execRes.error || '操作执行失败',
+    label: opts.label,
+    approval: decision.approval
+  }
+}
+
 export async function executeCopilotToolCall(opts: {
   name: string
   args: Record<string, unknown>
@@ -1156,6 +1911,9 @@ export async function executeCopilotToolCall(opts: {
   questionGate?: QuestionGate
   signal?: AbortSignal
   onNavigate?: (target: PendingJumpTarget) => void
+  onFeedbackPrefill?: (prefill: FeedbackModalPrefill) => void
+  onPreferencesUpdated?: (patch: CopilotPreferencesPatch) => void
+  onRefreshTriggered?: (target: CopilotRefreshTarget) => void
   onApprovalRequired?: (approval: AiPendingApproval) => void
   onApprovalResolved?: (approval: AiPendingApproval) => void
   onQuestionRequired?: (prompt: AiUserQuestionPrompt) => void
@@ -1220,6 +1978,80 @@ export async function executeCopilotToolCall(opts: {
         label: res.answered ? '已确认用户选择' : '用户已跳过提问',
         question: res.prompt
       }
+    }
+
+    if (opts.name === 'open_feedback_form') {
+      const rawType = String(opts.args.type || 'other').trim() as FeedbackType
+      const allowedTypes = new Set<FeedbackType>(['bug', 'feature', 'auth', 'ai', 'other'])
+      const feedbackType: FeedbackType = allowedTypes.has(rawType) ? rawType : 'other'
+      const description = String(opts.args.description || '').trim()
+      const steps = typeof opts.args.steps === 'string' ? opts.args.steps.trim() : ''
+      if (!description) {
+        return { ok: false, output: '参数不足：open_feedback_form 需要整理后的问题描述（description）。', label }
+      }
+      const prefill: FeedbackModalPrefill = {
+        type: feedbackType,
+        description,
+        ...(steps ? { steps } : {})
+      }
+      opts.onFeedbackPrefill?.(prefill)
+      return {
+        ok: true,
+        output: '已整理反馈内容并弹出预填好的「提交反馈与建议」窗口，用户可在核对脱敏日志和联系方式后自行点击提交。',
+        label
+      }
+    }
+
+    if (opts.name === 'open_local_path') {
+      if (!opts.deps.openLocalPath) {
+        return { ok: false, output: '当前环境暂不支持打开本地文件管理器。', label }
+      }
+      const relPath = typeof opts.args.rel_path === 'string' ? opts.args.rel_path.trim() : undefined
+      const revealInFolder = opts.args.reveal_in_folder !== false
+      const res = await opts.deps.openLocalPath({ relPath: relPath || undefined, revealInFolder })
+      return {
+        ok: res.ok,
+        output: res.ok ? `已定位并打开：${res.resolvedPath || '课程下载目录'}` : res.error || '打开目录失败',
+        label
+      }
+    }
+
+    if (opts.name === 'open_cloud_web') {
+      if (!opts.deps.openCloudWeb) {
+        return { ok: false, output: '当前环境暂未挂载交大云盘网页打开桥接。', label }
+      }
+      const cloudPath = typeof opts.args.path === 'string' ? opts.args.path.trim() : undefined
+      const res = await opts.deps.openCloudWeb({ path: cloudPath })
+      return {
+        ok: res.ok,
+        output: res.ok ? '已为您打开交大云盘网页端。' : res.error || '打开云盘网页端失败',
+        label
+      }
+    }
+
+    if (opts.name === 'check_app_update') {
+      if (!opts.deps.checkAppUpdate) {
+        return { ok: false, output: '当前环境暂未接入应用更新检查服务。', label }
+      }
+      const res = await opts.deps.checkAppUpdate({ force: opts.args.force !== false })
+      if (!res.ok) return { ok: false, output: res.error || '检查更新失败', label }
+      return {
+        ok: true,
+        output: res.hasUpdate
+          ? `发现新版本 ${res.latestVersion}（当前 ${res.currentVersion}）\n${res.notes || ''}`.trim()
+          : `当前已是最新版本 ${res.currentVersion || ''}。`,
+        label
+      }
+    }
+
+    if (opts.name === 'refresh_courses_or_schedule') {
+      const target = String(opts.args.target || '') as CopilotRefreshTarget
+      const allowed = new Set<CopilotRefreshTarget>(['canvas', 'audited', 'cnmooc', 'schedule', 'cloudpan', 'library'])
+      if (!allowed.has(target)) {
+        return { ok: false, output: `不支持的刷新目标：${target}`, label }
+      }
+      opts.onRefreshTriggered?.(target)
+      return { ok: true, output: `已触发刷新「${target}」最新数据。`, label }
     }
 
     const tab = String(opts.args.tab || '') as ActiveTab
@@ -1398,34 +2230,36 @@ export async function executeCopilotToolCall(opts: {
   }
 
   if (opts.name === 'control_transfer') {
-    const action = opts.args.action === 'resume' ? 'resume' : opts.args.action === 'pause' ? 'pause' : null
+    const action =
+      opts.args.action === 'resume' || opts.args.action === 'pause' || opts.args.action === 'cancel'
+        ? opts.args.action
+        : null
     if (!action) {
-      return { ok: false, output: '非法参数：action 仅允许 pause 或 resume。', label }
+      return { ok: false, output: '非法参数：action 仅允许 pause、resume 或 cancel。', label }
     }
     const taskId = typeof opts.args.task_id === 'string' && opts.args.task_id.trim() ? opts.args.task_id.trim() : undefined
-    const decision = await opts.approvalGate.requestApproval({
+    return requestAndRunL1Action({
       toolName: opts.name,
-      title: action === 'pause' ? '暂停下载任务' : '恢复下载任务',
-      summary: taskId ? `目标任务 ID：${taskId}` : '作用范围：当前全部活动传输任务',
-      details: [action === 'pause' ? '将暂停所选进行中的下载/转存任务' : '将继续所选已暂停的下载/转存任务'],
-      signal: opts.signal,
-      onRequired: a => opts.onApprovalRequired?.(a),
-      onResolved: a => opts.onApprovalResolved?.(a)
-    })
-
-    if (!decision.approved) {
-      return { ok: false, output: '用户取消了此次传输控制操作。', label, approval: decision.approval }
-    }
-    if (!opts.deps.controlTransfer) {
-      return { ok: false, output: '传输控制接口暂不可用。', label, approval: decision.approval }
-    }
-    const execRes = await opts.deps.controlTransfer({ action, taskId })
-    return {
-      ok: execRes.ok,
-      output: execRes.ok ? execRes.message || '操作已完成。' : execRes.error || '传输控制失败',
       label,
-      approval: decision.approval
-    }
+      title: action === 'cancel' ? '高危操作确认：取消下载任务' : action === 'pause' ? '暂停下载任务' : '恢复下载任务',
+      summary: taskId ? `目标任务 ID：${taskId}` : '作用范围：当前全部活动传输任务',
+      details: [
+        action === 'cancel'
+          ? '取消后未完成的分片进度将终止，已落盘的历史文件不受影响'
+          : action === 'pause'
+            ? '将暂停所选进行中的下载/转存任务'
+            : '将继续所选已暂停的下载/转存任务'
+      ],
+      danger: action === 'cancel',
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '传输控制接口暂不可用。',
+      cancelMessage: '用户取消了此次传输控制操作。',
+      run: () => opts.deps.controlTransfer!({ action, taskId }),
+      formatSuccess: execRes => execRes.message || '操作已完成。'
+    })
   }
 
   if (opts.name === 'export_markdown_note') {
@@ -1552,6 +2386,420 @@ export async function executeCopilotToolCall(opts: {
       label,
       approval: decision.approval
     }
+  }
+
+  if (opts.name === 'download_cloud_entries') {
+    const rawEntries = Array.isArray(opts.args.entries) ? opts.args.entries.slice(0, 30) : []
+    const entries = rawEntries
+      .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+      .map(it => ({
+        path: `/${String(it.path || '').trim().replace(/^\/+/, '')}`,
+        type: (it.type === 'dir' ? 'dir' : 'file') as 'dir' | 'file',
+        ...(typeof it.name === 'string' && it.name.trim() ? { name: it.name.trim() } : {}),
+        ...(typeof it.size === 'number' && Number.isFinite(it.size) ? { size: it.size } : {})
+      }))
+      .filter(it => it.path.length > 1 && !it.path.includes('..'))
+    if (entries.length === 0) {
+      return { ok: false, output: '参数不足：请指定至少一个有效的云盘文件路径。', label }
+    }
+    const rawDir = typeof opts.args.local_dest_dir === 'string' ? opts.args.local_dest_dir.trim() : ''
+    let validatedDir: string | undefined
+    if (rawDir) {
+      const check = validateSafeLocalDownloadDir(rawDir)
+      if (!check.ok) return { ok: false, output: check.error || '本地目录未通过安全校验', label }
+      validatedDir = check.resolvedPath
+    }
+    const snap = opts.deps.getSnapshot()
+    const displayDir = validatedDir || snap.localDestRoot || '系统下载目录/SJTU课程'
+    const useSubfolder = opts.args.use_subfolder === true
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: `从交大云盘下载 ${entries.length} 项内容`,
+      summary: `本地保存至：${displayDir}`,
+      details: entries.slice(0, 8).map(e => `[${e.type === 'dir' ? '目录' : '文件'}] ${e.path}`),
+      editableDir: displayDir,
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '交大云盘下载服务暂不可用。',
+      cancelMessage: '用户取消了云盘下载操作。',
+      run: async overrides => {
+        let finalDir = validatedDir
+        if (overrides?.localDestDir?.trim()) {
+          const check = validateSafeLocalDownloadDir(overrides.localDestDir)
+          if (!check.ok) return { ok: false, error: check.error || '改选的目录未通过安全校验' }
+          finalDir = check.resolvedPath
+        }
+        return opts.deps.downloadCloudEntries!({ entries, localDestDir: finalDir, useSubfolder })
+      },
+      formatSuccess: res => res.message || `已提交 ${res.count ?? entries.length} 项云盘下载任务。`
+    })
+  }
+
+  if (opts.name === 'manage_cloud_drive') {
+    const action = String(opts.args.action || '') as 'mkdir' | 'rename' | 'move' | 'delete' | 'restore_trash'
+    if (!['mkdir', 'rename', 'move', 'delete', 'restore_trash'].includes(action)) {
+      return { ok: false, output: `不支持的云盘操作：${action}`, label }
+    }
+    const rawTarget = typeof opts.args.target_path === 'string' ? opts.args.target_path.trim() : ''
+    const targetPath = rawTarget ? `/${rawTarget.replace(/^\/+/, '').replace(/\/+$/, '')}` : undefined
+    const rawDest = typeof opts.args.dest_dir === 'string' ? opts.args.dest_dir.trim() : ''
+    const destDir = rawDest ? `/${rawDest.replace(/^\/+/, '').replace(/\/+$/, '')}` : undefined
+    const newName = typeof opts.args.new_name === 'string' ? opts.args.new_name.trim() : undefined
+    const trashId = typeof opts.args.trash_id === 'string' ? opts.args.trash_id.trim() : undefined
+    if ([targetPath, destDir].some(p => p?.includes('..'))) {
+      return { ok: false, output: '安全拦截：云盘路径不得包含上级目录引用 (..)。', label }
+    }
+    if (action !== 'restore_trash' && (!targetPath || targetPath === '/')) {
+      return { ok: false, output: '安全拦截：必须指定具体的云盘文件或子目录路径，不允许直接操作云盘根目录。', label }
+    }
+    if (action === 'rename' && (!newName || /[\\/]/.test(newName) || newName.includes('..'))) {
+      return { ok: false, output: '重命名参数不合法：new_name 不能包含路径分隔符或 ..。', label }
+    }
+    if (action === 'move' && !destDir) {
+      return { ok: false, output: '移动云盘文件需要提供目标文件夹 dest_dir。', label }
+    }
+    if (action === 'restore_trash' && !trashId) {
+      return { ok: false, output: '还原云盘回收站需要提供条目 trash_id。', label }
+    }
+    const isHighRisk = action === 'delete' || action === 'move'
+    const titleMap: Record<typeof action, string> = {
+      mkdir: '在交大云盘新建目录',
+      rename: '重命名交大云盘条目',
+      move: '高危操作确认：移动交大云盘条目',
+      delete: '高危操作确认：以下云盘内容将移入回收站',
+      restore_trash: '从交大云盘回收站还原内容'
+    }
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: titleMap[action],
+      summary: action === 'restore_trash' ? `回收站条目 ID：${trashId}` : `云盘路径：${targetPath}`,
+      details: [
+        ...(newName ? [`新名称：${newName}`] : []),
+        ...(destDir ? [`目标文件夹：${destDir}`] : []),
+        action === 'delete'
+          ? '说明：仅移至交大云盘回收站，绝不彻底粉碎，可随时还原'
+          : '确认后将向交大云盘发起对应操作'
+      ],
+      danger: isHighRisk,
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '交大云盘操作接口暂不可用（请检查是否已连接云盘）。',
+      cancelMessage: '用户取消了此项云盘操作。',
+      run: () =>
+        opts.deps.manageCloudDrive!({
+          action,
+          targetPath,
+          newName,
+          destDir,
+          isDir: typeof opts.args.is_dir === 'boolean' ? opts.args.is_dir : undefined,
+          trashId
+        }),
+      formatSuccess: res => res.message || '云盘操作已完成。'
+    })
+  }
+
+  if (opts.name === 'manage_local_files') {
+    const action = String(opts.args.action || '') as 'rename' | 'move' | 'trash'
+    if (!['rename', 'move', 'trash'].includes(action)) {
+      return { ok: false, output: `不支持的本地文件操作：${action}`, label }
+    }
+    const relPath = typeof opts.args.rel_path === 'string' ? opts.args.rel_path.trim() : ''
+    if (!relPath) return { ok: false, output: '请提供相对于课程下载目录的 rel_path。', label }
+    const newName = typeof opts.args.new_name === 'string' ? opts.args.new_name.trim() : undefined
+    const destRelDir = typeof opts.args.dest_rel_dir === 'string' ? opts.args.dest_rel_dir.trim() : undefined
+    if (action === 'rename' && (!newName || /[\\/]/.test(newName) || newName === '.' || newName === '..')) {
+      return { ok: false, output: '重命名参数不合法：new_name 不能包含斜杠或 ..。', label }
+    }
+    if (action === 'move' && destRelDir === undefined) {
+      return { ok: false, output: '移动文件需要提供 dest_rel_dir（传空字符串表示移至下载根目录）。', label }
+    }
+    const snap = opts.deps.getSnapshot()
+    const rootHint = snap.localDestRoot || ''
+    if (rootHint) {
+      const srcCheck = resolveInsideLocalRoot(rootHint, relPath, { allowRoot: false })
+      if (!srcCheck.ok) return { ok: false, output: srcCheck.error || '源路径未通过目录越界校验', label }
+      if (action === 'move' && destRelDir !== undefined) {
+        const dstCheck = resolveInsideLocalRoot(rootHint, destRelDir, { allowRoot: true })
+        if (!dstCheck.ok) return { ok: false, output: dstCheck.error || '目标文件夹未通过目录越界校验', label }
+      }
+    }
+    const titleMap: Record<typeof action, string> = {
+      rename: '重命名本地课程文件',
+      move: '高危操作确认：整理移动本地课程文件',
+      trash: '高危操作确认：以下本地内容将移入回收站'
+    }
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: titleMap[action],
+      summary: `下载目录内路径：${relPath}`,
+      details: [
+        ...(newName ? [`重命名为：${newName}`] : []),
+        ...(destRelDir !== undefined ? [`移入子目录：${destRelDir || '下载根目录'}`] : []),
+        action === 'trash'
+          ? '安全护栏：仅调用系统回收站（可从电脑回收站还原），绝不直接粉碎，且严格限制在课程下载目录内'
+          : '安全护栏：严格限制在当前课程下载目录内部执行'
+      ],
+      danger: action === 'trash' || action === 'move',
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '本地文件管理接口暂不可用。',
+      cancelMessage: '用户取消了此次本地文件操作。',
+      run: () => opts.deps.manageLocalFiles!({ action, relPath, newName, destRelDir }),
+      formatSuccess: res => res.message || '本地课程文件操作已完成。'
+    })
+  }
+
+  if (opts.name === 'manage_resource_subscription') {
+    const action = String(opts.args.action || '') as 'save' | 'remove' | 'check' | 'fill'
+    if (!['save', 'remove', 'check', 'fill'].includes(action)) {
+      return { ok: false, output: `不支持的资源库操作：${action}`, label }
+    }
+    const id = typeof opts.args.id === 'string' && opts.args.id.trim() ? opts.args.id.trim() : undefined
+    const source = opts.args.source as 'canvas' | 'cnmooc' | 'audited' | undefined
+    const courseId = typeof opts.args.course_id === 'string' ? opts.args.course_id.trim() : undefined
+    const courseName = typeof opts.args.course_name === 'string' ? opts.args.course_name.trim() : undefined
+    if (action === 'save' && (!source || !courseId || !courseName)) {
+      return { ok: false, output: '保存资料库订阅需要 source、course_id 与 course_name。', label }
+    }
+    if (action !== 'save' && !id) {
+      return { ok: false, output: `操作 ${action} 需要提供订阅 ID（可先调用 query_resource_library 获取）。`, label }
+    }
+    const titleMap: Record<typeof action, string> = {
+      save: `保存课程自动订阅：${courseName}`,
+      remove: '高危操作确认：移除资料库课程订阅',
+      check: '立即检查资料库更新',
+      fill: '检查并补全历史遗漏文件'
+    }
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: titleMap[action],
+      summary: courseName ? `${source || ''} · ${courseName}` : `订阅 ID：${id}`,
+      details: [
+        action === 'remove'
+          ? '移除订阅后不再自动检查该课程更新，已下载的本地与云盘文件不会被删除'
+          : action === 'fill'
+            ? '将扫描课程全部历史文件并自动补全缺失项'
+            : action === 'check'
+              ? '立即比对线上新增或变更课件'
+              : `自动检查=${opts.args.enabled !== false ? '开启' : '暂停'}｜发现更新自动下载=${opts.args.auto_download ? '是' : '否'}`
+      ],
+      danger: action === 'remove',
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '资料库订阅服务暂不可用。',
+      cancelMessage: '用户取消了此次资料库操作。',
+      run: () =>
+        opts.deps.manageResourceSubscription!({
+          action,
+          id,
+          source,
+          courseId,
+          courseName,
+          term: typeof opts.args.term === 'string' ? opts.args.term.trim() : undefined,
+          files: typeof opts.args.files === 'boolean' ? opts.args.files : undefined,
+          videos: typeof opts.args.videos === 'boolean' ? opts.args.videos : undefined,
+          perspective: opts.args.perspective as 'teacher' | 'ppt' | 'all' | undefined,
+          enabled: typeof opts.args.enabled === 'boolean' ? opts.args.enabled : undefined,
+          autoDownload: typeof opts.args.auto_download === 'boolean' ? opts.args.auto_download : undefined,
+          intervalMinutes: typeof opts.args.interval_minutes === 'number' ? opts.args.interval_minutes : undefined
+        }),
+      formatSuccess: res => res.message || `资料库操作已完成${typeof res.count === 'number' ? `（处理 ${res.count} 项）` : ''}。`
+    })
+  }
+
+  if (opts.name === 'summarize_lecture_note') {
+    const platform = String(opts.args.platform || '') as 'canvas' | 'audited'
+    const courseId = String(opts.args.course_id || '').trim()
+    const courseName = String(opts.args.course_name || '').trim()
+    const lectureTitle = String(opts.args.lecture_title || '').trim()
+    if (!['canvas', 'audited'].includes(platform) || !courseId || !courseName || !lectureTitle) {
+      return { ok: false, output: '参数不完整：需要 platform、course_id、course_name 与 lecture_title。', label }
+    }
+    const saveToFile = opts.args.save_to_file !== false
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: '生成课程总结笔记',
+      summary: `${courseName} · ${lectureTitle}`,
+      details: [
+        saveToFile ? '将基于课堂语音逐字稿与 PPT 要点生成结构化笔记，并保存至课程目录' : '仅生成课堂总结并返回给对话使用'
+      ],
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '课堂 AI 总结管线暂不可用。',
+      cancelMessage: '用户取消了生成课程总结笔记。',
+      run: () =>
+        opts.deps.summarizeLectureNote!({
+          platform,
+          courseId,
+          courseName,
+          term: typeof opts.args.term === 'string' ? opts.args.term.trim() : undefined,
+          lectureTitle,
+          videoCourseId: opts.args.video_course_id ? String(opts.args.video_course_id) : undefined,
+          ivsVideoId: opts.args.ivs_video_id ? String(opts.args.ivs_video_id) : undefined,
+          auditedRefId: typeof opts.args.audited_ref_id === 'number' ? opts.args.audited_ref_id : undefined,
+          auditedVideoId: typeof opts.args.audited_video_id === 'number' ? opts.args.audited_video_id : undefined,
+          saveToFile,
+          saveMode: opts.args.save_mode as DownloadMode | undefined,
+          style: opts.args.style as AiSummaryStyle | undefined
+        }),
+      formatSuccess: res => {
+        const loc = [res.filePath ? `本地：${res.filePath}` : '', res.cloudPath ? `云盘：${res.cloudPath}` : '']
+          .filter(Boolean)
+          .join('｜')
+        return `已生成「${lectureTitle}」课程总结笔记${loc ? `（${loc}）` : ''}。\n\n${(res.markdown || '').slice(0, 2500)}`.trim()
+      }
+    })
+  }
+
+  if (opts.name === 'export_schedule_or_journal') {
+    const target = opts.args.target === 'journal' ? 'journal' : opts.args.target === 'ics' ? 'ics' : null
+    if (!target) return { ok: false, output: '参数错误：target 必须为 ics 或 journal。', label }
+    const format = opts.args.format === 'zip' ? 'zip' : 'md'
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: target === 'journal' ? '导出每日日记学习手账' : '导出 .ics 标准课程日历',
+      summary: target === 'journal' ? `导出格式：${format.toUpperCase()}` : '包含课程安排、讲座与待办截止时间',
+      details: ['确认后将弹出系统「另存为」窗口，由你确认最终保存位置'],
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '导出服务暂不可用。',
+      cancelMessage: '用户取消了导出操作。',
+      run: () =>
+        opts.deps.exportScheduleOrJournal!({
+          target,
+          format,
+          startDate: typeof opts.args.start_date === 'string' ? opts.args.start_date.trim() : undefined,
+          endDate: typeof opts.args.end_date === 'string' ? opts.args.end_date.trim() : undefined,
+          includeCourses: typeof opts.args.include_courses === 'boolean' ? opts.args.include_courses : true,
+          includeActivities: typeof opts.args.include_activities === 'boolean' ? opts.args.include_activities : true,
+          includeAssignments: typeof opts.args.include_assignments === 'boolean' ? opts.args.include_assignments : true,
+          includePersonalTodos:
+            typeof opts.args.include_personal_todos === 'boolean' ? opts.args.include_personal_todos : true,
+          includeJournalSummary: opts.args.include_journal_summary === true
+        }),
+      formatSuccess: res => `已成功导出（共 ${res.count ?? 0} 条）至：${res.filePath || '所选路径'}`
+    })
+  }
+
+  if (opts.name === 'sync_planner_to_cloud') {
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: '备份并同步日程与日记到云盘',
+      summary: '将个人待办与每日日记归档至交大云盘并拉取合并云端改动',
+      details: ['要求交大云盘处于已连接状态，绝不会删除你本地的手写正文'],
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '云盘同步服务暂不可用。',
+      cancelMessage: '用户取消了云盘同步操作。',
+      run: () => opts.deps.syncPlannerToCloud!(),
+      formatSuccess: res => res.message || `已完成备份并同步至云盘（处理 ${res.uploadedFiles ?? 0} 份数据）。`
+    })
+  }
+
+  if (opts.name === 'update_app_preferences') {
+    const patch: CopilotPreferencesPatch = {}
+    const details: string[] = []
+    if (opts.args.theme === 'dark' || opts.args.theme === 'light' || opts.args.theme === 'system') {
+      patch.theme = opts.args.theme
+      details.push(
+        `外观主题 → ${
+          opts.args.theme === 'light' ? '浅色' : opts.args.theme === 'system' ? '跟随系统' : '深色'
+        }`
+      )
+    }
+    if (typeof opts.args.local_dest_dir === 'string' && opts.args.local_dest_dir.trim()) {
+      const check = validateSafeLocalDownloadDir(opts.args.local_dest_dir.trim())
+      if (!check.ok || !check.resolvedPath) {
+        return { ok: false, output: check.error || '课程下载目录未通过安全校验', label }
+      }
+      patch.localDestRoot = check.resolvedPath
+      details.push(`课程下载目录 → ${check.resolvedPath}`)
+    }
+    if (typeof opts.args.cloud_dest_dir === 'string' && opts.args.cloud_dest_dir.trim()) {
+      const raw = opts.args.cloud_dest_dir.trim()
+      if (raw.includes('..')) return { ok: false, output: '云盘根目录不可包含 ..。', label }
+      patch.cloudDestRoot = `/${raw.replace(/^\/+/, '').replace(/\/+$/, '')}`
+      details.push(`云盘根目录 → ${patch.cloudDestRoot}`)
+    }
+    if (opts.args.download_mode === 'local' || opts.args.download_mode === 'cloud' || opts.args.download_mode === 'both') {
+      patch.downloadMode = opts.args.download_mode
+      details.push(`默认下载去向 → ${patch.downloadMode}`)
+    }
+    if (typeof opts.args.concurrency === 'number' && Number.isFinite(opts.args.concurrency)) {
+      patch.concurrency = Math.max(1, Math.min(8, Math.round(opts.args.concurrency)))
+      details.push(`同时下载数 → ${patch.concurrency}`)
+    }
+    if (typeof opts.args.max_download_speed_kbps === 'number' && Number.isFinite(opts.args.max_download_speed_kbps)) {
+      patch.maxDownloadSpeedKBps = Math.max(0, Math.round(opts.args.max_download_speed_kbps))
+      details.push(`全局限速 → ${patch.maxDownloadSpeedKBps === 0 ? '不限速' : `${patch.maxDownloadSpeedKBps} KB/s`}`)
+    }
+    if (typeof opts.args.ddl_reminder_enabled === 'boolean') {
+      patch.ddlReminderEnabled = opts.args.ddl_reminder_enabled
+      details.push(`DDL 提醒 → ${patch.ddlReminderEnabled ? '开启' : '关闭'}`)
+    }
+    if (typeof opts.args.ddl_reminder_hours_before === 'number' && Number.isFinite(opts.args.ddl_reminder_hours_before)) {
+      patch.ddlReminderHoursBefore = Math.max(1, Math.min(168, Math.round(opts.args.ddl_reminder_hours_before)))
+      details.push(`DDL 提前提醒 → ${patch.ddlReminderHoursBefore} 小时`)
+    }
+    if (typeof opts.args.ai_model === 'string' && opts.args.ai_model.trim()) {
+      patch.aiModel = opts.args.ai_model.trim().slice(0, 120)
+      details.push(`默认 AI 模型 → ${patch.aiModel}`)
+    }
+    if (typeof opts.args.ppt_save_images === 'boolean') {
+      patch.pptSaveImages = opts.args.ppt_save_images
+      details.push(`PPT 保留原图 → ${patch.pptSaveImages ? '开启' : '关闭'}`)
+    }
+    if (typeof opts.args.auto_download_update === 'boolean') {
+      patch.autoDownloadUpdate = opts.args.auto_download_update
+      details.push(`后台自动下载更新 → ${patch.autoDownloadUpdate ? '开启' : '关闭'}`)
+    }
+    if (opts.args.file_conflict_strategy === 'skip' || opts.args.file_conflict_strategy === 'overwrite') {
+      patch.fileConflictStrategy = opts.args.file_conflict_strategy
+      details.push(`重名文件策略 → ${patch.fileConflictStrategy === 'overwrite' ? '覆盖' : '跳过'}`)
+    }
+    if (details.length === 0) {
+      return { ok: false, output: '未提供有效的可修改配置项。', label }
+    }
+    return requestAndRunL1Action({
+      toolName: opts.name,
+      label,
+      title: '修改应用设置',
+      summary: `即将更新 ${details.length} 项设置`,
+      details,
+      signal: opts.signal,
+      approvalGate: opts.approvalGate,
+      onApprovalRequired: opts.onApprovalRequired,
+      onApprovalResolved: opts.onApprovalResolved,
+      unavailableMessage: '应用设置桥接服务暂不可用。',
+      cancelMessage: '用户取消了应用设置修改。',
+      run: async () => {
+        const res = await opts.deps.updateAppPreferences!(patch)
+        if (res.ok) opts.onPreferencesUpdated?.(res.applied)
+        return res
+      },
+      formatSuccess: res => res.message || `已更新应用设置（${details.join('；')}）。`
+    })
   }
 
   return { ok: false, output: `未处理的工具：${opts.name}`, label }

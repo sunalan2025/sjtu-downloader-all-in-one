@@ -392,6 +392,129 @@ function checkedStrings(value: unknown): string[] {
   return [...new Set(value)]
 }
 
+export function getBackupStatusSummary(): {
+  updateCourseCount: number
+  recoverableCount: number
+  storageError?: string
+} {
+  const catalog = store()
+  return {
+    updateCourseCount: Object.values(catalog.data.subscriptions).filter(sub =>
+      sub.owner === currentBackupOwner() && pendingSubscriptionResources(sub, Object.values(catalog.data.resources)).length > 0
+    ).length,
+    recoverableCount: Object.values(catalog.data.tasks).filter(
+      t =>
+        t.owner === currentBackupOwner() &&
+        (t.recovered || t.progress.state === 'error') &&
+        !['done', 'skipped', 'cancelled'].includes(t.progress.state)
+    ).length,
+    storageError: catalog.storageError
+  }
+}
+
+export async function listBackupCoursesForUser(source: 'canvas' | 'cnmooc' | 'audited') {
+  if (!['canvas', 'cnmooc', 'audited'].includes(source)) throw Error('未知课程来源')
+  await requireAccount()
+  return listBackupCourses(source)
+}
+
+export async function saveBackupSubscription(
+  input: Parameters<BackupApi['saveSubscription']>[0]
+): Promise<{ ok: boolean }> {
+  const owner = await requireAccount()
+  const catalog = store()
+  if (
+    !input ||
+    !input.course ||
+    !['canvas', 'cnmooc', 'audited'].includes(input.course.source) ||
+    !/^[\w-]{1,100}$/.test(input.course.id) ||
+    typeof input.course.name !== 'string' ||
+    input.course.name.length > 300 ||
+    input.course.key !== `${input.course.source}:${input.course.id}`
+  )
+    throw Error('课程信息不合法')
+  if (
+    !input.selection ||
+    (!input.selection.files && !input.selection.videos) ||
+    !['teacher', 'ppt', 'all'].includes(input.selection.perspective)
+  )
+    throw Error('请选择要订阅的资源类型')
+  if (input.course.source === 'audited' && !input.selection.videos) throw Error('旁听课程仅提供视频订阅')
+  const options = input.options && { ...input.options }
+  if (options && options.mode !== 'cloud' && !options.localDestRoot) options.localDestRoot = getDefaultLocalDownloadsDir()
+  if (
+    !options ||
+    !['local', 'cloud', 'both'].includes(options.mode || '') ||
+    (options.mode !== 'cloud' && (!options.localDestRoot || !isAbsolute(options.localDestRoot)))
+  )
+    throw Error('请在设置中选择有效的本地保存目录和保存模式')
+  for (const value of [
+    options.localDestRoot,
+    options.cloudDestRoot,
+    options.namingTemplate,
+    options.privateWorker?.endpointUrl,
+    options.privateWorker?.serverDownloadDir
+  ]) {
+    if (value !== undefined && (typeof value !== 'string' || value.length > 2048)) throw Error('保存配置不合法')
+  }
+  if (options.privateWorker?.enabled) {
+    const endpoint = new URL(
+      /^https?:\/\//i.test(options.privateWorker.endpointUrl)
+        ? options.privateWorker.endpointUrl
+        : `http://${options.privateWorker.endpointUrl}`
+    )
+    if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !['http:', 'https:'].includes(endpoint.protocol))
+      throw Error('中转地址不能包含密码、查询参数或片段，请将密钥保存在专用设置中')
+    if (!['cloudpan', 'server_local'].includes(options.privateWorker.storageMode || 'cloudpan')) throw Error('未知中转存储模式')
+    options.privateWorker.endpointUrl = endpoint.toString().replace(/\/+$/, '')
+  }
+  if (!Number.isFinite(input.intervalMinutes) || input.intervalMinutes < 5 || input.intervalMinutes > 10_080)
+    throw Error('检查间隔应在 5 分钟至 7 天之间')
+  if (Object.values(catalog.data.subscriptions).filter(s => s.owner === owner).length >= 100 && !input.id)
+    throw Error('最多保存 100 个课程订阅')
+  const old = input.id
+    ? ownSubscription(input.id)
+    : Object.values(catalog.data.subscriptions).find(s => s.owner === owner && s.course.key === input.course.key)
+  if (old && busy.has(old.id)) throw Error('请等待本次检查完成后再修改订阅')
+  catalog.saveSubscription({
+    ...old,
+    id: old?.id,
+    owner,
+    course: {
+      key: input.course.key,
+      id: input.course.id,
+      name: input.course.name,
+      source: input.course.source,
+      term: typeof input.course.term === 'string' ? input.course.term.slice(0, 100) : undefined
+    },
+    selection: { files: !!input.selection.files, videos: !!input.selection.videos, perspective: input.selection.perspective },
+    options: safeOptions(options),
+    enabled: !!input.enabled,
+    autoDownload: !!input.autoDownload,
+    intervalMinutes: Math.floor(input.intervalMinutes),
+    nextCheckAt: Date.now(),
+    added: old?.added || 0,
+    updated: old?.updated || 0
+  })
+  notifyBackupChanged()
+  return { ok: true }
+}
+
+export function removeBackupSubscription(id: string): { ok: boolean } {
+  const catalog = store()
+  const sub = ownSubscription(id)
+  if (busy.has(sub.id)) throw Error('请等待本次检查完成后再移除订阅')
+  delete catalog.data.subscriptions[sub.id]
+  catalog.markDirty()
+  catalog.flush()
+  notifyBackupChanged()
+  return { ok: true }
+}
+
+export async function checkBackupSubscription(id: string, fill = false): Promise<BackupResult> {
+  return checkSubscription(id, fill)
+}
+
 export function initializeBackupService(): void {
   const catalog = new BackupCatalog(join(app.getPath('userData'), 'resource-catalog-v1.json'), value => {
     if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text'))
@@ -436,112 +559,15 @@ export function initializeBackupService(): void {
     })
   }
   handle('snapshot', backupSnapshot)
-  handle('status', () => ({
-    updateCourseCount: Object.values(catalog.data.subscriptions).filter(sub =>
-      sub.owner === currentBackupOwner() && pendingSubscriptionResources(sub, Object.values(catalog.data.resources)).length > 0
-    ).length,
-    recoverableCount: Object.values(catalog.data.tasks).filter(
-      t =>
-        t.owner === currentBackupOwner() &&
-        (t.recovered || t.progress.state === 'error') &&
-        !['done', 'skipped', 'cancelled'].includes(t.progress.state)
-    ).length,
-    storageError: catalog.storageError
+  handle('status', () => getBackupStatusSummary())
+  handle('courses', async source => ({
+    ok: true,
+    courses: await listBackupCoursesForUser(source)
   }))
-  handle('courses', async source => {
-    if (!['canvas', 'cnmooc', 'audited'].includes(source)) throw Error('未知课程来源')
-    await requireAccount()
-    return { ok: true, courses: await listBackupCourses(source) }
-  })
-  handle('save-subscription', async (input: Parameters<BackupApi['saveSubscription']>[0]) => {
-    const owner = await requireAccount()
-    if (
-      !input ||
-      !input.course ||
-      !['canvas', 'cnmooc', 'audited'].includes(input.course.source) ||
-      !/^[\w-]{1,100}$/.test(input.course.id) ||
-      typeof input.course.name !== 'string' ||
-      input.course.name.length > 300 ||
-      input.course.key !== `${input.course.source}:${input.course.id}`
-    )
-      throw Error('课程信息不合法')
-    if (
-      !input.selection ||
-      (!input.selection.files && !input.selection.videos) ||
-      !['teacher', 'ppt', 'all'].includes(input.selection.perspective)
-    )
-      throw Error('请选择要订阅的资源类型')
-    if (input.course.source === 'audited' && !input.selection.videos) throw Error('旁听课程仅提供视频订阅')
-    const options = input.options && { ...input.options }
-    if (options && options.mode !== 'cloud' && !options.localDestRoot) options.localDestRoot = getDefaultLocalDownloadsDir()
-    if (
-      !options ||
-      !['local', 'cloud', 'both'].includes(options.mode || '') ||
-      (options.mode !== 'cloud' && (!options.localDestRoot || !isAbsolute(options.localDestRoot)))
-    )
-      throw Error('请在设置中选择有效的本地保存目录和保存模式')
-    for (const value of [
-      options.localDestRoot,
-      options.cloudDestRoot,
-      options.namingTemplate,
-      options.privateWorker?.endpointUrl,
-      options.privateWorker?.serverDownloadDir
-    ]) {
-      if (value !== undefined && (typeof value !== 'string' || value.length > 2048)) throw Error('保存配置不合法')
-    }
-    if (options.privateWorker?.enabled) {
-      const endpoint = new URL(
-        /^https?:\/\//i.test(options.privateWorker.endpointUrl)
-          ? options.privateWorker.endpointUrl
-          : `http://${options.privateWorker.endpointUrl}`
-      )
-      if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !['http:', 'https:'].includes(endpoint.protocol))
-        throw Error('中转地址不能包含密码、查询参数或片段，请将密钥保存在专用设置中')
-      if (!['cloudpan', 'server_local'].includes(options.privateWorker.storageMode || 'cloudpan')) throw Error('未知中转存储模式')
-      options.privateWorker.endpointUrl = endpoint.toString().replace(/\/+$/, '')
-    }
-    if (!Number.isFinite(input.intervalMinutes) || input.intervalMinutes < 5 || input.intervalMinutes > 10_080)
-      throw Error('检查间隔应在 5 分钟至 7 天之间')
-    if (Object.values(catalog.data.subscriptions).filter(s => s.owner === owner).length >= 100 && !input.id)
-      throw Error('最多保存 100 个课程订阅')
-    const old = input.id
-      ? ownSubscription(input.id)
-      : Object.values(catalog.data.subscriptions).find(s => s.owner === owner && s.course.key === input.course.key)
-    if (old && busy.has(old.id)) throw Error('请等待本次检查完成后再修改订阅')
-    catalog.saveSubscription({
-      ...old,
-      id: old?.id,
-      owner,
-      course: {
-        key: input.course.key,
-        id: input.course.id,
-        name: input.course.name,
-        source: input.course.source,
-        term: typeof input.course.term === 'string' ? input.course.term.slice(0, 100) : undefined
-      },
-      selection: { files: !!input.selection.files, videos: !!input.selection.videos, perspective: input.selection.perspective },
-      options: safeOptions(options),
-      enabled: !!input.enabled,
-      autoDownload: !!input.autoDownload,
-      intervalMinutes: Math.floor(input.intervalMinutes),
-      nextCheckAt: Date.now(),
-      added: old?.added || 0,
-      updated: old?.updated || 0
-    })
-    notifyBackupChanged()
-    return { ok: true }
-  })
-  handle('remove-subscription', id => {
-    const sub = ownSubscription(id)
-    if (busy.has(sub.id)) throw Error('请等待本次检查完成后再移除订阅')
-    delete catalog.data.subscriptions[sub.id]
-    catalog.markDirty()
-    catalog.flush()
-    notifyBackupChanged()
-    return { ok: true }
-  })
-  handle('check', id => checkSubscription(id))
-  handle('fill', id => checkSubscription(id, true))
+  handle('save-subscription', async (input: Parameters<BackupApi['saveSubscription']>[0]) => saveBackupSubscription(input))
+  handle('remove-subscription', id => removeBackupSubscription(id))
+  handle('check', id => checkBackupSubscription(id))
+  handle('fill', id => checkBackupSubscription(id, true))
   handle('recover', async ids => {
     let count = 0
     const errors: string[] = []

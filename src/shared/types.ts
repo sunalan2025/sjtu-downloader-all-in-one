@@ -850,7 +850,7 @@ export interface MaskedCredential {
 // 课表与日程管理 (calendar.sjtu.edu.cn / Canvas DDL)
 // ─────────────────────────────────────────────────────────────
 
-export type ScheduleViewMode = 'week' | 'semester' | 'todo'
+export type ScheduleViewMode = 'week' | 'semester' | 'todo' | 'journal'
 
 /** 统一待办 / DDL 条目 */
 export interface TodoItem {
@@ -1146,6 +1146,8 @@ export interface AiPendingApproval {
   title: string
   summary: string
   details: string[]
+  /** 是否为高危确认操作（如移入回收站、云盘删改/移动、移除订阅），前端展示红色风险确认卡 */
+  danger?: boolean
   editableDir?: string
   queuedTaskIds?: string[]
   rolledBack?: boolean
@@ -1197,6 +1199,16 @@ export interface AiCopilotAppSnapshot {
   cloudDestRoot?: string
   localDestRoot?: string
   downloadMode?: DownloadMode
+  theme?: 'dark' | 'light' | 'system'
+  concurrency?: number
+  maxDownloadSpeedKBps?: number
+  ddlReminderEnabled?: boolean
+  ddlReminderHoursBefore?: number
+  aiProviderPreset?: AiProviderPreset
+  aiModel?: string
+  pptSaveImages?: boolean
+  autoDownloadUpdate?: boolean
+  fileConflictStrategy?: FileConflictStrategy
   canvasCourses: Array<{
     id: number | string
     name: string
@@ -1258,6 +1270,30 @@ export interface AiCopilotQueuedDownloadPayload {
   }>
 }
 
+export interface FeedbackModalPrefill {
+  type?: FeedbackType
+  description?: string
+  steps?: string
+  contact?: string
+}
+
+export interface CopilotPreferencesPatch {
+  theme?: 'dark' | 'light' | 'system'
+  localDestRoot?: string
+  cloudDestRoot?: string
+  downloadMode?: DownloadMode
+  concurrency?: number
+  maxDownloadSpeedKBps?: number
+  ddlReminderEnabled?: boolean
+  ddlReminderHoursBefore?: number
+  aiModel?: string
+  pptSaveImages?: boolean
+  autoDownloadUpdate?: boolean
+  fileConflictStrategy?: FileConflictStrategy
+}
+
+export type CopilotRefreshTarget = 'canvas' | 'audited' | 'cnmooc' | 'schedule' | 'cloudpan' | 'library'
+
 export interface AiCopilotStreamEvent {
   requestId: string
   sessionId: string
@@ -1270,6 +1306,9 @@ export interface AiCopilotStreamEvent {
     | 'question_required'
     | 'question_resolved'
     | 'navigate'
+    | 'feedback_prefill'
+    | 'preferences_updated'
+    | 'refresh_triggered'
     | 'delta'
     | 'compacted'
     | 'usage'
@@ -1281,6 +1320,9 @@ export interface AiCopilotStreamEvent {
   approval?: AiPendingApproval
   question?: AiUserQuestionPrompt
   jumpTarget?: PendingJumpTarget
+  feedbackPrefill?: FeedbackModalPrefill
+  preferencesPatch?: CopilotPreferencesPatch
+  refreshTarget?: CopilotRefreshTarget
   delta?: string
   usage?: AiTokenUsage
   message?: AiCopilotMessage
@@ -1400,6 +1442,7 @@ export interface ScheduleFetchResult {
   weeks?: ScheduleWeek[]
   currentWeek?: string
   semesterTitle?: string
+  partial?: boolean
   error?: string
 }
 

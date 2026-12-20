@@ -6,8 +6,8 @@ import {
   Notification,
   shell
 } from 'electron'
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, extname, isAbsolute, join, normalize } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, extname, isAbsolute, join, normalize } from 'node:path'
 import { tmpdir } from 'node:os'
 import { getDefaultLocalDownloadsDir, normalizeComparePath } from '../utils/paths'
 import { registerPlayableMediaPath, toMediaProtocolUrl } from '../utils/media-protocol'
@@ -40,24 +40,36 @@ import type {
   DownloadTaskSpec,
   FeedbackSubmitPayload,
   FeedbackSubmitResult,
+  IcsExportOptions,
   QoderAuthorizeResult,
   QoderQuotaSnapshot,
   QoderServiceStatus,
+  ScheduleEvent,
   TodoItem,
   UpdateCheckResult,
   PrivateWorkerTunnelConfig,
   PrivateWorkerTaskPayload
 } from '../../shared/types'
 import { V_SJTU_API } from '../../shared/types'
-import { cancelAll, cancelTask, pauseAll, pauseTask, resumeAll, resumeTask } from '../download-engine/local'
+import {
+  cancelAll,
+  cancelTask,
+  pauseAll,
+  pauseTask,
+  resumeAll,
+  resumeTask,
+  scheduleNext
+} from '../download-engine/local'
 import {
   cloudCancelAll,
   cloudCancelTask,
   cloudPauseAll,
   cloudPauseTask,
   cloudResumeAll,
-  cloudResumeTask
+  cloudResumeTask,
+  cloudScheduleNext
 } from '../download-engine/cloud'
+import { setConcurrency } from '../concurrency'
 import { getDownloadSnapshot } from '../download-engine/progress'
 import { startDownloadBatch } from './download-handlers'
 import { cancelAllWorkerTasks } from '../download-engine/worker-dispatch'
@@ -74,6 +86,7 @@ import {
 } from '../updater'
 import {
   buildCloudRemoteSegments,
+  globalSpeedLimiter,
   isSafeExternalUrl,
   resolveArchiveFolderSegments
 } from '../../shared/utils'
@@ -113,7 +126,9 @@ import {
   getCopilotAppSnapshot,
   globalApprovalGate,
   globalQuestionGate,
+  resolveInsideLocalRoot,
   updateCopilotAppSnapshot,
+  validateSafeLocalDownloadDir,
   type AppToolCourseItem,
   type AppToolRuntimeDeps
 } from '../ai/app-tool-registry'
@@ -138,18 +153,35 @@ import {
   type LecturePptSlideText
 } from '../ai/lecture-agent'
 import { ensureCanvasLtiToken, scanCanvasClassVideos, scanCourse } from '../canvas/scanner'
+import { fetchCourseAssignments } from '../canvas/assignment-download'
 import { resolveIvsVideoId } from '../canvas/video-tokens'
 import { getSession as getCanvasSession } from '../canvas/auth-sso'
 import { ensureCnmoocLogin } from '../cnmooc/orchestrator'
 import { fetchChapters as fetchCnmoocChapters } from '../cnmooc/api'
 import { getPlannerStore } from '../planner/planner-store'
+import { buildJournalExportPayload } from '../planner/journal-export'
+import { syncPlannerWithCloud } from '../planner/cloud-sync'
 import { broadcastPlannerChanged } from './planner-handlers'
+import { fetchAllScheduleEvents, fetchJiaowuSchedule } from '../schedule/schedule-fetcher'
+import { generateIcsWithStats } from '../schedule/ics-generator'
 import {
+  checkBackupSubscription,
+  removeBackupSubscription,
+  saveBackupSubscription
+} from '../backup/service'
+import {
+  createDirectory,
+  deleteCloudItem,
   getCachedUserToken,
   getSpaceInfo,
   listDirectoryContents,
+  renameCloudItem,
+  searchCloudGlobal,
   uploadLocalFileToCloud
 } from '../cloudpan'
+import { operateCloudEntries } from '../cloudpan/operations'
+import { listCloudTrash, mutateCloudTrash } from '../cloudpan/trash'
+import { downloadCloudEntries, openCloudInBrowser } from '../cloudpan-transfer'
 import { ensureVsjtuLogin, vsjtuFetch } from '../auth'
 import { sanitizeFsName } from '../canvas/api'
 import {
@@ -257,8 +289,7 @@ export function registerAppHandlers(): void {
     }
   })
 
-  // 标题栏按钮颜色跟随主题
-  ipcMain.handle('app:set-theme', (_e, theme: 'dark' | 'light') => {
+  const applyWindowThemeOverlay = (theme: 'dark' | 'light' | 'system'): void => {
     try {
       const w = getMainWindow()
       if (w && theme === 'light') {
@@ -267,6 +298,11 @@ export function registerAppHandlers(): void {
         w.setTitleBarOverlay({ color: '#121212', symbolColor: '#F5F5F5', height: 36 })
       }
     } catch { /* no titleBarOverlay configured — ignore */ }
+  }
+
+  // 标题栏按钮颜色跟随主题
+  ipcMain.handle('app:set-theme', (_e, theme: 'dark' | 'light') => {
+    applyWindowThemeOverlay(theme)
     return { ok: true }
   })
 
@@ -410,6 +446,18 @@ export function registerAppHandlers(): void {
     return getDefaultLocalDownloadsDir()
   })
 
+  const DANGEROUS_EXECUTABLE_EXTENSIONS = new Set([
+    '.exe', '.bat', '.cmd', '.msi', '.ps1', '.ps2', '.vbs', '.vbe',
+    '.js', '.jse', '.wsf', '.wsh', '.scr', '.com', '.pif',
+    '.lnk', '.url', '.hta', '.msc', '.reg', '.jar', '.dll',
+    '.app', '.sh', '.bash', '.bin'
+  ])
+
+  const isDangerousExecutablePath = (targetPath: string): boolean => {
+    const ext = extname(targetPath).toLowerCase()
+    return Boolean(ext && DANGEROUS_EXECUTABLE_EXTENSIONS.has(ext))
+  }
+
   ipcMain.handle('app:open-path', async (event, fullPath?: unknown): Promise<{ ok: boolean; error?: string }> => {
     if (!validateIpcSender(event)) {
       return { ok: false, error: DEFAULT_UNTRUSTED_IPC_ERROR }
@@ -424,14 +472,7 @@ export function registerAppHandlers(): void {
       return { ok: false, error: '本地保存路径无效，请在设置中重新选择' }
     }
     const normalizedTarget = normalize(target)
-    const ext = extname(normalizedTarget).toLowerCase()
-    const DANGEROUS_EXTENSIONS = new Set([
-      '.exe', '.bat', '.cmd', '.msi', '.ps1', '.ps2', '.vbs', '.vbe',
-      '.js', '.jse', '.wsf', '.wsh', '.scr', '.com', '.pif',
-      '.lnk', '.url', '.hta', '.msc', '.reg', '.jar', '.dll',
-      '.app', '.sh', '.bash', '.bin'
-    ])
-    if (ext && DANGEROUS_EXTENSIONS.has(ext)) {
+    if (isDangerousExecutablePath(normalizedTarget)) {
       return { ok: false, error: '安全拦截：出于系统安全考虑，禁止直接打开可执行程序与脚本文件' }
     }
     try {
@@ -1089,6 +1130,79 @@ export function registerAppHandlers(): void {
     }
   )
 
+  const persistLectureSummaryResult = async (opts: {
+    markdown: string
+    courseName: string
+    term?: string
+    fileBaseName?: string
+    lectureTitle: string
+    auditedRefId?: number
+    destRoot?: string
+    cloudUserToken?: string
+    cloudDestRoot?: string
+    downloadMode?: 'local' | 'cloud' | 'both'
+  }): Promise<{ filePath?: string; cloudPath?: string }> => {
+    const cleanBase = cleanSummaryFileBaseName(opts.fileBaseName || opts.lectureTitle || '课堂总结')
+    const fileName = `${sanitizeFsName(cleanBase)}-AI总结.md`
+    const mdContent = `# ${cleanBase}\n\n> 课程：${opts.courseName}\n\n${opts.markdown}\n`
+    const mode = opts.downloadMode ?? 'local'
+    const archiveSegments = resolveArchiveFolderSegments(undefined, {
+      term: opts.term,
+      course: opts.courseName,
+      category: 'AI课堂总结',
+      platform: opts.auditedRefId ? '旁听课程' : 'Canvas课程'
+    })
+    const needLocal = mode === 'local' || mode === 'both'
+    const needCloud = (mode === 'cloud' || mode === 'both') && Boolean(opts.cloudUserToken)
+
+    let savedLocalPath: string | undefined
+    let tempFilePath: string | undefined
+    let savedCloudPath: string | undefined
+
+    if (needLocal) {
+      const baseRoot =
+        opts.destRoot && isAbsolute(opts.destRoot)
+          ? opts.destRoot
+          : getDefaultLocalDownloadsDir()
+      const targetDir = join(baseRoot, ...archiveSegments)
+      mkdirSync(targetDir, { recursive: true })
+      savedLocalPath = join(targetDir, fileName)
+      writeFileSync(savedLocalPath, mdContent, 'utf8')
+    } else if (needCloud) {
+      tempFilePath = join(tmpdir(), `sjtu_ai_sum_${Date.now()}_${Math.random().toString(36).slice(2)}.md`)
+      writeFileSync(tempFilePath, mdContent, 'utf8')
+    }
+
+    if (needCloud && opts.cloudUserToken) {
+      const localSource = savedLocalPath || tempFilePath
+      if (localSource) {
+        const remotePath = buildCloudRemoteSegments(
+          opts.cloudDestRoot || '/SJTU课程备份',
+          [...archiveSegments, fileName],
+          opts.auditedRefId ? 'SJTU旁听课程' : 'SJTU Canvas课程'
+        ).join('/')
+        try {
+          const uploaded = await uploadLocalFileToCloud(
+            opts.cloudUserToken,
+            localSource,
+            remotePath,
+            'overwrite'
+          )
+          savedCloudPath = uploaded.path?.[0] ?? remotePath
+        } finally {
+          if (tempFilePath && existsSync(tempFilePath)) {
+            try {
+              unlinkSync(tempFilePath)
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }
+    }
+    return { filePath: savedLocalPath, cloudPath: savedCloudPath }
+  }
+
   ipcMain.handle(
     'ai:summarize-to-file',
     async (
@@ -1130,70 +1244,22 @@ export function registerAppHandlers(): void {
         if (!res.ok || !res.markdown) {
           return { ok: false, error: res.error || '生成 AI 总结失败' }
         }
-
-        const cleanBase = cleanSummaryFileBaseName(payload.fileBaseName || payload.lectureTitle || '课堂总结')
-        const fileName = `${sanitizeFsName(cleanBase)}-AI总结.md`
-        const mdContent = `# ${cleanBase}\n\n> 课程：${payload.courseName}\n\n${res.markdown}\n`
-        const mode = payload.downloadMode ?? 'local'
-        const archiveSegments = resolveArchiveFolderSegments(undefined, {
+        const saved = await persistLectureSummaryResult({
+          markdown: res.markdown,
+          courseName: payload.courseName,
           term: payload.term,
-          course: payload.courseName,
-          category: 'AI课堂总结',
-          platform: payload.auditedRefId ? '旁听课程' : 'Canvas课程'
+          fileBaseName: payload.fileBaseName,
+          lectureTitle: payload.lectureTitle,
+          auditedRefId: payload.auditedRefId,
+          destRoot: payload.destRoot,
+          cloudUserToken: payload.cloudUserToken,
+          cloudDestRoot: payload.cloudDestRoot,
+          downloadMode: payload.downloadMode
         })
-        const needLocal = mode === 'local' || mode === 'both'
-        const needCloud = (mode === 'cloud' || mode === 'both') && Boolean(payload.cloudUserToken)
-
-        let savedLocalPath: string | undefined
-        let tempFilePath: string | undefined
-        let savedCloudPath: string | undefined
-
-        if (needLocal) {
-          const baseRoot =
-            payload.destRoot && isAbsolute(payload.destRoot)
-              ? payload.destRoot
-              : getDefaultLocalDownloadsDir()
-          const targetDir = join(baseRoot, ...archiveSegments)
-          mkdirSync(targetDir, { recursive: true })
-          savedLocalPath = join(targetDir, fileName)
-          writeFileSync(savedLocalPath, mdContent, 'utf8')
-        } else if (needCloud) {
-          tempFilePath = join(tmpdir(), `sjtu_ai_sum_${Date.now()}_${Math.random().toString(36).slice(2)}.md`)
-          writeFileSync(tempFilePath, mdContent, 'utf8')
-        }
-
-        if (needCloud && payload.cloudUserToken) {
-          const localSource = savedLocalPath || tempFilePath
-          if (localSource) {
-            const remotePath = buildCloudRemoteSegments(
-              payload.cloudDestRoot || '/SJTU课程备份',
-              [...archiveSegments, fileName],
-              payload.auditedRefId ? 'SJTU旁听课程' : 'SJTU Canvas课程'
-            ).join('/')
-            try {
-              const uploaded = await uploadLocalFileToCloud(
-                payload.cloudUserToken,
-                localSource,
-                remotePath,
-                'overwrite'
-              )
-              savedCloudPath = uploaded.path?.[0] ?? remotePath
-            } finally {
-              if (tempFilePath && existsSync(tempFilePath)) {
-                try {
-                  unlinkSync(tempFilePath)
-                } catch {
-                  /* ignore */
-                }
-              }
-            }
-          }
-        }
-
         return {
           ok: true,
-          filePath: savedLocalPath,
-          cloudPath: savedCloudPath,
+          filePath: saved.filePath,
+          cloudPath: saved.cloudPath,
           markdown: res.markdown
         }
       } catch (err) {
@@ -1581,8 +1647,21 @@ export function registerAppHandlers(): void {
     }
   )
 
+  const resolveConfiguredLocalRoot = (): string => {
+    const snap = getCopilotAppSnapshot()
+    if (snap.localDestRoot && isAbsolute(snap.localDestRoot)) {
+      const check = validateSafeLocalDownloadDir(snap.localDestRoot)
+      if (check.ok && check.resolvedPath) return check.resolvedPath
+    }
+    return getDefaultLocalDownloadsDir()
+  }
+
   // ─── 主页 AI 助手 (Copilot) + 统一声明式工具运行时 + 本机只读 MCP 桥接 ───
-  const buildAppToolRuntimeDeps = (): AppToolRuntimeDeps => ({
+  const buildAppToolRuntimeDeps = (activeAiRuntime?: {
+    provider?: AiProviderPreset
+    endpointUrl?: string
+    model?: string
+  }): AppToolRuntimeDeps => ({
     getSnapshot: getCopilotAppSnapshot,
     fetchCourseItems: async ({ platform, courseId, query }) => {
       const q = (query || '').trim().toLowerCase()
@@ -1815,6 +1894,7 @@ export function registerAppHandlers(): void {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
     },
+    getSanitizedLogs: limit => formatSanitizedLogsText(limit || 80),
     listCloudDriveDir: async dirPath => {
       const token = getCachedUserToken()
       if (!token) throw new Error('交大云盘尚未连接，请先在设置页一键免密连接')
@@ -1902,6 +1982,16 @@ export function registerAppHandlers(): void {
         : { ok: false, error: res.error || '加入下载队列失败' }
     },
     controlTransfer: async ({ action, taskId }) => {
+      if (action === 'cancel') {
+        if (taskId) {
+          cancelTask(taskId)
+          cloudCancelTask(taskId)
+          return { ok: true, message: `已取消任务 ${taskId}。` }
+        }
+        cancelAll()
+        cloudCancelAll()
+        return { ok: true, message: '已取消全部进行中与排队中的传输任务。' }
+      }
       if (action === 'pause') {
         if (taskId) {
           pauseTask(taskId)
@@ -1923,7 +2013,7 @@ export function registerAppHandlers(): void {
     },
     exportMarkdownNote: async ({ fileName, content }) => {
       const win = getMainWindow()
-      const defaultPath = join(getDefaultLocalDownloadsDir(), fileName)
+      const defaultPath = join(resolveConfiguredLocalRoot(), fileName)
       const dialogOpts = {
         title: '保存 AI 笔记',
         defaultPath,
@@ -1938,6 +2028,459 @@ export function registerAppHandlers(): void {
       mkdirSync(dirname(saveRes.filePath), { recursive: true })
       writeFileSync(saveRes.filePath, content, 'utf-8')
       return { ok: true, filePath: saveRes.filePath }
+    },
+    searchCloudDrive: async ({ keyword, limit }) => {
+      const token = getCachedUserToken()
+      if (!token) throw new Error('交大云盘尚未连接，请先在设置或云盘页免密连接')
+      const res = await searchCloudGlobal(token, keyword, limit ?? 20)
+      return (res.items || []).map(it => ({
+        name: it.name,
+        path: `/${(it.path || []).join('/')}`,
+        type: it.type === 'dir' ? ('dir' as const) : ('file' as const),
+        size: it.size ? Number(it.size) : undefined,
+        modificationTime: it.modificationTime
+      }))
+    },
+    listCloudTrash: async ({ page = 1 }) => {
+      const token = getCachedUserToken()
+      if (!token) throw new Error('交大云盘尚未连接')
+      const res = await listCloudTrash(token, page)
+      return (res.contents || []).map(it => ({
+        id: it.id,
+        name: it.name,
+        path: `/${(it.originalPath || []).join('/')}`,
+        type: it.type,
+        size: it.size,
+        deletedTime: it.removalTime
+      }))
+    },
+    downloadCloudEntries: async ({ entries, localDestDir, useSubfolder }) => {
+      const targetRoot = localDestDir || resolveConfiguredLocalRoot()
+      const cloudEntries = entries.map(e => ({
+        path: e.path.split('/').filter(Boolean),
+        type: e.type
+      }))
+      const res = await downloadCloudEntries(cloudEntries, targetRoot, useSubfolder === true)
+      return res.ok
+        ? {
+            ok: true,
+            count: res.count ?? cloudEntries.length,
+            message: `已将 ${res.count ?? cloudEntries.length} 项云盘内容加入下载队列（保存至 ${res.targetDir || targetRoot}）。`
+          }
+        : { ok: false, error: res.error || (res.errors && res.errors[0]) || '云盘下载失败' }
+    },
+    manageCloudDrive: async ({ action, targetPath, newName, destDir, isDir, trashId }) => {
+      const token = getCachedUserToken()
+      if (!token) return { ok: false, error: '交大云盘尚未连接，请先免密登录云盘' }
+      const segs = (targetPath || '').split('/').filter(Boolean)
+      if (action === 'mkdir') {
+        await createDirectory(token, segs)
+        return { ok: true, message: `已在交大云盘创建目录 /${segs.join('/')}。` }
+      }
+      if (action === 'rename') {
+        await renameCloudItem(token, segs, newName || '', isDir === true)
+        return { ok: true, message: `已将 /${segs.join('/')} 重命名为 ${newName}。` }
+      }
+      if (action === 'delete') {
+        await deleteCloudItem(token, segs, isDir === true)
+        return { ok: true, message: `已将 /${segs.join('/')} 移入交大云盘回收站。` }
+      }
+      if (action === 'move') {
+        const destSegs = (destDir || '').split('/').filter(Boolean)
+        const results = await operateCloudEntries(token, {
+          kind: 'move',
+          entries: [{ path: segs, type: isDir ? 'dir' : 'file' }],
+          destination: destSegs,
+          conflict: 'rename'
+        })
+        const first = results[0]
+        if (!first || first.state === 'error') {
+          return { ok: false, error: first?.error || '移动云盘文件失败' }
+        }
+        return {
+          ok: true,
+          message: `已移动至 /${(first.destination || destSegs).join('/')}。`
+        }
+      }
+      await mutateCloudTrash(token, trashId || '', true)
+      return { ok: true, message: `已从云盘回收站还原条目 ${trashId}。` }
+    },
+    listLocalDownloads: async ({ subDir, query, limit = 50 }) => {
+      const rootDir = resolveConfiguredLocalRoot()
+      const check = resolveInsideLocalRoot(rootDir, subDir || '', { allowRoot: true, mustExist: true })
+      if (!check.ok || !check.targetPath) {
+        return { ok: false, rootDir, currentDir: rootDir, entries: [], error: check.error }
+      }
+      const statInfo = statSync(check.targetPath)
+      if (!statInfo.isDirectory()) {
+        return { ok: false, rootDir, currentDir: check.targetPath, entries: [], error: '指定路径不是文件夹' }
+      }
+      const q = (query || '').trim().toLowerCase()
+      const raw = readdirSync(check.targetPath, { withFileTypes: true })
+      const entries: Array<{ name: string; relPath: string; type: 'dir' | 'file'; size?: number; mtimeMs?: number }> = []
+      for (const dirent of raw) {
+        if (dirent.name.startsWith('.')) continue
+        if (q && !dirent.name.toLowerCase().includes(q)) continue
+        const full = join(check.targetPath, dirent.name)
+        const relPath = check.relPath ? `${check.relPath}/${dirent.name}` : dirent.name
+        let size: number | undefined
+        let mtimeMs: number | undefined
+        try {
+          const st = statSync(full)
+          size = st.size
+          mtimeMs = st.mtimeMs
+        } catch {
+          /* ignore */
+        }
+        entries.push({
+          name: dirent.name,
+          relPath,
+          type: dirent.isDirectory() ? 'dir' : 'file',
+          size,
+          mtimeMs
+        })
+      }
+      entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name, 'zh-CN') : a.type === 'dir' ? -1 : 1))
+      return {
+        ok: true,
+        rootDir,
+        currentDir: check.targetPath,
+        entries: entries.slice(0, limit)
+      }
+    },
+    manageLocalFiles: async ({ action, relPath, newName, destRelDir }) => {
+      const rootDir = resolveConfiguredLocalRoot()
+      const srcCheck = resolveInsideLocalRoot(rootDir, relPath, { allowRoot: false, mustExist: true })
+      if (!srcCheck.ok || !srcCheck.targetPath) {
+        return { ok: false, error: srcCheck.error || '源路径校验失败' }
+      }
+      if (action === 'trash') {
+        await shell.trashItem(srcCheck.targetPath)
+        return { ok: true, message: `已将「${srcCheck.relPath}」移入系统回收站，可随时前往系统回收站恢复。` }
+      }
+      if (action === 'rename') {
+        const cleanNew = sanitizeFsName(newName || '')
+        if (!cleanNew || cleanNew === '.' || cleanNew === '..') {
+          return { ok: false, error: '目标文件名不合法' }
+        }
+        const parentRel = dirname(srcCheck.relPath || '') === '.' ? '' : `${dirname(srcCheck.relPath || '')}/`
+        const dstCheck = resolveInsideLocalRoot(rootDir, `${parentRel}${cleanNew}`, { allowRoot: false })
+        if (!dstCheck.ok || !dstCheck.targetPath) {
+          return { ok: false, error: dstCheck.error || '目标名称校验失败' }
+        }
+        if (existsSync(dstCheck.targetPath)) {
+          return { ok: false, error: `目标「${cleanNew}」已存在，未覆盖` }
+        }
+        renameSync(srcCheck.targetPath, dstCheck.targetPath)
+        return { ok: true, message: `已重命名为「${dstCheck.relPath}」。` }
+      }
+      const dstDirCheck = resolveInsideLocalRoot(rootDir, destRelDir || '', { allowRoot: true })
+      if (!dstDirCheck.ok || !dstDirCheck.targetPath) {
+        return { ok: false, error: dstDirCheck.error || '目标子目录校验失败' }
+      }
+      mkdirSync(dstDirCheck.targetPath, { recursive: true })
+      const finalTarget = join(dstDirCheck.targetPath, basename(srcCheck.targetPath))
+      if (existsSync(finalTarget)) {
+        return { ok: false, error: '目标目录下已存在同名文件或文件夹，未覆盖' }
+      }
+      renameSync(srcCheck.targetPath, finalTarget)
+      return {
+        ok: true,
+        message: `已移动至「${dstDirCheck.relPath || '下载根目录'}/${basename(srcCheck.targetPath)}」。`
+      }
+    },
+    openLocalPath: async ({ relPath, revealInFolder = true }) => {
+      const rootDir = resolveConfiguredLocalRoot()
+      if (!relPath && !existsSync(rootDir)) {
+        mkdirSync(rootDir, { recursive: true })
+      }
+      const check = resolveInsideLocalRoot(rootDir, relPath || '', { allowRoot: true, mustExist: true })
+      if (!check.ok || !check.targetPath) {
+        return { ok: false, error: check.error }
+      }
+      if (isDangerousExecutablePath(check.targetPath)) {
+        return { ok: false, error: '安全拦截：出于系统安全考虑，禁止直接打开可执行程序与脚本文件' }
+      }
+      try {
+        const st = statSync(check.targetPath)
+        if (!st.isDirectory() && revealInFolder) {
+          shell.showItemInFolder(check.targetPath)
+          return { ok: true, resolvedPath: check.targetPath }
+        }
+        const err = await shell.openPath(check.targetPath)
+        if (err) return { ok: false, error: err }
+        return { ok: true, resolvedPath: check.targetPath }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    openCloudWeb: async ({ path: remotePath }) => {
+      const segs = (remotePath || '').split('/').filter(Boolean)
+      return openCloudInBrowser(segs)
+    },
+    fetchJiaowuSchedule: async ({ xnm, xqm }) => {
+      const res = await fetchJiaowuSchedule(getCanvasSession(), xnm, xqm)
+      return {
+        ok: res.ok,
+        termTitle: res.termTitle,
+        courses: (res.courses || []).map(c => ({
+          kcmc: c.kcmc,
+          teacher: c.xm,
+          location: c.cdmc,
+          weeks: c.zcd,
+          dayOfWeek: Number(c.xqj) || undefined,
+          periodRange: c.jc,
+          kch: c.kch
+        })),
+        error: res.error
+      }
+    },
+    getCanvasAssignmentDetail: async ({ courseId, assignmentId, query }) => {
+      const numId = Number(courseId)
+      if (!Number.isFinite(numId) || numId <= 0) {
+        return { ok: false, assignments: [], error: '无效的 Canvas 课程 ID' }
+      }
+      const list = await fetchCourseAssignments(getCanvasSession(), numId)
+      const q = (query || '').trim().toLowerCase()
+      const filtered = list.filter(a => {
+        if (assignmentId && String(a.id) !== String(assignmentId)) return false
+        if (q && !`${a.name} ${a.descriptionHtml || ''}`.toLowerCase().includes(q)) return false
+        return true
+      })
+      const stripHtml = (html?: string): string =>
+        (html || '')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/&nbsp;/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      return {
+        ok: true,
+        assignments: filtered.map(a => ({
+          id: a.id,
+          name: a.name,
+          dueAt: a.dueAt || undefined,
+          pointsPossible: a.pointsPossible ?? undefined,
+          submitted: a.hasSubmission,
+          score: a.submissionScore ?? null,
+          descriptionText: stripHtml(a.descriptionHtml).slice(0, 1200),
+          htmlUrl: a.htmlUrl
+        }))
+      }
+    },
+    manageResourceSubscription: async opts => {
+      try {
+        if (opts.action === 'remove') {
+          removeBackupSubscription(opts.id || '')
+          return { ok: true, message: `已移除资料库订阅 ${opts.id}。` }
+        }
+        if (opts.action === 'check' || opts.action === 'fill') {
+          const res = await checkBackupSubscription(opts.id || '', opts.action === 'fill')
+          return res.ok
+            ? {
+                ok: true,
+                count: res.count,
+                message:
+                  opts.action === 'fill'
+                    ? `已完成补全扫描，提交了 ${res.count ?? 0} 个缺失任务。`
+                    : `已完成资料库更新检查${typeof res.count === 'number' && res.count > 0 ? `（新增提交 ${res.count} 项）` : ''}。`
+              }
+            : { ok: false, error: res.error || '检查订阅失败' }
+        }
+        const snap = getCopilotAppSnapshot()
+        const src = opts.source!
+        const cid = opts.courseId!
+        await saveBackupSubscription({
+          id: opts.id,
+          course: {
+            key: `${src}:${cid}`,
+            id: cid,
+            name: opts.courseName || cid,
+            source: src,
+            term: opts.term
+          },
+          selection: {
+            files: src === 'audited' ? false : opts.files !== false,
+            videos: src === 'audited' ? true : Boolean(opts.videos),
+            perspective: opts.perspective || 'all'
+          },
+          options: {
+            mode: snap.downloadMode || 'local',
+            localDestRoot: resolveConfiguredLocalRoot(),
+            cloudDestRoot: snap.cloudDestRoot || '/SJTU课程备份'
+          },
+          enabled: opts.enabled !== false,
+          autoDownload: Boolean(opts.autoDownload),
+          intervalMinutes: Math.max(5, Math.min(10_080, Math.round(opts.intervalMinutes ?? 30)))
+        })
+        return { ok: true, message: `已保存「${opts.courseName || cid}」资料库自动订阅。` }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    summarizeLectureNote: async opts => {
+      const snap = getCopilotAppSnapshot()
+      const res = await runAiSummaryPipeline(
+        {
+          provider: activeAiRuntime?.provider || snap.aiProviderPreset || 'qoder',
+          endpointUrl: activeAiRuntime?.endpointUrl,
+          model: activeAiRuntime?.model || snap.aiModel || undefined,
+          courseName: opts.courseName,
+          lectureTitle: opts.lectureTitle,
+          canvasCourseId: opts.platform === 'canvas' ? opts.courseId : undefined,
+          videoCourseId: opts.videoCourseId,
+          ivsVideoId: opts.ivsVideoId ? String(opts.ivsVideoId) : undefined,
+          auditedResourceId: opts.platform === 'audited' ? Number(opts.courseId) || undefined : undefined,
+          auditedRefId: opts.auditedRefId,
+          auditedVideoId: opts.auditedVideoId,
+          summaryStyle: opts.style
+        },
+        { sendStream: () => undefined }
+      )
+      if (!res.ok || !res.markdown) {
+        return { ok: false, error: res.error || '生成课程总结笔记失败' }
+      }
+      if (opts.saveToFile === false) {
+        return { ok: true, markdown: res.markdown }
+      }
+      const saved = await persistLectureSummaryResult({
+        markdown: res.markdown,
+        courseName: opts.courseName,
+        term: opts.term,
+        lectureTitle: opts.lectureTitle,
+        auditedRefId: opts.auditedRefId,
+        destRoot: resolveConfiguredLocalRoot(),
+        cloudUserToken: getCachedUserToken() || undefined,
+        cloudDestRoot: snap.cloudDestRoot || '/SJTU课程备份',
+        downloadMode: opts.saveMode || snap.downloadMode || 'local'
+      })
+      return {
+        ok: true,
+        filePath: saved.filePath,
+        cloudPath: saved.cloudPath,
+        markdown: res.markdown
+      }
+    },
+    exportScheduleOrJournal: async opts => {
+      const win = getMainWindow()
+      const snapshot = getPlannerStore().getSnapshot()
+      if (opts.target === 'journal') {
+        const format = opts.format === 'zip' ? 'zip' : 'md'
+        const isDay = Boolean(opts.startDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.startDate) && opts.startDate === opts.endDate)
+        const isMonth = !isDay && Boolean(opts.startDate && /^\d{4}-\d{2}/.test(opts.startDate))
+        const built = buildJournalExportPayload(snapshot, {
+          format,
+          scope: isDay ? 'day' : isMonth ? 'month' : 'all',
+          ...(isDay ? { dateKey: opts.startDate } : {}),
+          ...(isMonth ? { yearMonth: opts.startDate!.slice(0, 7) } : {}),
+          includeCoursesAndTodos: opts.includePersonalTodos !== false
+        })
+        if (built.count === 0) {
+          return { ok: false, error: '当前所选日期范围内暂无可导出的每日日记' }
+        }
+        const filters =
+          format === 'zip'
+            ? [{ name: 'ZIP 手账归档包 (*.zip)', extensions: ['zip'] }]
+            : [{ name: 'Markdown 文档 (*.md)', extensions: ['md'] }]
+        const dialogOpts: Electron.SaveDialogOptions = {
+          title: '导出学习手账与每日日记',
+          defaultPath: join(resolveConfiguredLocalRoot(), built.defaultFileName),
+          filters: [...filters, { name: '所有文件 (*.*)', extensions: ['*'] }]
+        }
+        const res = win ? await dialog.showSaveDialog(win, dialogOpts) : await dialog.showSaveDialog(dialogOpts)
+        if (res.canceled || !res.filePath) return { ok: false, error: '用户取消了保存对话框' }
+        if (typeof built.content === 'string') {
+          writeFileSync(res.filePath, built.content, 'utf-8')
+        } else {
+          writeFileSync(res.filePath, built.content)
+        }
+        return { ok: true, filePath: res.filePath, count: built.count }
+      }
+
+      const appSnap = getCopilotAppSnapshot()
+      let events: ScheduleEvent[] = (appSnap.scheduleEvents || []).map(ev => ({
+        id: ev.id,
+        title: ev.title,
+        type: ev.type,
+        startTime: ev.startTime,
+        endTime: ev.endTime,
+        location: ev.location,
+        courseName: ev.courseName,
+        teacher: ev.teacher,
+        submissionStatus: ev.submissionStatus
+      }))
+      if (events.length === 0) {
+        const fetched = await fetchAllScheduleEvents(getCanvasSession()).catch(() => null)
+        if (fetched?.ok && Array.isArray(fetched.events)) events = fetched.events
+      }
+      const todayStr = new Date().toISOString().slice(0, 10)
+      const dialogOpts: Electron.SaveDialogOptions = {
+        title: '导出标准日历文件 (.ics)',
+        defaultPath: join(resolveConfiguredLocalRoot(), `SJTU-课表与日程-${todayStr}.ics`),
+        filters: [
+          { name: 'iCalendar 日历文件 (*.ics)', extensions: ['ics'] },
+          { name: '所有文件 (*.*)', extensions: ['*'] }
+        ]
+      }
+      const res = win ? await dialog.showSaveDialog(win, dialogOpts) : await dialog.showSaveDialog(dialogOpts)
+      if (res.canceled || !res.filePath) return { ok: false, error: '用户取消了保存对话框' }
+      const icsOptions: IcsExportOptions = {
+        includeCourses: opts.includeCourses !== false,
+        includeActivities: opts.includeActivities !== false,
+        includeDdl: opts.includeAssignments !== false,
+        includeExams: opts.includeAssignments !== false,
+        includePersonalTodos: opts.includePersonalTodos !== false,
+        includeJournalSummary: opts.includeJournalSummary === true,
+        alarmMinutesBefore: 20,
+        alarmDdlHoursBefore: 24,
+        personalTodos: snapshot.manualTodos || [],
+        journals: snapshot.journals || {}
+      }
+      const { content: icsText, count } = generateIcsWithStats(events, icsOptions)
+      writeFileSync(res.filePath, icsText, 'utf-8')
+      return { ok: true, filePath: res.filePath, count }
+    },
+    syncPlannerToCloud: async () => {
+      const snap = getCopilotAppSnapshot()
+      const res = await syncPlannerWithCloud({ cloudDestRoot: snap.cloudDestRoot })
+      if (res.ok && res.snapshot) {
+        broadcastPlannerChanged(res.snapshot)
+      }
+      return {
+        ok: res.ok,
+        uploadedFiles: res.uploadedFiles,
+        message: res.ok ? `已将个人待办与每日日记同步备份至交大云盘（${res.uploadedFiles} 项）。` : undefined,
+        error: res.error
+      }
+    },
+    checkAppUpdate: async opts => {
+      const res = await checkForUpdates({ force: opts?.force !== false })
+      return {
+        ok: !res.error,
+        hasUpdate: res.hasUpdate,
+        latestVersion: res.latestVersion ?? undefined,
+        currentVersion: res.currentVersion,
+        notes: res.releaseNotes ?? undefined,
+        error: res.error
+      }
+    },
+    updateAppPreferences: async patch => {
+      if (patch.theme) {
+        applyWindowThemeOverlay(patch.theme)
+      }
+      if (patch.localDestRoot) {
+        mkdirSync(patch.localDestRoot, { recursive: true })
+      }
+      if (typeof patch.concurrency === 'number') {
+        setConcurrency(Math.max(1, Math.min(16, Math.round(patch.concurrency))))
+        scheduleNext()
+        cloudScheduleNext()
+      }
+      if (typeof patch.maxDownloadSpeedKBps === 'number') {
+        globalSpeedLimiter.setLimitKBps(Math.max(0, Math.round(patch.maxDownloadSpeedKBps)))
+      }
+      return { ok: true, applied: patch }
     }
   })
 
@@ -2254,7 +2797,11 @@ export function registerAppHandlers(): void {
           endpointUrl: resolvedEndpoint,
           model: resolvedModel,
           apiKey: resolvedKey,
-          deps: buildAppToolRuntimeDeps(),
+          deps: buildAppToolRuntimeDeps({
+            provider: payload.provider,
+            endpointUrl: resolvedEndpoint,
+            model: resolvedModel
+          }),
           approvalGate: globalApprovalGate,
           questionGate: globalQuestionGate,
           history: session.messages,
@@ -2271,6 +2818,10 @@ export function registerAppHandlers(): void {
           onQuestionRequired: question => sendCopilotStream({ type: 'question_required', question }),
           onQuestionResolved: question => sendCopilotStream({ type: 'question_resolved', question }),
           onNavigate: jumpTarget => sendCopilotStream({ type: 'navigate', jumpTarget }),
+          onFeedbackPrefill: feedbackPrefill => sendCopilotStream({ type: 'feedback_prefill', feedbackPrefill }),
+          onPreferencesUpdated: preferencesPatch =>
+            sendCopilotStream({ type: 'preferences_updated', preferencesPatch }),
+          onRefreshTriggered: refreshTarget => sendCopilotStream({ type: 'refresh_triggered', refreshTarget }),
           onDelta: delta => sendCopilotStream({ type: 'delta', delta }),
           onCompacted: (summary, upToMessageId) => {
             sendCopilotStream({

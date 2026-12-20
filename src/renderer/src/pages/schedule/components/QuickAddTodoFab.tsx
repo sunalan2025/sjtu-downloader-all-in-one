@@ -32,7 +32,11 @@ export function QuickAddTodoFab() {
   const handleSubmit = (e: React.FormEvent): void => {
     e.preventDefault()
     if (!title.trim()) return
-    addManualTodo(title.trim(), dueAt.trim() || undefined, courseName.trim() || undefined)
+    addManualTodo(
+      title.trim(),
+      dueAt.trim() || `${getTodayLocalDateKey()}T23:59`,
+      courseName.trim() || undefined
+    )
     setTitle('')
     setCourseName('')
     setDueAt(`${getTodayLocalDateKey()}T23:59`)

@@ -98,13 +98,13 @@ export function CalendarNavButtons({
   todayLabel?: string
 }) {
   const iconBtnCls =
-    'inline-flex h-8 w-8 items-center justify-center rounded-xl border border-bd bg-surface-1 text-text-2 hover:bg-surface-2 hover:text-text-1 hover:border-bd-strong transition-colors cursor-pointer shadow-2xs'
+    'inline-flex h-8 w-8 items-center justify-center rounded-lg text-text-2 hover:bg-surface-2 hover:text-text-1 transition-colors cursor-pointer'
   return (
-    <div className="inline-flex items-center gap-1.5 select-none">
+    <div className="inline-flex items-center gap-1 select-none">
       <button
         type="button"
         onClick={onGoToday}
-        className="inline-flex h-8 items-center justify-center rounded-xl border border-bd bg-surface-1 px-3 text-xs font-medium text-text-2 hover:bg-surface-2 hover:text-text-1 hover:border-bd-strong transition-colors cursor-pointer shadow-2xs"
+        className="inline-flex h-8 items-center justify-center rounded-lg px-2.5 text-xs font-medium text-text-2 hover:bg-surface-2 hover:text-text-1 transition-colors cursor-pointer"
         title="回到今天"
       >
         {todayLabel}
@@ -180,12 +180,12 @@ export function MonthCalendarCard({
   bottomSwitchSlot,
   className = ''
 }: MonthCalendarCardProps) {
-  const cells = buildMonthGridCells(year, month, true)
+  const cells = buildMonthGridCells(year, month, false)
 
   return (
     <section
       aria-label={`${year}年${month}月日历`}
-      className={`rounded-2xl border border-bd bg-surface-1 p-5 shadow-2xs ${className}`}
+      className={`pt-1 pb-2 ${className}`}
     >
       {/* 卡片顶栏 */}
       <div className="mb-4 flex items-center justify-between gap-3">
@@ -218,8 +218,8 @@ export function MonthCalendarCard({
         ))}
       </div>
 
-      {/* 等宽高正方形日历格（aspect-square 与宽度持平，绝不拉高空洞） */}
-      <div className="grid grid-cols-7 grid-rows-6 gap-2">
+      {/* 等宽高正方形日历格（aspect-square 与宽度持平，行数随当月实际周数 4/5/6 行自适应收紧，不留第 6 行空洞） */}
+      <div className="grid grid-cols-7 gap-2">
         {cells.map((cell, idx) => {
           if (!cell) {
             return <div key={`blank-${idx}`} aria-hidden="true" className="aspect-square min-h-[64px]" />
@@ -340,7 +340,7 @@ export function YearCalendarGrid({
   return (
     <section
       aria-label={`${year}年日历`}
-      className={`rounded-2xl border border-bd bg-surface-1 p-5 shadow-2xs ${className}`}
+      className={`pt-1 pb-2 ${className}`}
     >
       <div className="mb-4 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
@@ -362,7 +362,7 @@ export function YearCalendarGrid({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {months.map(month => {
-          const cells = buildMonthGridCells(year, month, true)
+          const cells = buildMonthGridCells(year, month, false)
           const monthPrefix = toLocalDateKey(year, month, 1).slice(0, 7)
           const isCurrentMonth = monthPrefix === currentYmPrefix
 
@@ -374,8 +374,8 @@ export function YearCalendarGrid({
               }}
               className={`rounded-xl border p-3 transition-colors ${
                 isCurrentMonth
-                  ? 'border-accent bg-accent/5'
-                  : 'border-bd bg-base hover:border-bd-strong'
+                  ? 'border-accent/60 bg-accent/5'
+                  : 'border-bd/50 bg-transparent hover:border-bd-strong'
               }`}
             >
               <div className="mb-2 flex items-center justify-between gap-2">

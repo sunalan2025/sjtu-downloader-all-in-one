@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FeedbackSubmitPayload, FeedbackType } from '@shared/types'
+import type { FeedbackModalPrefill, FeedbackSubmitPayload, FeedbackType } from '@shared/types'
 import { useAppStore } from '../store/app'
 
 const FEEDBACK_TYPE_OPTIONS: Array<{ key: FeedbackType; label: string }> = [
@@ -14,7 +14,7 @@ const MAX_SCREENSHOT_BYTES = 3 * 1024 * 1024
 
 export interface FeedbackModalDialogProps {
   open: boolean
-  prefill: { type?: FeedbackType; description?: string } | null
+  prefill: FeedbackModalPrefill | null
   onClose: () => void
 }
 
@@ -28,8 +28,8 @@ export function FeedbackModal() {
 export function FeedbackModalDialog({ open, prefill, onClose: closeFeedbackModal }: FeedbackModalDialogProps) {
   const [feedbackType, setFeedbackType] = useState<FeedbackType>(prefill?.type ?? 'bug')
   const [description, setDescription] = useState(prefill?.description ?? '')
-  const [steps, setSteps] = useState('')
-  const [contact, setContact] = useState('')
+  const [steps, setSteps] = useState(prefill?.steps ?? '')
+  const [contact, setContact] = useState(prefill?.contact ?? '')
   const [attachLogs, setAttachLogs] = useState(true)
   const [screenshotName, setScreenshotName] = useState<string | null>(null)
   const [screenshotDataUrl, setScreenshotDataUrl] = useState<string | null>(null)
@@ -50,8 +50,8 @@ export function FeedbackModalDialog({ open, prefill, onClose: closeFeedbackModal
     if (!open) return
     setFeedbackType(prefill?.type ?? 'bug')
     setDescription(prefill?.description ?? '')
-    setSteps('')
-    setContact('')
+    setSteps(prefill?.steps ?? '')
+    setContact(prefill?.contact ?? '')
     setAttachLogs(true)
     setScreenshotName(null)
     setScreenshotDataUrl(null)
@@ -227,9 +227,30 @@ export function FeedbackModalDialog({ open, prefill, onClose: closeFeedbackModal
 
           {/* 2. 问题描述 */}
           <div className="space-y-1.5">
-            <label htmlFor="feedback-description" className="block text-xs font-semibold text-text-1">
-              问题描述
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="feedback-description" className="block text-xs font-semibold text-text-1">
+                问题描述
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  const seed = description.trim()
+                  closeFeedbackModal()
+                  window.dispatchEvent(
+                    new CustomEvent('app:open-copilot', {
+                      detail: {
+                        draft: seed
+                          ? `请帮我排查并整理预填反馈表单：${seed}`
+                          : '我想提交问题反馈或功能建议，请结合运行日志帮我整理并预填反馈表单：'
+                      }
+                    })
+                  )
+                }}
+                className="text-2xs font-medium text-accent hover:underline cursor-pointer"
+              >
+                向 AI 助手描述，自动整理填写 ›
+              </button>
+            </div>
             <p className="text-2xs text-text-3 leading-relaxed">
               请尽量说明预期表现、实际表现及报错信息，便于更快定位并修复。
             </p>

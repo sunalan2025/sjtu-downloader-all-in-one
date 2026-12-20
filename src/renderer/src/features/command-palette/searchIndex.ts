@@ -292,7 +292,7 @@ export function buildCurrentPageSearchItems(input: GlobalSearchBuildInput): Glob
         subtitle: buildJournalExcerpt(entry.content, 60) || (entry.tags.length > 0 ? entry.tags.map(t => `#${t}`).join(' ') : '随记'),
         badge: '日记',
         keywords: `${entry.dateKey} ${buildDateSearchAliases(entry.dateKey)} ${moodMeta?.label || ''} ${entry.tags.join(' ')} ${entry.content} 日记 随记`,
-        target: { tab: 'schedule', scheduleViewMode: 'todo', selectedDate: entry.dateKey }
+        target: { tab: 'schedule', scheduleViewMode: 'journal', selectedDate: entry.dateKey }
       })
     }
     return items
@@ -338,7 +338,7 @@ export function buildCurrentPageSearchItems(input: GlobalSearchBuildInput): Glob
       subtitle: buildJournalExcerpt(entry.content, 60) || (entry.tags.length > 0 ? entry.tags.map(t => `#${t}`).join(' ') : '学习日记'),
       badge: '日记',
       keywords: `${entry.dateKey} ${buildDateSearchAliases(entry.dateKey)} ${moodMeta?.label || ''} ${entry.tags.join(' ')} ${entry.content} 日记 感想`,
-      target: { tab: 'schedule', scheduleViewMode: 'todo', selectedDate: entry.dateKey }
+      target: { tab: 'schedule', scheduleViewMode: 'journal', selectedDate: entry.dateKey }
     })
   }
 
@@ -551,7 +551,7 @@ export function buildGlobalSearchItems(input: GlobalSearchBuildInput): GlobalSea
       subtitle: buildJournalExcerpt(entry.content, 60) || (entry.tags.length > 0 ? entry.tags.map(t => `#${t}`).join(' ') : '学习日记'),
       badge: '日记',
       keywords: `${entry.dateKey} ${buildDateSearchAliases(entry.dateKey)} ${moodMeta?.label || ''} ${entry.tags.join(' ')} ${entry.content} 日记 感想`,
-      target: { tab: 'schedule', scheduleViewMode: 'todo', selectedDate: entry.dateKey }
+      target: { tab: 'schedule', scheduleViewMode: 'journal', selectedDate: entry.dateKey }
     })
   }
 

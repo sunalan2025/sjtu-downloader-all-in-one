@@ -13,7 +13,6 @@ import {
   matchesMultiTermQuery
 } from '../schedule-helpers'
 import { LockDeadlineBadge } from './ScheduleBadges'
-import { UndatedAssignmentsDrawer } from './UndatedAssignmentsDrawer'
 
 interface WeekDayInfo {
   dayIndex: number
@@ -37,9 +36,6 @@ interface WeekScheduleViewProps {
   currentJiaowuResult: JiaowuScheduleResult | null
   selectedJiaowuWeek: number
   setSelectedJiaowuWeek: (fn: number | ((prev: number) => number)) => void
-  undatedAssignments: ScheduleEvent[]
-  showUndatedPopover: boolean
-  setShowUndatedPopover: (fn: boolean | ((prev: boolean) => boolean)) => void
   weekDays: WeekDayInfo[]
   dayTopEvents: Map<string, ScheduleEvent[]>
   hasAnyTopEvents: boolean
@@ -69,9 +65,6 @@ export function WeekScheduleView({
   currentJiaowuResult,
   selectedJiaowuWeek,
   setSelectedJiaowuWeek,
-  undatedAssignments,
-  showUndatedPopover,
-  setShowUndatedPopover,
   weekDays,
   dayTopEvents,
   hasAnyTopEvents,
@@ -136,10 +129,10 @@ export function WeekScheduleView({
   )
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* 周次导航条 (声明 relative z-30 保证下拉弹层高于日历二维网格卡片 z-10，且严格低于顶栏 sticky header z-40) */}
-      <div className="relative z-30 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-bd bg-surface-2/60 p-3 shadow-2xs backdrop-blur-sm">
-        <div className="flex items-center gap-2">
+    <div className="flex flex-col gap-3">
+      {/* 周次导航条（无外框扁平布局，保持 z-30 确保下拉弹层高于课表内容且低于顶栏） */}
+      <div className="relative z-30 flex flex-wrap items-center justify-between gap-3 border-b border-bd pb-3">
+        <div className="flex items-center gap-1.5">
           {isCurrentMode ? (
             <>
               <button
@@ -151,7 +144,7 @@ export function WeekScheduleView({
                     setSelectedWeekKey(`${prev.title || ''}_${prev.week}`)
                   }
                 }}
-                className="rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-medium text-text-2 hover:border-bd-strong hover:text-text-1 disabled:opacity-30 cursor-pointer shadow-2xs transition-all active:scale-[0.98]"
+                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-2 hover:text-text-1 disabled:opacity-30 cursor-pointer transition-colors"
                 title="上一周"
               >
                 ‹ 上一周
@@ -178,7 +171,7 @@ export function WeekScheduleView({
                     setSelectedWeekKey(`${next.title || ''}_${next.week}`)
                   }
                 }}
-                className="rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-medium text-text-2 hover:border-bd-strong hover:text-text-1 disabled:opacity-30 cursor-pointer shadow-2xs transition-all active:scale-[0.98]"
+                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-2 hover:text-text-1 disabled:opacity-30 cursor-pointer transition-colors"
                 title="下一周"
               >
                 下一周 ›
@@ -190,7 +183,7 @@ export function WeekScheduleView({
                 type="button"
                 disabled={selectedJiaowuWeek <= 1}
                 onClick={() => setSelectedJiaowuWeek(w => Math.max(1, (w as number) - 1))}
-                className="rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-medium text-text-2 hover:border-bd-strong hover:text-text-1 disabled:opacity-30 cursor-pointer shadow-2xs transition-all active:scale-[0.98]"
+                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-2 hover:text-text-1 disabled:opacity-30 cursor-pointer transition-colors"
                 title="上一周"
               >
                 ‹ 上一周
@@ -208,7 +201,7 @@ export function WeekScheduleView({
                 type="button"
                 disabled={selectedJiaowuWeek >= 18}
                 onClick={() => setSelectedJiaowuWeek(w => Math.min(18, (w as number) + 1))}
-                className="rounded-xl border border-bd bg-surface-1 px-3 py-1.5 text-xs font-medium text-text-2 hover:border-bd-strong hover:text-text-1 disabled:opacity-30 cursor-pointer shadow-2xs transition-all active:scale-[0.98]"
+                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-2 hover:text-text-1 disabled:opacity-30 cursor-pointer transition-colors"
                 title="下一周"
               >
                 下一周 ›
@@ -218,21 +211,13 @@ export function WeekScheduleView({
         </div>
 
         <div className="flex items-center gap-3 text-xs font-mono text-text-3">
-          {isCurrentMode && undatedAssignments.length > 0 && (
-            <UndatedAssignmentsDrawer
-              isOpen={showUndatedPopover}
-              onToggle={() => setShowUndatedPopover(p => !p)}
-              onClose={() => setShowUndatedPopover(false)}
-              assignments={undatedAssignments}
-            />
-          )}
           {isCurrentMode && selectedWeekObj && (
             <span>
               {selectedWeekObj.startTime.slice(0, 10)} ~ {selectedWeekObj.endTime.slice(0, 10)}
             </span>
           )}
           {!isCurrentMode && currentJiaowuResult && (
-            <span className="rounded-lg bg-surface-1 px-2.5 py-1 text-2xs text-text-2 border border-bd">
+            <span className="text-2xs text-text-2">
               {currentJiaowuResult.termTitle} · 第 {selectedJiaowuWeek} 周课表
             </span>
           )}
@@ -240,12 +225,12 @@ export function WeekScheduleView({
       </div>
 
       {/* ══════════════════════════════════════════════════════════
-         水平严格对齐二维时间网格 (8 列: 时段标尺 96px + 周一至周日)
+         水平严格对齐二维时间网格 (无外围圆角框壳，仅保留内部简洁网格线)
          ══════════════════════════════════════════════════════════ */}
-      <div className="overflow-x-auto rounded-2xl border border-bd bg-surface-1 shadow-2xs">
+      <div className="overflow-x-auto">
         <div className="min-w-[920px]">
           {/* 1. 顶部星期标头 */}
-          <div className="grid grid-cols-[96px_repeat(7,minmax(0,1fr))] border-b border-bd bg-surface-2/60">
+          <div className="grid grid-cols-[96px_repeat(7,minmax(0,1fr))] border-b border-bd bg-surface-2/40">
             <div className="min-w-0 flex items-center justify-center border-r border-bd p-3 text-xs font-semibold text-text-3 select-none">
               时段 \ 星期
             </div>

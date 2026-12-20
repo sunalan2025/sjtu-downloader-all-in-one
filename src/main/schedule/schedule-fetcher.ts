@@ -268,9 +268,10 @@ export async function fetchCalendarEvents(
     throw new Error('NEED_LOGIN')
   }
 
-  // 1. 尝试探测用户的日历列表以区分“课程”与“会议/讲座”
+  // 1. 尝试探测用户的日历列表以区分“课程”“会议/讲座”与“私人”
   let courseCalendarId: string | null = null
   let meetingCalendarId: string | null = null
+  let privateCalendarId: string | null = null
   try {
     const calListResp = await safeFetch(ses, `${CALENDAR_BASE}/api/calendar/list`, {
       method: 'GET',
@@ -289,6 +290,7 @@ export async function fetchCalendarEvents(
       for (const c of myCals) {
         if (c.name === '课程') courseCalendarId = c.id
         else if (c.name === '会议') meetingCalendarId = c.id
+        else if (c.name === '私人' || c.name === '个人') privateCalendarId = c.id
       }
     }
   } catch {
@@ -360,7 +362,7 @@ export async function fetchCalendarEvents(
   const rawEvents = json.data?.events || []
   const rawWeeks = json.data?.schoolCalendar?.weeks || []
 
-  // 2. 映射事件并严格区分「教务排课」与「学术讲座/校园活动」
+  // 2. 映射事件并严格区分「教务排课」与「个人日历/学术讲座/校园活动」
   const events: ScheduleEvent[] = rawEvents.map(e => {
     let eventType: 'course' | 'activity' = 'course'
     let calendarName = '课程'
@@ -369,13 +371,20 @@ export async function fetchCalendarEvents(
       eventType = 'course'
       calendarName = '教务排课'
     } else if (
+      (privateCalendarId && e.calendarId === privateCalendarId) ||
+      (courseCalendarId && e.calendarId && e.calendarId !== courseCalendarId) ||
       (meetingCalendarId && e.calendarId === meetingCalendarId) ||
       e.eventId.startsWith('ACTIVITY') ||
       e.claimIcon === true ||
       e.recurrence === 0
     ) {
       eventType = 'activity'
-      calendarName = (meetingCalendarId && e.calendarId === meetingCalendarId) ? '学术讲座/会议' : '第二课堂/活动'
+      calendarName =
+        privateCalendarId && e.calendarId === privateCalendarId
+          ? '个人日历'
+          : meetingCalendarId && e.calendarId === meetingCalendarId
+            ? '学术讲座/会议'
+            : '第二课堂/活动'
     }
 
     let teacher: string | undefined
@@ -478,10 +487,122 @@ export function mapWeekToJiaowuTerm(
   if (weekTitle.includes('春')) {
     return { xnm: String(year - 1), xqm: '12' }
   }
-  if (weekTitle.includes('夏')) {
+  if (weekTitle.includes('夏') || weekTitle.includes('暑')) {
     return { xnm: String(year - 1), xqm: '16' }
   }
   return null
+}
+
+function getMondayOnOrAfter(year: number, month: number, day: number): Date {
+  const d = new Date(year, month - 1, day)
+  const offset = (8 - d.getDay()) % 7
+  return new Date(year, month - 1, day + offset)
+}
+
+function formatYmd(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function getApproxTermDescriptor(
+  xnm: number,
+  xqm: '3' | '12' | '16'
+): {
+  xnm: string
+  xqm: '3' | '12' | '16'
+  spanStart: string
+  spanEnd: string
+  probeStart: string
+  probeEnd: string
+} {
+  if (xqm === '3') {
+    return {
+      xnm: String(xnm),
+      xqm: '3',
+      spanStart: `${xnm}-09-01`,
+      spanEnd: `${xnm + 1}-01-31`,
+      probeStart: `${xnm}-10-12 00:00`,
+      probeEnd: `${xnm}-10-18 23:59`
+    }
+  }
+  if (xqm === '12') {
+    return {
+      xnm: String(xnm),
+      xqm: '12',
+      spanStart: `${xnm + 1}-02-15`,
+      spanEnd: `${xnm + 1}-07-05`,
+      probeStart: `${xnm + 1}-04-13 00:00`,
+      probeEnd: `${xnm + 1}-04-19 23:59`
+    }
+  }
+  return {
+    xnm: String(xnm),
+    xqm: '16',
+    spanStart: `${xnm + 1}-06-25`,
+    spanEnd: `${xnm + 1}-08-25`,
+    probeStart: `${xnm + 1}-07-13 00:00`,
+    probeEnd: `${xnm + 1}-07-19 23:59`
+  }
+}
+
+/** 枚举与指定日期窗口存在交集的所有 SJTU 教务学期 (xnm, xqm)，按从新到旧排序 */
+export function enumerateOverlappingJiaowuTerms(
+  startDate: string,
+  endDate: string
+): Array<{
+  xnm: string
+  xqm: '3' | '12' | '16'
+  spanStart: string
+  spanEnd: string
+  probeStart: string
+  probeEnd: string
+}> {
+  const minYmd = String(startDate || '').slice(0, 10)
+  const maxYmd = String(endDate || '').slice(0, 10)
+  const m1 = minYmd.match(/^(\d{4})-/)
+  const m2 = maxYmd.match(/^(\d{4})-/)
+  if (!m1 || !m2) return []
+  const startY = Number(m1[1])
+  const endY = Number(m2[1])
+  const candidates: ReturnType<typeof getApproxTermDescriptor>[] = []
+
+  // xnm 学年跨 xnm 年 9 月至 xnm+1 年 8 月，因此从 endY 倒序至 startY - 1
+  for (let xnm = endY; xnm >= startY - 1; xnm--) {
+    for (const xqm of ['16', '12', '3'] as const) {
+      const desc = getApproxTermDescriptor(xnm, xqm)
+      if (desc.spanEnd >= minYmd && desc.spanStart <= maxYmd) {
+        candidates.push(desc)
+      }
+    }
+  }
+  return candidates
+}
+
+/** 当官方校历未保留更早学期周次归档时，按交大校历惯例推算各周起止周一（仅作兜底） */
+export function synthesizeFallbackTermWeeks(xnm: string, xqm: '3' | '12' | '16'): ScheduleWeek[] {
+  const y = Number(xnm)
+  if (!Number.isFinite(y) || y < 2000) return []
+  const totalWeeks = xqm === '16' ? 6 : 18
+  const title = xqm === '3' ? '秋季学期' : xqm === '12' ? '春季学期' : '夏季学期'
+  const week1Monday =
+    xqm === '3'
+      ? getMondayOnOrAfter(y, 9, 11)
+      : xqm === '12'
+        ? getMondayOnOrAfter(y + 1, 2, 23)
+        : getMondayOnOrAfter(y + 1, 6, 29)
+
+  const weeks: ScheduleWeek[] = []
+  for (let w = 1; w <= totalWeeks; w++) {
+    const mon = new Date(week1Monday.getFullYear(), week1Monday.getMonth(), week1Monday.getDate() + (w - 1) * 7)
+    const sun = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6)
+    weeks.push({
+      week: `第${w}周`,
+      weekEn: `Week ${w}`,
+      title,
+      startTime: `${formatYmd(mon)} 00:00`,
+      endTime: `${formatYmd(sun)} 23:59`
+    })
+  }
+  return weeks
 }
 
 /** 结合教务排课条目与校历周次周一日期，还原每日具体日期时间排课事件 */
@@ -542,15 +663,38 @@ export function expandJiaowuCoursesToDateEvents(
   return result
 }
 
+function mergeScheduleWeeks(base: ScheduleWeek[], extra: ScheduleWeek[]): ScheduleWeek[] {
+  if (extra.length === 0) return base
+  const seen = new Set<string>()
+  const out: ScheduleWeek[] = []
+  for (const w of [...base, ...extra]) {
+    const k = `${w.startTime}_${w.endTime}_${w.week}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push(w)
+  }
+  return out.sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''))
+}
+
 async function backfillMissingCourseEventsFromJiaowu(
   ses: Electron.Session,
   weeks: ScheduleWeek[],
   calEvents: ScheduleEvent[],
   startDate?: string,
   endDate?: string
-): Promise<ScheduleEvent[]> {
-  if (weeks.length === 0) return []
-  const termBuckets = new Map<string, { xnm: string; xqm: '3' | '12' | '16'; weeks: ScheduleWeek[] }>()
+): Promise<{ events: ScheduleEvent[]; extraWeeks: ScheduleWeek[]; partial: boolean }> {
+  const termBuckets = new Map<
+    string,
+    {
+      xnm: string
+      xqm: '3' | '12' | '16'
+      weeks: ScheduleWeek[]
+      spanStart?: string
+      spanEnd?: string
+      probeStart?: string
+      probeEnd?: string
+    }
+  >()
 
   for (const w of weeks) {
     const mapped = mapWeekToJiaowuTerm(w.title, w.startTime)
@@ -564,37 +708,134 @@ async function backfillMissingCourseEventsFromJiaowu(
     bucket.weeks.push(w)
   }
 
-  const missingTerms: Array<{ xnm: string; xqm: '3' | '12' | '16'; weeks: ScheduleWeek[] }> = []
+  if (startDate && endDate) {
+    for (const term of enumerateOverlappingJiaowuTerms(startDate, endDate)) {
+      const key = `${term.xnm}_${term.xqm}`
+      const existing = termBuckets.get(key)
+      if (!existing) {
+        termBuckets.set(key, {
+          xnm: term.xnm,
+          xqm: term.xqm,
+          weeks: [],
+          spanStart: term.spanStart,
+          spanEnd: term.spanEnd,
+          probeStart: term.probeStart,
+          probeEnd: term.probeEnd
+        })
+      } else {
+        existing.spanStart = term.spanStart
+        existing.spanEnd = term.spanEnd
+        existing.probeStart = term.probeStart
+        existing.probeEnd = term.probeEnd
+      }
+    }
+  }
+
+  const missingTerms: Array<NonNullable<ReturnType<typeof termBuckets.get>>> = []
   for (const bucket of termBuckets.values()) {
     const starts = bucket.weeks.map(w => w.startTime.slice(0, 10)).sort()
     const ends = bucket.weeks.map(w => w.endTime.slice(0, 10)).sort()
-    const minStart = starts[0]
-    const maxEnd = ends[ends.length - 1]
-    const hasCalCourses = calEvents.some(ev => {
-      if (ev.type !== 'course' || !ev.startTime) return false
-      const dk = ev.startTime.slice(0, 10)
-      return dk >= minStart && dk <= maxEnd
-    })
-    if (!hasCalCourses) {
+    const minStart = starts[0] || bucket.spanStart
+    const maxEnd = ends[ends.length - 1] || bucket.spanEnd
+    const calCoursesInTerm =
+      minStart && maxEnd
+        ? calEvents.filter(ev => {
+            if (ev.type !== 'course' || !ev.startTime) return false
+            const dk = ev.startTime.slice(0, 10)
+            return dk >= minStart && dk <= maxEnd
+          }).length
+        : 0
+    // 常规长学期若日历仅在边界周偶有少量零星课程（如夏季学期首周落入春季末周区间），仍按缺失整学期回填
+    const minSyncedThreshold = bucket.xqm === '16' ? 1 : 6
+    if (calCoursesInTerm < minSyncedThreshold) {
       missingTerms.push(bucket)
     }
   }
 
-  if (missingTerms.length === 0) return []
+  if (missingTerms.length === 0) return { events: [], extraWeeks: [], partial: false }
 
-  const results = await Promise.all(
-    missingTerms.map(async t => {
-      try {
-        const res = await fetchJiaowuSchedule(ses, t.xnm, t.xqm)
-        if (!res.ok || res.courses.length === 0) return []
-        return expandJiaowuCoursesToDateEvents(res.courses, t.weeks, t.xnm, t.xqm, startDate, endDate)
-      } catch {
-        return []
+  // 从新学期到旧学期依次查询，一旦拿到入学年级 (studentGrade) 即跳过入学前的空学期
+  missingTerms.sort((a, b) => {
+    const yDiff = Number(b.xnm) - Number(a.xnm)
+    if (yDiff !== 0) return yDiff
+    const order = (q: string) => (q === '16' ? 3 : q === '12' ? 2 : 1)
+    return order(b.xqm) - order(a.xqm)
+  })
+
+  let enrollmentYear: number | null = null
+  let hadAuthOrTransientFailure = false
+  const filledTerms: string[] = []
+  const allEvents: ScheduleEvent[] = []
+  const allExtraWeeks: ScheduleWeek[] = []
+
+  for (const t of missingTerms) {
+    if (enrollmentYear !== null && Number(t.xnm) < enrollmentYear) {
+      continue
+    }
+    try {
+      const res = await fetchJiaowuSchedule(ses, t.xnm, t.xqm)
+      if (res.studentGrade) {
+        const gradeYear = parseInt(res.studentGrade, 10)
+        if (!Number.isNaN(gradeYear) && gradeYear >= 2000 && gradeYear <= 2035) {
+          enrollmentYear = gradeYear
+          if (Number(t.xnm) < gradeYear) continue
+        }
       }
-    })
+      if (!res.ok) {
+        hadAuthOrTransientFailure = true
+        if (res.error === 'NEED_LOGIN') {
+          break
+        }
+        continue
+      }
+      if (res.courses.length === 0) continue
+
+      let termWeeks = t.weeks
+      const minExpectedWeeks = t.xqm === '16' ? 2 : 4
+      if (termWeeks.length < minExpectedWeeks && t.probeStart && t.probeEnd) {
+        try {
+          const probeCal = await fetchCalendarEvents(ses, t.probeStart, t.probeEnd)
+          const matchedWeeks = probeCal.weeks.filter(w => {
+            const m = mapWeekToJiaowuTerm(w.title, w.startTime)
+            return m && m.xnm === t.xnm && m.xqm === t.xqm
+          })
+          if (matchedWeeks.length > termWeeks.length) {
+            termWeeks = mergeScheduleWeeks(termWeeks, matchedWeeks)
+            allExtraWeeks.push(...matchedWeeks)
+          }
+        } catch {
+          /* ignore per-term calendar probe failure and use fallback weeks */
+        }
+      }
+
+      if (termWeeks.length === 0) {
+        const fallbackWeeks = synthesizeFallbackTermWeeks(t.xnm, t.xqm)
+        termWeeks = fallbackWeeks
+        allExtraWeeks.push(...fallbackWeeks)
+      }
+
+      const expanded = expandJiaowuCoursesToDateEvents(
+        res.courses,
+        termWeeks,
+        t.xnm,
+        t.xqm,
+        startDate,
+        endDate
+      )
+      if (expanded.length > 0) {
+        filledTerms.push(`${t.xnm}_${t.xqm}:${expanded.length}`)
+      }
+      allEvents.push(...expanded)
+    } catch {
+      hadAuthOrTransientFailure = true
+    }
+  }
+
+  console.log(
+    `[schedule] 年日历跨学期补全: 候选=${missingTerms.map(t => `${t.xnm}_${t.xqm}`).join(',')}, 补全=[${filledTerms.join(',')}], 新增排课=${allEvents.length}${hadAuthOrTransientFailure ? ' (部分未认证)' : ''}`
   )
 
-  return results.flat()
+  return { events: allEvents, extraWeeks: allExtraWeeks, partial: hadAuthOrTransientFailure }
 }
 
 export async function fetchAllScheduleEvents(
@@ -630,20 +871,35 @@ export async function fetchAllScheduleEvents(
       }
     }
 
-    // 当显式传入跨学期/全年区间且校历已清空往期「课程」日历时，自动从教务网 (i.sjtu.edu.cn) 补全往期每天排课
+    // 当显式传入跨学期/全年区间且校历已清空往期「课程」日历或缺少往期校历周次时，自动从教务网 (i.sjtu.edu.cn) 补全所有已修学期每日排课
     let backfilledCourses: ScheduleEvent[] = []
-    if (options?.startDate && options?.endDate && calRes.weeks.length > 0) {
-      backfilledCourses = await backfillMissingCourseEventsFromJiaowu(
+    let mergedWeeks = calRes.weeks
+    let partialBackfill = false
+    if (options?.startDate && options?.endDate) {
+      const backfill = await backfillMissingCourseEventsFromJiaowu(
         ses,
         calRes.weeks,
         calRes.events,
         options.startDate,
         options.endDate
       )
+      backfilledCourses = backfill.events
+      mergedWeeks = mergeScheduleWeeks(calRes.weeks, backfill.extraWeeks)
+      partialBackfill = backfill.partial
     }
 
-    const combinedCalEvents =
-      backfilledCourses.length > 0 ? [...calRes.events, ...backfilledCourses] : calRes.events
+    let combinedCalEvents = calRes.events
+    if (backfilledCourses.length > 0) {
+      const seenCourseSlot = new Set(
+        calRes.events
+          .filter(ev => ev.type === 'course')
+          .map(ev => `${ev.title}|${ev.startTime}`)
+      )
+      const dedupedBackfill = backfilledCourses.filter(
+        ev => !seenCourseSlot.has(`${ev.title}|${ev.startTime}`)
+      )
+      combinedCalEvents = [...calRes.events, ...dedupedBackfill]
+    }
 
     // 为考试事件标注与日常排课的时段冲突
     tagExamCourseConflicts(examEvents, combinedCalEvents)
@@ -653,9 +909,10 @@ export async function fetchAllScheduleEvents(
     return {
       ok: true,
       events: allEvents,
-      weeks: calRes.weeks,
+      weeks: mergedWeeks,
       currentWeek: calRes.currentWeek,
-      semesterTitle: calRes.semesterTitle
+      semesterTitle: calRes.semesterTitle,
+      ...(partialBackfill ? { partial: true } : {})
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)

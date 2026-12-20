@@ -1,5 +1,5 @@
 import type React from 'react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/shallow'
 import type { ScheduleEvent, ScheduleWeek, TodoItem } from '@shared/types'
 import { isSafeExternalUrl } from '@shared/utils'
@@ -18,6 +18,7 @@ import {
   UNIFIED_CALENDAR_LEGEND,
   bucketScheduleEventsByDate,
   bucketTodosByDate,
+  clearYearFetchStates,
   extractLocalTimeText,
   findMatchingWeekTitle,
   formatChineseDateMeta,
@@ -28,27 +29,24 @@ import {
   parseDateKeyParts,
   parseLocalDateKey,
   pickBestDefaultDateKey,
-  shiftMonth
+  shiftMonth,
+  shouldSkipYearBackfillFetch,
+  type YearFetchState
 } from '../calendar-utils'
-import {
-  buildJournalExcerpt,
-  hasJournalContent,
-  JOURNAL_MOOD_META
-} from '@shared/planner-utils'
+import { hasJournalContent } from '@shared/planner-utils'
 import {
   CalendarViewSegmented,
   MonthCalendarCard,
   YearCalendarGrid
 } from './CalendarPrimitives'
-import { DailyJournalPanel } from './DailyJournalPanel'
 import { AssignmentStatusBadge, LockDeadlineBadge } from './ScheduleBadges'
 
 export interface TodoBoardViewProps {
   events: ScheduleEvent[]
   weeks?: ScheduleWeek[]
   searchQuery?: string
+  refreshNonce?: number
   handleOpenCourseModal?: (title: string) => void
-  onOpenExportModal?: () => void
 }
 
 const NOOP = (): void => {}
@@ -64,8 +62,8 @@ export function TodoBoardView({
   events,
   weeks = [],
   searchQuery = '',
-  handleOpenCourseModal = NOOP,
-  onOpenExportModal
+  refreshNonce = 0,
+  handleOpenCourseModal = NOOP
 }: TodoBoardViewProps) {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const todayKey = useMemo(() => getTodayLocalDateKey(nowMs), [nowMs])
@@ -75,24 +73,22 @@ export function TodoBoardView({
   )
 
   const {
+    auth,
     manualTodos,
     todoCompletedIds,
     journalByDate,
     selectedScheduleDate,
     setSelectedScheduleDate,
-    upsertJournalEntry,
-    appendJournalSnippet,
     toggleTodoCompleted,
     removeManualTodo
   } = useAppStore(
     useShallow(s => ({
+      auth: s.auth,
       manualTodos: s.manualTodos,
       todoCompletedIds: s.todoCompletedIds,
       journalByDate: s.journalByDate,
       selectedScheduleDate: s.selectedScheduleDate,
       setSelectedScheduleDate: s.setSelectedScheduleDate,
-      upsertJournalEntry: s.upsertJournalEntry,
-      appendJournalSnippet: s.appendJournalSnippet,
       toggleTodoCompleted: s.toggleTodoCompleted,
       removeManualTodo: s.removeManualTodo
     }))
@@ -120,10 +116,58 @@ export function TodoBoardView({
     setViewMonth(parts.month)
   }, [selectedScheduleDate])
   const [expandAllImportant, setExpandAllImportant] = useState(false)
-  const [showUndatedDrawer, setShowUndatedDrawer] = useState(false)
   const [yearEventsCache, setYearEventsCache] = useState<Record<number, ScheduleEvent[]>>({})
+  const [yearFetchStatus, setYearFetchStatus] = useState<Record<number, 'done' | 'partial'>>({})
   const [yearWeeksCache, setYearWeeksCache] = useState<Record<number, ScheduleWeek[]>>({})
   const [loadingYear, setLoadingYear] = useState<number | null>(null)
+  const [yearFetchEpoch, setYearFetchEpoch] = useState(0)
+  const fetchedYearStateRef = useRef<Map<number, YearFetchState>>(new Map())
+  const prevLoggedInRef = useRef(Boolean(auth?.loggedIn))
+
+  const resetYearCacheAndRetry = useCallback((onlyPartial: boolean) => {
+    const changed = clearYearFetchStates(fetchedYearStateRef.current, onlyPartial)
+    if (onlyPartial) {
+      if (!changed) return
+      setYearFetchStatus(prev => {
+        const next: Record<number, 'done' | 'partial'> = {}
+        for (const [k, v] of Object.entries(prev)) {
+          if (v !== 'partial') next[Number(k)] = v
+        }
+        return next
+      })
+    } else {
+      setYearEventsCache({})
+      setYearFetchStatus({})
+      setYearWeeksCache({})
+    }
+    setYearFetchEpoch(e => e + 1)
+  }, [])
+
+  useEffect(() => {
+    if (!refreshNonce) return
+    resetYearCacheAndRetry(false)
+  }, [refreshNonce, resetYearCacheAndRetry])
+
+  // 当登录状态由未登录恢复为已登录时，自动重试之前因未认证而仅部分同步的年份
+  useEffect(() => {
+    const isNowLoggedIn = Boolean(auth?.loggedIn)
+    if (!prevLoggedInRef.current && isNowLoggedIn) {
+      resetYearCacheAndRetry(true)
+    }
+    prevLoggedInRef.current = isNowLoggedIn
+  }, [auth?.loggedIn, resetYearCacheAndRetry])
+
+  // 响应 AI 助手触发的课表刷新指令
+  useEffect(() => {
+    const onCopilotRefresh = (e: Event): void => {
+      const detail = (e as CustomEvent<{ target?: string }>).detail
+      if (detail?.target === 'schedule') {
+        resetYearCacheAndRetry(false)
+      }
+    }
+    window.addEventListener('app:copilot-refresh', onCopilotRefresh)
+    return () => window.removeEventListener('app:copilot-refresh', onCopilotRefresh)
+  }, [resetYearCacheAndRetry])
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 60_000)
@@ -137,14 +181,17 @@ export function TodoBoardView({
     }
   }, [])
 
-  // 切换到「年日历」或翻看非当前学期所在月份/年份时，按需拉取该公历年完整 1~12 月数据并缓存
+  // 切换到「年日历」或翻看非当前学期所在月份/年份时，按需拉取该公历年完整 1~12 月数据并缓存；
+  // 使用 ref 状态守卫确保每个公历年同轮至多请求一次（即便 partial 也绝不陷入无限重试死循环）
   const needsFullYearData = calendarScale === 'year' || viewYear !== todayParts.year || viewMonth < 9
   useEffect(() => {
+    const stateMap = fetchedYearStateRef.current
     if (!needsFullYearData) return
-    if (yearEventsCache[viewYear]) return
+    if (shouldSkipYearBackfillFetch(stateMap.get(viewYear))) return
     if (typeof window === 'undefined' || !window.api?.schedule?.fetchEvents) return
 
     let cancelled = false
+    stateMap.set(viewYear, 'inflight')
     setLoadingYear(viewYear)
     void window.api.schedule
       .fetchEvents({
@@ -152,21 +199,39 @@ export function TodoBoardView({
         endDate: `${viewYear}-12-31 23:59`
       })
       .then(res => {
-        if (cancelled || !res.ok) return
+        if (cancelled) return
+        if (!res.ok) {
+          stateMap.set(viewYear, 'partial')
+          setYearFetchStatus(prev => ({ ...prev, [viewYear]: 'partial' }))
+          return
+        }
+        const status: 'done' | 'partial' = res.partial ? 'partial' : 'done'
+        stateMap.set(viewYear, status)
         setYearEventsCache(prev => ({ ...prev, [viewYear]: res.events || [] }))
+        setYearFetchStatus(prev => ({ ...prev, [viewYear]: status }))
         if (res.weeks && res.weeks.length > 0) {
           setYearWeeksCache(prev => ({ ...prev, [viewYear]: res.weeks || [] }))
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        if (cancelled) return
+        stateMap.set(viewYear, 'partial')
+        setYearFetchStatus(prev => ({ ...prev, [viewYear]: 'partial' }))
+      })
       .finally(() => {
+        if (cancelled && stateMap.get(viewYear) === 'inflight') {
+          stateMap.delete(viewYear)
+        }
         if (!cancelled) setLoadingYear(curr => (curr === viewYear ? null : curr))
       })
 
     return () => {
       cancelled = true
+      if (stateMap.get(viewYear) === 'inflight') {
+        stateMap.delete(viewYear)
+      }
     }
-  }, [needsFullYearData, viewYear, yearEventsCache])
+  }, [needsFullYearData, viewYear, yearFetchEpoch])
 
   const combinedEvents = useMemo(() => {
     const extra = yearEventsCache[viewYear]
@@ -226,11 +291,11 @@ export function TodoBoardView({
     })
   }, [mergedTodos, searchQuery, nowMs])
 
-  const { byDate: eventsByDate, undatedAssignments } = useMemo(
+  const { byDate: eventsByDate } = useMemo(
     () => bucketScheduleEventsByDate(visibleEvents),
     [visibleEvents]
   )
-  const { byDate: todosByDate, undated: undatedTodos } = useMemo(
+  const { byDate: todosByDate } = useMemo(
     () => bucketTodosByDate(filteredTodos),
     [filteredTodos]
   )
@@ -241,32 +306,6 @@ export function TodoBoardView({
     [mergedTodos, nowMs]
   )
   const displayedImportantItems = expandAllImportant ? importantItems : importantItems.slice(0, 4)
-
-  // 合并所有无截止日期项作为底部唯一收口
-  const unifiedUndatedTodos = useMemo(() => {
-    const map = new Map<string, TodoItem>()
-    for (const t of undatedTodos) {
-      map.set(t.id, t)
-    }
-    for (const a of undatedAssignments) {
-      const tid = `${a.type}_${a.id}`
-      if (!map.has(tid)) {
-        map.set(tid, {
-          id: tid,
-          title: a.title,
-          courseName: a.courseName,
-          source: 'canvas',
-          completed:
-            tid in todoCompletedIds
-              ? Boolean(todoCompletedIds[tid])
-              : a.submissionStatus === 'submitted' || a.submissionStatus === 'graded',
-          createdAt: 0,
-          url: a.htmlUrl
-        })
-      }
-    }
-    return Array.from(map.values())
-  }, [undatedTodos, undatedAssignments, todoCompletedIds])
 
   const allDatedKeys = useMemo(() => {
     const s = new Set<string>()
@@ -397,52 +436,9 @@ export function TodoBoardView({
     (selectedBucket?.activities.length || 0) +
     dayUnifiedTasks.length
 
-  const filteredJournals = useMemo(() => {
-    const q = searchQuery.trim()
-    const entries = Object.values(journalByDate).filter(e => hasJournalContent(e))
-    if (!q) return entries
-    return entries.filter(e => {
-      const moodLabel = e.mood ? JOURNAL_MOOD_META[e.mood].label : ''
-      const hay = `${e.dateKey} ${buildDateSearchAliases(e.dateKey)} ${moodLabel} ${e.tags.join(' ')} ${e.content} 日记 随记`
-      return matchesMultiTermQuery(hay, q)
-    })
-  }, [journalByDate, searchQuery])
-
-  const filteredJournalDateSet = useMemo(
-    () => new Set(filteredJournals.map(j => j.dateKey)),
-    [filteredJournals]
-  )
-
   const searchMatchesCount =
     visibleEvents.length +
-    filteredTodos.filter(t => t.source === 'manual').length +
-    filteredJournals.length
-
-  const selectedDayTodosForJournal = useMemo(
-    () => dayUnifiedTasks.map(d => d.todo),
-    [dayUnifiedTasks]
-  )
-
-  const handleExportDayMarkdown = async (dateKey: string): Promise<void> => {
-    try {
-      const res = await window.api.planner.exportJournals({
-        format: 'md',
-        scope: 'day',
-        dateKey,
-        includeCoursesAndTodos: true,
-        scheduleEvents: combinedEvents
-      })
-      if (res.cancelled) return
-      if (!res.ok) throw new Error(res.error || '导出失败')
-      window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: '已导出今日日记 (.md)', type: 'success' } }))
-    } catch (err) {
-      window.dispatchEvent(
-        new CustomEvent('app:toast', {
-          detail: { message: err instanceof Error ? err.message : '导出失败', type: 'error' }
-        })
-      )
-    }
-  }
+    filteredTodos.filter(t => t.source === 'manual').length
 
   // 日历底部右侧内嵌 [月日历 | 年日历] 切换，彻底移除顶部独立外框
   const bottomScaleSwitch = (
@@ -457,8 +453,8 @@ export function TodoBoardView({
   )
 
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
-      {/* 左栏（约 60%）：高格月历或 3×4 年历，底部自带图例与月/年切换 */}
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+      {/* 左栏（约 60%）：高格月历或 3×4 年历，无外框设计，底部自带图例与月/年切换 */}
       <div className="lg:col-span-7">
         {calendarScale === 'month' ? (
           <MonthCalendarCard
@@ -488,7 +484,7 @@ export function TodoBoardView({
                 ? dk =>
                     (eventsByDate.get(dk)?.totalCount || 0) +
                       (todosByDate.get(dk)?.filter(t => t.source === 'manual').length || 0) >
-                      0 || filteredJournalDateSet.has(dk)
+                    0
                 : undefined
             }
             headerBadge={
@@ -522,15 +518,21 @@ export function TodoBoardView({
             legendItems={UNIFIED_CALENDAR_LEGEND}
             bottomSwitchSlot={bottomScaleSwitch}
             activeMonthToScroll={viewYear === todayParts.year ? todayParts.month : null}
-            headerStatusText={loadingYear === viewYear ? `正在同步 ${viewYear} 年往期校历与课表…` : undefined}
+            headerStatusText={
+              loadingYear === viewYear
+                ? `正在同步 ${viewYear} 年往期校历与课表…`
+                : yearFetchStatus[viewYear] === 'partial'
+                  ? '部分往期课表暂未同步（需先完成交大登录）'
+                  : undefined
+            }
           />
         )}
       </div>
 
-      {/* 右栏（约 40%）：重要事项优先置顶 + 当日明细与无边框快速录入 */}
+      {/* 右栏（约 40%）：细竖线分隔，重要事项优先置顶 + 当日明细与无边框快速录入 */}
       <aside
         aria-label="重要事项与当日待办详情"
-        className="lg:col-span-5 rounded-2xl border border-bd bg-surface-1 p-5 shadow-2xs flex flex-col gap-5"
+        className="lg:col-span-5 lg:border-l lg:border-bd lg:pl-6 pt-1 flex flex-col gap-5"
       >
         {/* 1. 打开即见：近期重要事项置顶高亮区（考试 / 临期作业 / 紧急待办） */}
         {!isSearching && importantItems.length > 0 && (
@@ -649,7 +651,7 @@ export function TodoBoardView({
                 <h3 className="text-lg font-bold text-text-1">
                   搜索匹配（“{searchQuery.trim()}”）
                 </h3>
-                <p className="mt-0.5 text-xs text-text-2">共找到 {searchMatchesCount} 项日程、待办与日记</p>
+                <p className="mt-0.5 text-xs text-text-2">共找到 {searchMatchesCount} 项日程与待办</p>
               </div>
             ) : (
               <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -678,37 +680,10 @@ export function TodoBoardView({
             {isSearching ? (
               searchMatchesCount === 0 ? (
                 <p className="py-6 text-center text-sm text-text-3">
-                  未找到匹配“{searchQuery.trim()}”的课程、活动、待办或日记
+                  未找到匹配“{searchQuery.trim()}”的课程、活动或待办
                 </p>
               ) : (
                 <div className="divide-y divide-bd">
-                  {filteredJournals.map(j => {
-                    const moodMeta = j.mood ? JOURNAL_MOOD_META[j.mood] : undefined
-                    return (
-                      <button
-                        key={`j-${j.dateKey}`}
-                        type="button"
-                        onClick={() => handleSelectDate(j.dateKey)}
-                        className="flex w-full items-start justify-between gap-2 py-3 text-left hover:bg-surface-2/40 rounded-lg px-1 cursor-pointer"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center gap-2 text-sm font-semibold text-text-1">
-                            <span className="h-2 w-2 rounded-full bg-cyan-500 shrink-0" />
-                            <span>{formatChineseDateMeta(j.dateKey).fullDate} 日记</span>
-                            {moodMeta && (
-                              <span className="text-xs font-normal text-text-2">
-                                {moodMeta.emoji} {moodMeta.label}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-xs text-text-2 line-clamp-2">
-                            {buildJournalExcerpt(j.content, 100) || (j.tags.length > 0 ? j.tags.map(t => `#${t}`).join(' ') : '已记录心情')}
-                          </div>
-                        </div>
-                        <span className="shrink-0 text-xs text-accent">查看 ›</span>
-                      </button>
-                    )
-                  })}
                   {filteredTodos.map(item => {
                     const itemDk = parseLocalDateKey(item.dueAt)
                     const timeStr = extractLocalTimeText(item.dueAt)
@@ -1003,99 +978,7 @@ export function TodoBoardView({
               </>
             )}
           </div>
-
-          {!isSearching && (
-            <DailyJournalPanel
-              dateKey={selectedDate}
-              entry={journalByDate[selectedDate]}
-              dayCourses={[
-                ...(selectedBucket?.courses || []),
-                ...(selectedBucket?.activities || [])
-              ]}
-              dayTodos={selectedDayTodosForJournal}
-              onSaveJournal={upsertJournalEntry}
-              onAppendJournal={appendJournalSnippet}
-              onExportDayMarkdown={handleExportDayMarkdown}
-              onOpenExportModal={onOpenExportModal}
-            />
-          )}
         </section>
-
-        {/* 3. 底部唯一收口：无截止日期汇总 */}
-        {!isSearching && unifiedUndatedTodos.length > 0 && (
-          <div className="border-t border-bd pt-3">
-            <button
-              type="button"
-              onClick={() => setShowUndatedDrawer(v => !v)}
-              aria-expanded={showUndatedDrawer}
-              className="flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-xs font-semibold text-text-2 hover:bg-surface-2 transition-colors cursor-pointer"
-            >
-              <span>无截止日期 ({unifiedUndatedTodos.length})</span>
-              <span
-                aria-hidden="true"
-                className={`text-sm text-text-3 transition-transform duration-150 ${
-                  showUndatedDrawer ? 'rotate-90' : ''
-                }`}
-              >
-                ›
-              </span>
-            </button>
-
-            {showUndatedDrawer && (
-              <div className="mt-2 divide-y divide-bd rounded-xl border border-bd bg-surface-2/35 px-3 max-h-56 overflow-y-auto">
-                {unifiedUndatedTodos.map(item => (
-                  <div key={item.id} className="flex items-center justify-between gap-2 py-2.5">
-                    <button
-                      type="button"
-                      onClick={() => toggleTodoCompleted(item.id)}
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
-                    >
-                      <span
-                        className={`flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border text-xs ${
-                          item.completed
-                            ? 'border-emerald-500 bg-emerald-500 text-white'
-                            : 'border-bd-strong bg-surface-1'
-                        }`}
-                      >
-                        {item.completed ? '✓' : ''}
-                      </span>
-                      <span
-                        className={`truncate text-sm font-medium ${
-                          item.completed ? 'line-through text-text-3' : 'text-text-1'
-                        }`}
-                      >
-                        {item.title}
-                      </span>
-                    </button>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {item.url && isSafeExternalUrl(item.url) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (item.url) void window.api.openExternal(item.url)
-                          }}
-                          className="rounded p-1 text-xs text-accent hover:underline cursor-pointer"
-                        >
-                          ↗
-                        </button>
-                      )}
-                      {item.source === 'manual' && (
-                        <button
-                          type="button"
-                          onClick={() => removeManualTodo(item.id)}
-                          aria-label={`删除 ${item.title}`}
-                          className="rounded p-1 text-xs text-text-4 hover:text-rose-500 cursor-pointer"
-                        >
-                          ✕
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
       </aside>
     </div>
   )

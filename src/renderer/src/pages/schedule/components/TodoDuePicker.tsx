@@ -132,7 +132,7 @@ export function TodoDuePicker({ value, contextDateKey, onChange }: TodoDuePicker
         onClick={() => setOpen(o => !o)}
         aria-expanded={open}
         aria-haspopup="dialog"
-        title="调整截止日期与时间，也可设为无截止日期"
+        title="调整截止日期与时间"
         className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-2xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
           value
             ? 'border-accent/30 bg-accent/8 text-accent hover:bg-accent/14'
@@ -170,18 +170,6 @@ export function TodoDuePicker({ value, contextDateKey, onChange }: TodoDuePicker
                 </button>
               ))}
             </div>
-            {value && (
-              <button
-                type="button"
-                onClick={() => {
-                  onChange('')
-                  setOpen(false)
-                }}
-                className="rounded-lg px-2 py-1 text-3xs text-text-3 hover:bg-surface-2 hover:text-text-1 cursor-pointer shrink-0"
-              >
-                无日期
-              </button>
-            )}
           </div>
 
           <div className="flex items-center justify-between pt-1 border-t border-bd">

@@ -22,6 +22,7 @@ export interface SegmentedOption<T extends string> {
   /** 文本标签，与 icon 至少有一个；纯图标模式可省略 */
   label?: string
   icon?: React.ReactNode
+  badge?: React.ReactNode
   title?: string
 }
 
@@ -68,9 +69,10 @@ function SegmentedImpl<T extends string>({
       setInd({ left: btn.offsetLeft, width: btn.offsetWidth })
     }
     update()
-    // 容器尺寸变化（字体迟到加载、窗口缩放、父级布局）时重测，保证指示器始终贴合按钮。
+    // 容器或激活按钮（例如角标数字出现/消失）尺寸变化时重测，保证指示器始终贴合按钮。
     const ro = new ResizeObserver(update)
     ro.observe(wrap)
+    ro.observe(btn)
     return () => ro.disconnect()
   }, [activeIdx, options.length])
 
@@ -103,6 +105,7 @@ function SegmentedImpl<T extends string>({
           >
             {o.icon}
             {o.label}
+            {o.badge}
           </button>
         )
       })}

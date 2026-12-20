@@ -1,8 +1,8 @@
 # 桌面端图文指南
 
-适用于当前桌面正式版 2.5.7。界面截图由应用实际 React 组件渲染，使用示例课程、账号、文件及日程；它们展示界面与操作入口，不代表对真实学校账号进行下载测试。
+适用于当前桌面正式版 2.5.8。界面截图由应用实际 React 组件渲染，使用示例课程、账号、文件及日程；它们展示界面与操作入口，不代表对真实学校账号进行下载测试。
 
-[下载桌面版](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.7) · [介绍网站](https://sjtu.hisunalan.me) · [返回 README](../README.md)
+[下载桌面版](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.8) · [介绍网站](https://sjtu.hisunalan.me) · [返回 README](../README.md)
 
 ## 先认识界面
 

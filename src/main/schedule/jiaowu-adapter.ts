@@ -19,6 +19,10 @@ export function invalidateJiaowuLogin(): void {
   _jiaowuLoginPromise = null
 }
 
+function isLoginHtmlResponse(text: string): boolean {
+  return /login_slogin|jaccount\.sjtu\.edu\.cn|jaccountlogin|统一身份认证/i.test(text)
+}
+
 /** 探测教务系统 (i.sjtu.edu.cn) 会话是否有效 */
 export async function isJiaowuSessionValid(ses: Electron.Session): Promise<boolean> {
   try {
@@ -31,10 +35,15 @@ export async function isJiaowuSessionValid(ses: Electron.Session): Promise<boole
       method: 'GET',
       headers: { Referer: JIAOWU_BASE }
     })
-    if (resp.url && (resp.url.includes('login_slogin') || resp.url.includes('jaccount'))) {
+    if (resp.url && isLoginHtmlResponse(resp.url)) {
       return false
     }
-    return resp.ok || resp.status === 200
+    if (!resp.ok && resp.status !== 200) return false
+    if (typeof resp.text === 'function') {
+      const html = await resp.text().catch(() => '')
+      if (html && isLoginHtmlResponse(html)) return false
+    }
+    return true
   } catch {
     return false
   }
@@ -177,7 +186,8 @@ export async function ensureJiaowuLoggedIn(ses: Electron.Session): Promise<boole
 export async function fetchJiaowuSchedule(
   ses: Electron.Session,
   xnm = '2026',
-  xqm = '3'
+  xqm = '3',
+  retried = false
 ): Promise<JiaowuScheduleResult> {
   const termName = xqm === '3' ? '秋季学期' : xqm === '12' ? '春季学期' : '夏季小学期'
   const termTitle = `${xnm}-${Number(xnm) + 1} ${termName}`
@@ -212,6 +222,10 @@ export async function fetchJiaowuSchedule(
 
     if (!resp.ok) {
       if (resp.status === 401 || resp.status === 403 || resp.status === 302 || resp.status === 901) {
+        invalidateJiaowuLogin()
+        if (!retried) {
+          return fetchJiaowuSchedule(ses, xnm, xqm, true)
+        }
         return { ok: false, xnm, xqm, termTitle, courses: [], error: 'NEED_LOGIN' }
       }
       throw new Error(`教务系统返回 HTTP ${resp.status}`)
@@ -242,7 +256,11 @@ export async function fetchJiaowuSchedule(
     try {
       json = JSON.parse(text)
     } catch {
-      if (text.includes('jaccount.sjtu.edu.cn') || text.includes('统一身份认证')) {
+      if (isLoginHtmlResponse(text)) {
+        invalidateJiaowuLogin()
+        if (!retried) {
+          return fetchJiaowuSchedule(ses, xnm, xqm, true)
+        }
         return { ok: false, xnm, xqm, termTitle, courses: [], error: 'NEED_LOGIN' }
       }
       throw new Error('教务系统响应非标准 JSON')

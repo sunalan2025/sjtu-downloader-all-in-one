@@ -155,6 +155,14 @@ export function shiftMonth(
   return { year: d.getFullYear(), month: d.getMonth() + 1 }
 }
 
+/** 按天数前后平移 YYYY-MM-DD 本地日期键 */
+export function shiftDateKey(dateKey: string, deltaDays: number): string {
+  const parts = parseDateKeyParts(dateKey)
+  if (!parts) return dateKey
+  const d = new Date(parts.year, parts.month - 1, parts.day + deltaDays)
+  return toLocalDateKey(d.getFullYear(), d.getMonth() + 1, d.getDate())
+}
+
 /** 0 = 周一 .. 6 = 周日 */
 export function getMondayWeekdayIndex(year: number, month: number, day: number): number {
   const dayOfWeek = new Date(year, month - 1, day).getDay()
@@ -557,4 +565,31 @@ export function getImportantUpcomingItems(
       if (aExam !== bExam && Math.abs(aMs - bMs) <= 2 * 86_400_000) return aExam - bExam
       return aMs - bMs
     })
+}
+
+export type YearFetchState = 'inflight' | 'done' | 'partial'
+
+/** 年日历跨学期加载守卫：同一轮内 done / partial / inflight 均不再自动重复请求，彻底杜绝 partial 无限循环 */
+export function shouldSkipYearBackfillFetch(state?: YearFetchState): boolean {
+  return state === 'done' || state === 'partial' || state === 'inflight'
+}
+
+/** 清理年份加载缓存状态：仅清除 partial（登录恢复）或清空全部（手动刷新），返回是否有变更 */
+export function clearYearFetchStates(
+  map: Map<number, YearFetchState>,
+  onlyPartial: boolean
+): boolean {
+  if (!onlyPartial) {
+    const hadEntries = map.size > 0
+    map.clear()
+    return hadEntries
+  }
+  let cleared = false
+  for (const [y, st] of map.entries()) {
+    if (st === 'partial') {
+      map.delete(y)
+      cleared = true
+    }
+  }
+  return cleared
 }

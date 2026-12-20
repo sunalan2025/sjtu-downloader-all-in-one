@@ -73,7 +73,7 @@ export function SemesterScheduleView({
   return (
     <div className="space-y-4">
       {!isCurrentMode && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-bd bg-surface-1 px-4 py-2.5 text-xs text-text-2 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bd pb-2.5 text-xs text-text-2">
           <span>
             {semesterTitle || '历年教务学期'} · {jiaowuOverview?.uniqueCourses.length || 0} 门课程 ·{' '}
             {jiaowuOverview?.totalCredits || 0} 学分 · {jiaowuOverview?.uniqueTeachers.length || 0} 位教师
@@ -81,10 +81,10 @@ export function SemesterScheduleView({
         </div>
       )}
 
-      {/* 全学期作息网格 */}
-      <div className="overflow-x-auto rounded-2xl border border-bd bg-surface-1 shadow-2xs">
+      {/* 全学期作息网格（无外围圆角框壳，仅保留简洁网格线） */}
+      <div className="overflow-x-auto">
         <div className="min-w-[920px]">
-          <div className="grid grid-cols-[96px_repeat(7,minmax(0,1fr))] border-b border-bd bg-surface-2/60">
+          <div className="grid grid-cols-[96px_repeat(7,minmax(0,1fr))] border-b border-bd bg-surface-2/40">
             <div className="min-w-0 flex items-center justify-center border-r border-bd p-3 text-xs font-semibold text-text-3 select-none">
               时段 \ 星期
             </div>
@@ -307,7 +307,7 @@ export function SemesterScheduleView({
 
       {/* 历史教务模式附带官方修读课程目录 */}
       {!isCurrentMode && filteredJiaowuCourses.length > 0 && (
-        <div className="rounded-2xl border border-bd bg-surface-1 p-4 shadow-2xs">
+        <div className="border-t border-bd pt-4">
           <div className="mb-2.5 flex items-center justify-between text-xs font-semibold text-text-2">
             <span>官方修读课程目录 ({filteredJiaowuCourses.length} 门)</span>
           </div>

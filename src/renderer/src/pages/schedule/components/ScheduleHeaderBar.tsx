@@ -14,6 +14,7 @@ interface ScheduleHeaderBarProps {
   viewMode: ScheduleViewMode
   onViewModeChange: (mode: ScheduleViewMode) => void
   pendingTodoCount?: number
+  journalCount?: number
   isCurrentMode: boolean
   studentName?: string
   studentId?: string
@@ -31,6 +32,7 @@ export function ScheduleHeaderBar({
   viewMode,
   onViewModeChange,
   pendingTodoCount = 0,
+  journalCount = 0,
   isCurrentMode,
   studentName,
   onOpenExportModal
@@ -52,11 +54,11 @@ export function ScheduleHeaderBar({
     [semesters]
   )
 
-  const showSemesterDropdown = viewMode !== 'todo'
+  const showSemesterDropdown = viewMode === 'week' || viewMode === 'semester'
 
   return (
     <div className="ui-toolbar justify-between sticky top-0 z-40">
-      {/* 左侧：三主视图切换置前，周视图与学期视图模式下紧跟其后展示学期选择框 */}
+      {/* 左侧：四主视图切换置前，周视图与学期视图模式下紧跟其后展示学期选择框 */}
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex items-center rounded-xl bg-surface-3 p-1 shadow-2xs">
           <button
@@ -84,6 +86,11 @@ export function ScheduleHeaderBar({
           <button
             type="button"
             onClick={() => onViewModeChange('todo')}
+            title={
+              pendingTodoCount > 0
+                ? `近 48 小时内有 ${pendingTodoCount} 项待办或考试临近截止`
+                : '日历与待办'
+            }
             className={`rounded-lg px-3.5 py-1 text-xs font-medium transition-all cursor-pointer inline-flex items-center gap-1.5 ${
               viewMode === 'todo'
                 ? 'bg-surface-1 text-text-1 shadow-2xs font-semibold'
@@ -94,6 +101,22 @@ export function ScheduleHeaderBar({
             {pendingTodoCount > 0 && (
               <span className="rounded-full bg-accent/15 px-1.5 py-0.2 font-mono text-3xs font-semibold text-accent">
                 {pendingTodoCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => onViewModeChange('journal')}
+            className={`rounded-lg px-3.5 py-1 text-xs font-medium transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+              viewMode === 'journal'
+                ? 'bg-surface-1 text-text-1 shadow-2xs font-semibold'
+                : 'text-text-3 hover:text-text-2'
+            }`}
+          >
+            <span>📓 日记</span>
+            {journalCount > 0 && (
+              <span className="rounded-full bg-cyan-500/15 px-1.5 py-0.2 font-mono text-3xs font-semibold text-cyan-600 dark:text-cyan-400">
+                {journalCount}
               </span>
             )}
           </button>
@@ -121,15 +144,19 @@ export function ScheduleHeaderBar({
           </div>
         )}
 
-        {(viewMode === 'todo' || isCurrentMode) && (
+        {(viewMode === 'todo' || viewMode === 'journal' || isCurrentMode) && (
           <button
             type="button"
             onClick={onOpenExportModal}
             className="ui-button inline-flex items-center gap-1.5 border border-bd bg-surface-1 font-medium text-text-2 hover:border-bd-strong hover:text-text-1 hover:bg-surface-2 transition-all cursor-pointer shadow-2xs"
-            title="导出为 Apple/Outlook/Google 日历 (.ics)"
+            title={
+              viewMode === 'journal'
+                ? '导出学习手账与云盘同步'
+                : '导出为 Apple/Outlook/Google 日历 (.ics)'
+            }
           >
-            <span>🗓️</span>
-            <span>导出日历</span>
+            <span>{viewMode === 'journal' ? '📤' : '🗓️'}</span>
+            <span>{viewMode === 'journal' ? '导出手账' : '导出日历'}</span>
           </button>
         )}
       </div>

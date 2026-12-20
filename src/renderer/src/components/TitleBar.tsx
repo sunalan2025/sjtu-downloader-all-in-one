@@ -191,7 +191,20 @@ export function TitleBar({
     { key: 'canvas', label: 'Canvas' },
     { key: 'audited', label: '旁听' },
     { key: 'cnmooc', label: 'CNMOOC' },
-    { key: 'schedule', label: urgentTodoCount > 0 ? `日程 (${urgentTodoCount})` : '日程' }
+    {
+      key: 'schedule',
+      label: '日程',
+      title:
+        urgentTodoCount > 0
+          ? `近 48 小时内有 ${urgentTodoCount} 项待办或考试临近截止`
+          : undefined,
+      badge:
+        urgentTodoCount > 0 ? (
+          <span className="rounded-full bg-accent/15 px-1.5 py-0.2 font-mono text-3xs font-semibold text-accent">
+            {urgentTodoCount}
+          </span>
+        ) : undefined
+    }
   ]
 
   const isDetailView = activeTab === 'settings' || activeTab === 'transfer' || activeTab === 'cloudpan' || activeTab === 'library'
