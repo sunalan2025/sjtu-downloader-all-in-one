@@ -1,5 +1,5 @@
 import type { CalendarEvent } from './native'
-import { compareEvents } from './ScheduleUtils'
+import { compareEvents, dedupeScheduleEvents } from './ScheduleUtils'
 
 /** Store only recently verified official classes; never store cookies/tokens.
  * Avoid replacing known school lessons with an empty response when the
@@ -59,14 +59,5 @@ export function clearVerifiedWeeks(cache: VerifiedWeeks): void {
 export function mergeOfficialWeeks(
   main: CalendarEvent[], saved: CalendarEvent[]
 ): CalendarEvent[] {
-  const result = [...main]
-  const seen = new Set(main.map(event => event.id + '|' + event.startTime))
-  for (const event of saved) {
-    const key = event.id + '|' + event.startTime
-    if (!seen.has(key)) {
-      seen.add(key)
-      result.push(event)
-    }
-  }
-  return result.sort(compareEvents)
+  return dedupeScheduleEvents([...main, ...saved]).sort(compareEvents)
 }

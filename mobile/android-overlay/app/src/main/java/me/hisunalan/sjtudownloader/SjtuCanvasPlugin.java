@@ -76,6 +76,7 @@ import javax.net.ssl.SSLException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -135,6 +136,7 @@ public class SjtuCanvasPlugin extends Plugin {
         courseContextExpiresAt = 0L;
         courseContextCache = new java.util.ArrayList<>();
         courseNameCache = new java.util.HashMap<>();
+        courseTermCache = new java.util.HashMap<>();
         synchronized (assignmentCacheLock) {
             assignmentRequests.clear();
             assignmentCacheUntil = 0L;
@@ -162,6 +164,24 @@ public class SjtuCanvasPlugin extends Plugin {
         if (verifiedSessionActive) {
             io.execute(() -> vault().saveAfterVerification());
         }
+    }
+
+    @Override protected void handleOnDestroy() {
+        Runnable cancelSilent = cancelSilentCalendarSso;
+        if (cancelSilent != null) {
+            try { getActivity().runOnUiThread(cancelSilent); } catch (Exception ignored) { }
+        }
+        Runnable cancelCanvas = cancelSilentCanvasSso;
+        if (cancelCanvas != null) {
+            try { cancelCanvas.run(); } catch (Exception ignored) { }
+        }
+        clearSessionCaches();
+        for (ExecutorService pool : new ExecutorService[]{
+            io, calendarAuthIo, officialWeekIo, officialReplyIo, examIo, updateIo, calendarIo
+        }) {
+            try { pool.shutdownNow(); } catch (Exception ignored) { }
+        }
+        super.handleOnDestroy();
     }
 
     @PluginMethod
@@ -573,6 +593,7 @@ public class SjtuCanvasPlugin extends Plugin {
             WebView silent = new WebView(getActivity());
             silent.getSettings().setJavaScriptEnabled(true);
             silent.getSettings().setDomStorageEnabled(true);
+            silent.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
             CookieManager.getInstance().setAcceptThirdPartyCookies(silent, true);
             FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(dp(1), dp(1));
             silent.setAlpha(0.01f);
@@ -981,6 +1002,15 @@ public class SjtuCanvasPlugin extends Plugin {
                     boolean isUserGesture, Message resultMsg) {
                     if (!isUserGesture && !isOfficialJaccountPage(browser.getUrl())) return false;
                     WebView popup = new WebView(getActivity());
+                    AtomicBoolean popupClosed = new AtomicBoolean(false);
+                    Runnable closePopup = () -> {
+                        if (!popupClosed.compareAndSet(false, true)) return;
+                        try {
+                            popup.stopLoading();
+                            panel.removeView(popup);
+                            popup.destroy();
+                        } catch (Exception ignored) { }
+                    };
                     popup.setWebViewClient(new WebViewClient() {
                         @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                             Uri uri = req.getUrl();
@@ -988,6 +1018,7 @@ public class SjtuCanvasPlugin extends Plugin {
                             else if (shouldLaunchLoginApp(uri, browser.getUrl(), true)) {
                                 openLoginAppLink(uri, browser);
                             }
+                            closePopup.run();
                             return true;
                         }
                         @Override public void onPageStarted(WebView v, String url,
@@ -996,9 +1027,11 @@ public class SjtuCanvasPlugin extends Plugin {
                             else if (shouldLaunchLoginApp(Uri.parse(url), browser.getUrl(), true)) {
                                 openLoginAppLink(Uri.parse(url), browser);
                             }
+                            closePopup.run();
                         }
                     });
                     panel.addView(popup, new LinearLayout.LayoutParams(1, 1));
+                    handler.postDelayed(closePopup, 5000);
                     WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
                     transport.setWebView(popup);
                     resultMsg.sendToTarget();
@@ -1244,6 +1277,15 @@ public class SjtuCanvasPlugin extends Plugin {
                         boolean isUserGesture, Message resultMsg) {
                     if (!isUserGesture && !isOfficialJaccountPage(browser.getUrl())) return false;
                     WebView popup = new WebView(getActivity());
+                    AtomicBoolean popupClosed = new AtomicBoolean(false);
+                    Runnable closePopup = () -> {
+                        if (!popupClosed.compareAndSet(false, true)) return;
+                        try {
+                            popup.stopLoading();
+                            panel.removeView(popup);
+                            popup.destroy();
+                        } catch (Exception ignored) { }
+                    };
                     popup.setWebViewClient(new WebViewClient() {
                         @Override public boolean shouldOverrideUrlLoading(WebView view,
                                 WebResourceRequest request) {
@@ -1253,14 +1295,17 @@ public class SjtuCanvasPlugin extends Plugin {
                             } else if (shouldLaunchLoginApp(uri,browser.getUrl(),true)) {
                                 openLoginAppLink(uri,browser);
                             }
+                            closePopup.run();
                             return true;
                         }
                         @Override public void onPageStarted(WebView view,String url,
                                 android.graphics.Bitmap favicon) {
                             if (url.startsWith("https://"))browser.loadUrl(url);
+                            closePopup.run();
                         }
                     });
                     panel.addView(popup,new LinearLayout.LayoutParams(1,1));
+                    handler.postDelayed(closePopup,5000);
                     WebView.WebViewTransport transport=(WebView.WebViewTransport)resultMsg.obj;
                     transport.setWebView(popup);
                     resultMsg.sendToTarget();
@@ -1330,7 +1375,89 @@ public class SjtuCanvasPlugin extends Plugin {
             result.put("type", activity ? "event" : "course");
             items.put(result);
         }
-        return items;
+        return dedupeOfficialEvents(items);
+    }
+
+    static String normalizeScheduleTitle(String raw) {
+        if (raw == null) return "";
+        return Normalizer.normalize(raw, Normalizer.Form.NFKC)
+            .replaceAll("\\s+", "")
+            .toLowerCase(Locale.ROOT);
+    }
+
+    /** Deduplicate identical-slot official courses (e.g. dual-instructor / merged sections)
+     * while preserving non-empty classroom metadata and never merging non-course items. */
+    static JSArray dedupeOfficialEvents(JSArray raw) {
+        if (raw == null || raw.length() <= 1) return raw == null ? new JSArray() : raw;
+        java.util.LinkedHashMap<String, JSONObject> byKey = new java.util.LinkedHashMap<>();
+        java.util.ArrayList<JSONObject> ordered = new java.util.ArrayList<>();
+        for (int i = 0; i < raw.length(); i++) {
+            JSONObject item = raw.optJSONObject(i);
+            if (item == null) continue;
+            if (!"course".equals(item.optString("type", ""))) {
+                ordered.add(item);
+                continue;
+            }
+            String titleKey = normalizeScheduleTitle(item.optString("title", ""));
+            String start = item.optString("startTime", "").trim();
+            String end = item.optString("endTime", "").trim();
+            String startKey = start.length() >= 16 ? start.substring(0, 16) : start;
+            String endKey = end.length() >= 16 ? end.substring(0, 16) : end;
+            String key = titleKey + "|" + startKey + "|" + endKey;
+            JSONObject existing = byKey.get(key);
+            if (existing == null) {
+                byKey.put(key, item);
+                ordered.add(item);
+            } else {
+                String nextLoc = item.optString("location", "").trim();
+                if (existing.optString("location", "").trim().isEmpty() && !nextLoc.isEmpty()) {
+                    try {
+                        existing.put("location", nextLoc);
+                        String prevCourse = existing.optString("courseName", "").trim();
+                        if (prevCourse.isEmpty() || "正式课表".equals(prevCourse)) {
+                            existing.put("courseName", nextLoc);
+                        }
+                    } catch (Exception ignored) { }
+                }
+            }
+        }
+        JSArray out = new JSArray();
+        for (JSONObject item : ordered) out.put(item);
+        return out;
+    }
+
+    /** Match desktop canvas-schedule.ts: skip restricted 2-key course stubs. */
+    static boolean isRestrictedCanvasCourseStub(JSONObject course) {
+        if (course == null || course.optBoolean("access_restricted_by_date", false)) return true;
+        String id = course.optString("id", "").trim();
+        if (!id.matches("[0-9]{1,20}")) return true;
+        String name = course.optString("name", "").trim();
+        String code = course.optString("course_code", "").trim();
+        return name.isEmpty() && code.isEmpty();
+    }
+
+    /** Match desktop canvas-schedule.ts: prune completed courses whose term lies outside [rangeStartYmd, rangeEndYmd].
+     * Conservatively returns true when term dates are absent or unparseable. */
+    static boolean doesCanvasCourseOverlapRange(String termStartYmd, String termEndYmd,
+                                                String rangeStartYmd, String rangeEndYmd) {
+        if (rangeStartYmd == null || rangeStartYmd.isEmpty()
+                || rangeEndYmd == null || rangeEndYmd.isEmpty()) return true;
+        String start = termStartYmd == null ? "" : termStartYmd.trim();
+        String end = termEndYmd == null ? "" : termEndYmd.trim();
+        if (start.isEmpty() && end.isEmpty()) return true;
+        if (!start.isEmpty() && !start.matches("20[0-9]{2}-[0-9]{2}-[0-9]{2}")) return true;
+        if (!end.isEmpty() && !end.matches("20[0-9]{2}-[0-9]{2}-[0-9]{2}")) return true;
+        if (!start.isEmpty() && start.compareTo(rangeEndYmd) > 0) return false;
+        if (!end.isEmpty() && end.compareTo(rangeStartYmd) < 0) return false;
+        return true;
+    }
+
+    private static String[] extractCourseTermBounds(JSONObject course) {
+        JSONObject term = course == null ? null : course.optJSONObject("term");
+        if (term == null) return new String[]{"", ""};
+        String start = shanghaiDayFromApi(term.optString("start_at", ""));
+        String end = shanghaiDayFromApi(term.optString("end_at", ""));
+        return new String[]{start, end};
     }
 
     private String withShanghaiZone(String date) {
@@ -1346,9 +1473,10 @@ public class SjtuCanvasPlugin extends Plugin {
     // this data. Avoid repeating course pagination on every day/week tap.
     private volatile long courseContextExpiresAt = 0L;
     private volatile java.util.List<String> courseContextCache = new java.util.ArrayList<>();
-    // Official Canvas course names, indexed by stable course ID; never infer
-    // the owning course from a coincidentally similar assignment title.
+    // Official Canvas course names and term date ranges, indexed by stable course ID;
+    // never infer the owning course from a coincidentally similar assignment title.
     private volatile java.util.Map<String,String> courseNameCache = new java.util.HashMap<>();
+    private volatile java.util.Map<String,String[]> courseTermCache = new java.util.HashMap<>();
     private final Object courseContextLock = new Object();
     private final ExecutorService calendarIo = Executors.newFixedThreadPool(4);
     // The assignments endpoint is course-wide, not week-specific. Share
@@ -1360,9 +1488,10 @@ public class SjtuCanvasPlugin extends Plugin {
 
     private JSONArray courseAssignments(String id) throws Exception {
         synchronized (assignmentCacheLock) {
-            if (System.currentTimeMillis() >= assignmentCacheUntil) {
+            long now = System.currentTimeMillis();
+            if (now >= assignmentCacheUntil || assignmentRequests.size() >= 40) {
                 assignmentRequests.clear();
-                assignmentCacheUntil = System.currentTimeMillis() + 4 * 60_000L;
+                assignmentCacheUntil = now + 4 * 60_000L;
             }
         }
         FutureTask<JSONArray> task = assignmentRequests.computeIfAbsent(id, key ->
@@ -1397,24 +1526,39 @@ public class SjtuCanvasPlugin extends Plugin {
             if (System.currentTimeMillis() < courseContextExpiresAt)
                 return new java.util.ArrayList<>(courseContextCache);
             JSONArray source = getAllPages(BASE +
-                "/api/v1/courses?per_page=100&enrollment_state%5B%5D=active&enrollment_state%5B%5D=completed");
+                "/api/v1/courses?per_page=100&include%5B%5D=term&enrollment_state%5B%5D=active&enrollment_state%5B%5D=completed");
             java.util.ArrayList<String> ids = new java.util.ArrayList<>();
             java.util.HashMap<String,String> names = new java.util.HashMap<>();
+            java.util.HashMap<String,String[]> terms = new java.util.HashMap<>();
             for (int i=0; i<source.length(); i++) {
                 JSONObject item=source.optJSONObject(i);
-                if (item==null) continue;
-                String id=item.optString("id", "");
-                if (id.matches("[0-9]{1,20}")) {
-                    ids.add(id);
-                    String courseName=item.optString("name","").trim();
-                    if(!courseName.isEmpty()) names.put(id,courseName);
-                }
+                if (isRestrictedCanvasCourseStub(item)) continue;
+                String id=item.optString("id", "").trim();
+                ids.add(id);
+                String courseName=item.optString("name","").trim();
+                if(courseName.isEmpty()) courseName=item.optString("course_code","").trim();
+                if(!courseName.isEmpty()) names.put(id,courseName);
+                terms.put(id, extractCourseTermBounds(item));
             }
             courseNameCache = names;
+            courseTermCache = terms;
             courseContextCache = ids;
             courseContextExpiresAt = System.currentTimeMillis() + 10*60*1000L;
             return new java.util.ArrayList<>(ids);
         }
+    }
+
+    private java.util.List<String> getCalendarCourseIdsForRange(String beginYmd, String endYmd) throws Exception {
+        java.util.List<String> allIds = getCalendarCourseIds();
+        java.util.Map<String,String[]> terms = courseTermCache;
+        java.util.ArrayList<String> matched = new java.util.ArrayList<>();
+        for (String id : allIds) {
+            String[] bounds = terms.get(id);
+            if (bounds == null || doesCanvasCourseOverlapRange(bounds[0], bounds[1], beginYmd, endYmd)) {
+                matched.add(id);
+            }
+        }
+        return matched;
     }
 
     private static String nextWeekDay(String start) throws Exception {
@@ -1454,7 +1598,7 @@ public class SjtuCanvasPlugin extends Plugin {
             entry.put("type",activity?"event":"course");
             result.put(entry);
         }
-        return result;
+        return dedupeOfficialEvents(result);
     }
 
     /** Canvas timestamps are often UTC, while the schedule is Asia/Shanghai.
@@ -1497,11 +1641,9 @@ public class SjtuCanvasPlugin extends Plugin {
     private void addCanvasEvent(java.util.Map<String,JSObject> output,
                                 JSONObject item,String type,String courseName) {
         JSONObject assignment=item.optJSONObject("assignment");
-        String date=item.optString("start_at", "");
-        if ("assignment".equals(type)) {
-            date=item.optString("due_at",date);
-            if(assignment!=null)date=assignment.optString("due_at",date);
-        }
+        String date="assignment".equals(type)
+            ? AssignmentStatus.due(item)
+            : item.optString("start_at", "");
         if(date.isEmpty())date=item.optString("due_at","");
         if(date.isEmpty())return;
         String title=item.optString("title","");
@@ -1615,7 +1757,7 @@ public class SjtuCanvasPlugin extends Plugin {
                 // The visible app uses the one jAccount login. Other school
                 // origins still require their own SSO cookie or consent.
                 startSilentCalendarSso();
-                result.put("warning", "交大课表正在通过已登录账号自动恢复；如学校要求额外授权，请在首页重新登录。");
+                result.put("warning", "正在恢复正式课表连接，如长时间未更新请在首页重新登录。");
                 call.resolve(result);
             }
         });
@@ -1635,7 +1777,7 @@ public class SjtuCanvasPlugin extends Plugin {
                 // The quick UI path and this combined response share the same
                 // official FutureTask; Canvas fallback cannot cause 2 GETs.
                 java.util.concurrent.Future<java.util.List<String>> idsFuture=calendarIo.submit(
-                    () -> getCalendarCourseIds());
+                    () -> getCalendarCourseIdsForRange(begin, end));
                 java.util.LinkedHashMap<String,JSObject> canvasItems=new java.util.LinkedHashMap<>();
                 boolean calendarDenied=false;
                 java.util.List<String> ids=new java.util.ArrayList<>();
@@ -1714,9 +1856,9 @@ public class SjtuCanvasPlugin extends Plugin {
                 // in the background, including when the calendar API succeeded.
                 result.put("needsSupplement",!ids.isEmpty());
                 if(!officialOk)result.put("warning",
-                    "正在通过首页登录的交大账号自动同步课表；课程可能暂时不完整。");
+                    "正在同步正式课表，当前课程可能暂不完整。");
                 else if(calendarDenied)result.put("warning",
-                    "Canvas 部分日历受限，已显示正式课程；正在补充作业。");
+                    "正式课程已加载，正在补充同步 Canvas 作业。");
                 call.resolve(result);
             }catch(Exception e){call.reject(safeError(e));}
         });
@@ -1731,7 +1873,7 @@ public class SjtuCanvasPlugin extends Plugin {
         io.execute(() -> {
             try {
                 String end=nextWeekDay(begin);
-                java.util.List<String> ids=getCalendarCourseIds();
+                java.util.List<String> ids=getCalendarCourseIdsForRange(begin, end);
                 java.util.List<java.util.concurrent.Future<java.util.List<JSObject>>> futures=
                     new java.util.ArrayList<>();
                 // Bounded concurrency prevents a restricted Canvas endpoint from
@@ -1828,15 +1970,17 @@ public class SjtuCanvasPlugin extends Plugin {
                 boolean courseDenied = false;
                 try {
                     JSONArray courseList = getAllPages(BASE +
-                        "/api/v1/courses?per_page=100&enrollment_state%5B%5D=active&enrollment_state%5B%5D=completed");
+                        "/api/v1/courses?per_page=100&include%5B%5D=term&enrollment_state%5B%5D=active&enrollment_state%5B%5D=completed");
                     for (int i = 0; i < courseList.length(); i++) {
                         JSONObject course = courseList.optJSONObject(i);
-                        if (course == null) continue;
-                        String id = course.optString("id", "");
-                        if (id.matches("[0-9]{1,20}")) {
-                            courses.add(id);
-                            courseNames.put(id, course.optString("name", ""));
-                        }
+                        if (isRestrictedCanvasCourseStub(course)) continue;
+                        String[] bounds = extractCourseTermBounds(course);
+                        if (!doesCanvasCourseOverlapRange(bounds[0], bounds[1], month + "-01", end)) continue;
+                        String id = course.optString("id", "").trim();
+                        courses.add(id);
+                        String courseName = course.optString("name", "").trim();
+                        if (courseName.isEmpty()) courseName = course.optString("course_code", "").trim();
+                        courseNames.put(id, courseName);
                     }
                 } catch (Exception e) { courseDenied = true; }
                 boolean calendarDenied = false;
@@ -2073,6 +2217,7 @@ public class SjtuCanvasPlugin extends Plugin {
             }
             WebView silent = new WebView(activity);
             SchoolWebSession.configure(silent);
+            silent.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
             silent.getSettings().setSupportMultipleWindows(false);
             silent.setAlpha(0.01f);
             silent.setFocusable(false);
@@ -2205,26 +2350,34 @@ public class SjtuCanvasPlugin extends Plugin {
                 String url = BASE + "/api/v1/courses?per_page=100&include%5B%5D=term&enrollment_state%5B%5D=active&enrollment_state%5B%5D=completed&enrollment_state%5B%5D=concluded";
                 JSONArray raw = getAllPages(url);
                 JSArray items = new JSArray();
+                java.util.ArrayList<String> freshIds = new java.util.ArrayList<>();
+                java.util.HashMap<String, String> freshNames = new java.util.HashMap<>();
+                java.util.HashMap<String, String[]> freshTerms = new java.util.HashMap<>();
                 for (int i = 0; i < raw.length(); i++) {
                     JSONObject course = raw.optJSONObject(i);
-                    if (course == null || course.optBoolean("access_restricted_by_date", false)) continue;
-                    String name = course.optString("name", "");
+                    if (isRestrictedCanvasCourseStub(course)) continue;
+                    String id = course.optString("id", "").trim();
+                    String name = course.optString("name", "").trim();
+                    String code = course.optString("course_code", "").trim();
+                    String displayName = name.isEmpty() ? code : name;
+                    freshIds.add(id);
+                    if (!displayName.isEmpty()) freshNames.put(id, displayName);
+                    freshTerms.put(id, extractCourseTermBounds(course));
                     if (name.isEmpty()) continue;
                     JSObject item = new JSObject();
-                    item.put("id", course.optString("id"));
+                    item.put("id", id);
                     item.put("name", name);
-                    item.put("code", course.optString("course_code", ""));
+                    item.put("code", code);
                     JSONObject term = course.optJSONObject("term");
                     item.put("term", term == null ? "" : term.optString("name", ""));
                     items.put(item);
                 }
-                java.util.ArrayList<String> freshIds = new java.util.ArrayList<>();
-                for (int n=0;n<items.length();n++) {
-                    String id=items.getJSONObject(n).optString("id","");
-                    if (id.matches("[0-9]{1,20}"))freshIds.add(id);
+                synchronized (courseContextLock) {
+                    courseContextCache = freshIds;
+                    courseNameCache = freshNames;
+                    courseTermCache = freshTerms;
+                    courseContextExpiresAt = System.currentTimeMillis() + 10 * 60 * 1000L;
                 }
-                courseContextCache=freshIds;
-                courseContextExpiresAt=System.currentTimeMillis()+10*60*1000L;
                 JSObject result = new JSObject();
                 result.put("items", items);
                 call.resolve(result);
@@ -2766,6 +2919,36 @@ public class SjtuCanvasPlugin extends Plugin {
         Thread.sleep(600L * (1L << attempt));
     }
 
+    /** Parse HTTP 429 Retry-After header (seconds) with bounded fallback backoff. */
+    static long parseRetryAfterMs(String retryAfterHeader, int attempt) {
+        long fallback = Math.min(10_000L, 600L * (1L << Math.min(Math.max(attempt, 0), 4)));
+        if (retryAfterHeader == null || retryAfterHeader.trim().isEmpty()) return fallback;
+        String trimmed = retryAfterHeader.trim();
+        if (trimmed.matches("[0-9]{1,5}")) {
+            try {
+                long seconds = Long.parseLong(trimmed);
+                if (seconds > 0L) return Math.max(600L, Math.min(10_000L, seconds * 1000L));
+            } catch (NumberFormatException ignored) { }
+        }
+        return fallback;
+    }
+
+    /** Enforce strict same-origin Canvas API path on Link pagination targets. */
+    static boolean isSameOriginCanvasApiUrl(String candidate) {
+        if (candidate == null || candidate.trim().isEmpty()) return false;
+        try {
+            URL parsed = new URL(candidate.trim());
+            return "https".equalsIgnoreCase(parsed.getProtocol())
+                && HOST.equalsIgnoreCase(parsed.getHost())
+                && (parsed.getPort() == -1 || parsed.getPort() == 443)
+                && parsed.getUserInfo() == null
+                && parsed.getPath() != null
+                && parsed.getPath().startsWith("/api/v1/");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     static final class CanvasAuthException extends Exception {
         CanvasAuthException(String message) { super(message); }
     }
@@ -2830,10 +3013,12 @@ public class SjtuCanvasPlugin extends Plugin {
                     continue;
                 }
                 if (transientHttpStatus(code) && attempt < API_MAX_ATTEMPTS - 1) {
+                    String retryAfter = code == 429 ? c.getHeaderField("Retry-After") : null;
                     // A new connection is opened on every attempt.
                     c.disconnect();
                     c = null;
-                    pauseApiRetry(attempt);
+                    if (code == 429) Thread.sleep(parseRetryAfterMs(retryAfter, attempt));
+                    else pauseApiRetry(attempt);
                     continue;
                 }
                 throw canvasApiException(code, c.getURL().getHost());
@@ -2868,11 +3053,13 @@ public class SjtuCanvasPlugin extends Plugin {
 
     private JSONArray getAllPages(String firstUrl) throws Exception {
         JSONArray combined = new JSONArray();
+        java.util.HashSet<String> seenUrls = new java.util.HashSet<>();
         String next = firstUrl;
         for (int page = 0; next != null && page < 100; page++) {
-            if (!next.startsWith(BASE + "/api/v1/")) {
+            if (!isSameOriginCanvasApiUrl(next)) {
                 throw new Exception("Canvas 翻页地址不合法");
             }
+            if (!seenUrls.add(next)) break;
             JsonReply reply = getJsonPage(next, BASE);
             JSONArray batch = new JSONArray(reply.body);
             for (int i = 0; i < batch.length(); i++) combined.put(batch.get(i));
@@ -2881,7 +3068,13 @@ public class SjtuCanvasPlugin extends Plugin {
                 for (String part : reply.link.split(",")) {
                     if (part.contains("rel=\"next\"")) {
                         int a = part.indexOf('<'), b = part.indexOf('>', a + 1);
-                        if (a >= 0 && b > a) next = part.substring(a + 1, b);
+                        if (a >= 0 && b > a) {
+                            String candidate = part.substring(a + 1, b).trim();
+                            if (isSameOriginCanvasApiUrl(candidate)) {
+                                next = candidate;
+                                break;
+                            }
+                        }
                     }
                 }
             }

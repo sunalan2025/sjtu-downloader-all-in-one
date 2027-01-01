@@ -19,6 +19,7 @@ if [[ "$APK" == */release/* ]]; then
 fi
 adb shell settings put global hide_error_dialogs 1 || true
 adb shell settings put secure anr_show_background 0 || true
+adb logcat -c || true
 adb shell am start -W -n "$PKG/$ACT"
 # Wait for accessible content rather than assuming a cold WebView always
 # initializes within a fixed sleep, especially on shared emulator runners.
@@ -95,8 +96,28 @@ sleep 4
 test -n "$(adb shell pidof "$PKG")"
 adb exec-out screencap -p > "$OUT/reopened.png"
 adb logcat -d -v brief > "$OUT/logcat.txt"
-if grep -E 'FATAL EXCEPTION|Process: me.hisunalan.sjtudownloader.beta' "$OUT/logcat.txt" | grep -q 'FATAL EXCEPTION'; then
-  echo "App crash found"
-  exit 1
-fi
+python3 - "$OUT/logcat.txt" "$PKG" <<'PYCRASH'
+import re, sys
+
+log_path, pkg = sys.argv[1], sys.argv[2]
+lines = open(log_path, 'r', encoding='utf-8', errors='replace').read().splitlines()
+proc_re = re.compile(rf'Process:\s*{re.escape(pkg)}(?:,|\s|$)')
+crashes = []
+for idx, line in enumerate(lines):
+    if 'AndroidRuntime' in line and 'FATAL EXCEPTION:' in line:
+        window = lines[idx:idx + 20]
+        if any(proc_re.search(w) for w in window):
+            crashes.append('\n'.join(window[:12]))
+    elif 'Fatal signal ' in line and pkg in line:
+        crashes.append('\n'.join(lines[idx:idx + 10]))
+    elif f'>>> {pkg} <<<' in line:
+        crashes.append('\n'.join(lines[max(0, idx - 2):idx + 10]))
+
+if crashes:
+    print(f'App crash found for {pkg}:', file=sys.stderr)
+    for block in crashes:
+        print(block, file=sys.stderr)
+        print('---', file=sys.stderr)
+    sys.exit(1)
+PYCRASH
 echo "PASS: Material You UI, native back navigation and process relaunch ($APK)"

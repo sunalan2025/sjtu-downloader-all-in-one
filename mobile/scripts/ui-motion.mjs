@@ -129,11 +129,11 @@ try {
     const exam = light.find(x => x.kind.includes('kind-exam'))
     assert.ok(exam && !courses.some(x => x.fill === exam.fill), 'exam reused a course color')
     const registry = await page.evaluate(() => localStorage.getItem('sjtu-course-colors-v1'))
-    await page.screenshot({ path: new URL(`subjects-${profile.name}-light.png`, evidence).pathname, fullPage: true })
+    await page.screenshot({ path: fileURLToPath(new URL(`subjects-${profile.name}-light.png`, evidence)), fullPage: true })
     await page.getByRole('button', { name: '周', exact: true }).click()
     await settle(page)
     await noSecondAnimation(page)
-    await page.screenshot({ path: new URL(`subjects-${profile.name}-week-pastel.png`, evidence).pathname, fullPage: false })
+    await page.screenshot({ path: fileURLToPath(new URL(`subjects-${profile.name}-week-pastel.png`, evidence)), fullPage: false })
     for (const event of await page
       .locator('.week-time-event,.week-all-day-chip')
       .evaluateAll(items => items.map(el => getComputedStyle(el).backgroundColor))) {
@@ -281,7 +281,7 @@ try {
     assert.equal(new Set(dark.filter(x => x.kind.includes('kind-schedule')).map(x => x.fill)).size, 12)
     assert.equal(new Set(dark.map(x => x.surface)).size, 1, 'dark list used different event backgrounds')
     assert.equal(await page.evaluate(() => localStorage.getItem('sjtu-course-colors-v1')), registry, 'theme change reassigned courses')
-    await page.screenshot({ path: new URL(`subjects-${profile.name}-dark.png`, evidence).pathname, fullPage: true })
+    await page.screenshot({ path: fileURLToPath(new URL(`subjects-${profile.name}-dark.png`, evidence)), fullPage: true })
     // Interrupting in-progress page transitions must keep the last destination.
     await page.evaluate(() => {
       for (const name of ['首页', '课程', '下载', '日历', '下载'])

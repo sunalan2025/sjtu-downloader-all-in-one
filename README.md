@@ -17,7 +17,7 @@
 | Windows x64 | [2.5.9](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.9) | `.exe` 或 `.msi` |
 | macOS Apple Silicon | [2.5.9](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.9) | arm64 `.dmg` 或 `.zip` |
 | Linux x86_64 | [2.5.9](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/v2.5.9) | `.AppImage` |
-| Android | [1.0.3](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.3) | [下载 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.3/SJTU-Downloader-Android-v1.0.3.apk) |
+| Android | [1.0.4](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.4) | [下载 APK](https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/download/android-v1.0.4/SJTU-Downloader-Android-v1.0.4.apk) |
 
 macOS 当前提供的 DMG 和 ZIP 都是 Apple Silicon（arm64），ZIP 不是 Intel 安装包。Linux AppImage 需要赋予执行权限。桌面端未购买商业代码签名，安装前请确认来源并按需核对 `SHA256SUMS.txt`。安卓沿用历史公开签名以兼容同签名旧版，详见[安卓说明](docs/android.md)。
 

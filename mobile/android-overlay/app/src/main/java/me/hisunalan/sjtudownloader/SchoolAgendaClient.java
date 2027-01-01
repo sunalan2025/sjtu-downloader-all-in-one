@@ -87,13 +87,15 @@ final class SchoolAgendaClient {
     }
     private JSONArray pages(String address) throws Exception {
         JSONArray all = new JSONArray();
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
         for (int page = 0; address != null && page < 4; page++) {
+            if (!seen.add(address)) break;
             Reply reply = request(address);
             JSONArray rows = new JSONArray(reply.body);
             for (int i = 0; i < rows.length(); i++) all.put(rows.get(i));
             address = reply.next;
         }
-        if (address != null) throw new java.io.IOException("Bounded pagination incomplete");
+        if (address != null && !seen.contains(address)) throw new java.io.IOException("Bounded pagination incomplete");
         return all;
     }
     static long millis(String value) {
@@ -141,7 +143,10 @@ final class SchoolAgendaClient {
         String begin = TodayScheduleWidget.format(System.currentTimeMillis()-8*TodayScheduleWidget.DAY, "yyyy-MM-dd");
         String end = TodayScheduleWidget.format(System.currentTimeMillis() + 22 * TodayScheduleWidget.DAY, "yyyy-MM-dd");
         try {
-            // Match the existing foreground API's bounded weekly requests.
+            // Match the existing foreground API's bounded weekly requests, and
+            // deduplicate dual-instructor / merged-section courses by title + slot.
+            java.util.LinkedHashMap<String, JSONObject> officialCoursesByKey = new java.util.LinkedHashMap<>();
+            ArrayList<JSONObject> officialEvents = new ArrayList<>();
             for (int day = 0; day < 22; day += 7) {
                 String from = TodayScheduleWidget.format(System.currentTimeMillis() + day * TodayScheduleWidget.DAY, "yyyy-MM-dd");
                 String until = TodayScheduleWidget.format(System.currentTimeMillis() + Math.min(22, day + 7) * TodayScheduleWidget.DAY, "yyyy-MM-dd");
@@ -155,14 +160,31 @@ final class SchoolAgendaClient {
                     JSONObject row = rows.optJSONObject(i); if (row == null) continue;
                     JSONObject event = new JSONObject();
                     String id = row.optString("eventId", String.valueOf(i));
+                    String type = id.startsWith("ACTIVITY") || row.optBoolean("claimIcon")
+                        || row.has("recurrence") && row.optInt("recurrence", -1) == 0 ? "event" : "course";
                     event.put("id", "official:" + id); event.put("title", row.optString("title", "课程"));
                     event.put("startTime", row.optString("startTime")); event.put("endTime", row.optString("endTime"));
-                    event.put("location", row.optString("location")); event.put("type",
-                        id.startsWith("ACTIVITY") || row.optBoolean("claimIcon")
-                            || row.has("recurrence") && row.optInt("recurrence", -1) == 0 ? "event" : "course");
-                    append(result, event);
+                    event.put("location", row.optString("location")); event.put("type", type);
+                    if ("course".equals(type)) {
+                        String start = event.optString("startTime", "").trim();
+                        String endTime = event.optString("endTime", "").trim();
+                        String key = SjtuCanvasPlugin.normalizeScheduleTitle(event.optString("title", ""))
+                            + "|" + (start.length() >= 16 ? start.substring(0, 16) : start)
+                            + "|" + (endTime.length() >= 16 ? endTime.substring(0, 16) : endTime);
+                        JSONObject existing = officialCoursesByKey.get(key);
+                        if (existing == null) {
+                            officialCoursesByKey.put(key, event);
+                            officialEvents.add(event);
+                        } else if (existing.optString("location", "").trim().isEmpty()
+                                && !event.optString("location", "").trim().isEmpty()) {
+                            existing.put("location", event.optString("location", "").trim());
+                        }
+                    } else {
+                        officialEvents.add(event);
+                    }
                 }
             }
+            for (JSONObject event : officialEvents) append(result, event);
             result.official = true;
         } catch (AuthRequired denied) { result.authRequired = true; }
           catch (Exception unavailable) { if (Thread.currentThread().isInterrupted()) throw unavailable; }
@@ -171,9 +193,13 @@ final class SchoolAgendaClient {
             JSONArray courses = pages("https://oc.sjtu.edu.cn/api/v1/courses?per_page=100&enrollment_state=active");
             ArrayList<String> ids = new ArrayList<>();
             for (int i = 0; i < courses.length() && ids.size() < 60; i++) {
-                JSONObject row = courses.optJSONObject(i); if (row == null) continue;
-                String id = row.optString("id");
-                if (id.matches("[0-9]{1,20}")) { ids.add(id); names.put(id, row.optString("name")); }
+                JSONObject row = courses.optJSONObject(i);
+                if (SjtuCanvasPlugin.isRestrictedCanvasCourseStub(row)) continue;
+                String id = row.optString("id").trim();
+                String name = row.optString("name", "").trim();
+                if (name.isEmpty()) name = row.optString("course_code", "").trim();
+                ids.add(id);
+                names.put(id, name);
             }
             for (int offset = 0; offset < ids.size(); offset += 20) {
                 String contexts = "";

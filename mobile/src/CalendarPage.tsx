@@ -6,27 +6,17 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './Icon'
 import type { CalendarEvent } from './native'
-import { scheduleKind, scheduleLabel, schedulePlace, scheduleCourse, compareEvents, scheduleTimeRange, scheduleTitle, assignmentStatusText } from './ScheduleUtils'
+import { scheduleKind, scheduleLabel, schedulePlace, scheduleCourse, compareEvents, scheduleTimeRange, scheduleTitle, assignmentStatusText, dedupeScheduleEvents, shanghaiDateKey } from './ScheduleUtils'
 
 const TZ = 'Asia/Shanghai'
 // Reuse Intl formatters: a multi-day timetable otherwise allocates hundreds
 // of DateTimeFormat instances during a single React render.
-const dayFormatter = new Intl.DateTimeFormat('en-US', {
-  timeZone: TZ, year:'numeric',month:'2-digit',day:'2-digit'
-})
 const clockFormatter = new Intl.DateTimeFormat('zh-CN', {
   timeZone: TZ,hour:'2-digit',minute:'2-digit',hourCycle:'h23'
 })
 const DOW = ['周日','周一','周二','周三','周四','周五','周六']
 const pad = (n: number) => String(n).padStart(2, '0')
-export const shanghaiDate = (time: string) => {
-  if (!time) return ''
-  if (/^\d{4}-\d\d-\d\d$/.test(time)) return time
-  const d = new Date(time)
-  if (Number.isNaN(d.getTime())) return time.slice(0, 10)
-  const p = dayFormatter.formatToParts(d)
-  return [p.find(x=>x.type==='year')?.value,p.find(x=>x.type==='month')?.value,p.find(x=>x.type==='day')?.value].join('-')
-}
+export const shanghaiDate = shanghaiDateKey
 const currentDate = () => shanghaiDate(new Date().toISOString())
 export const currentMonth = () => currentDate().slice(0,7)
 const nextDay = (day: string, offset: number) => {
@@ -90,7 +80,7 @@ function placeClasses(events:CalendarEvent[]):WeekBlock[] {
 }
 const isDeadlineLaneItem=(e:CalendarEvent)=>e.type==='assignment'||!isTimed(e)
 export function CalendarPage({month,onMonthChange,onWeekChange,events,busy,officialConnected,
-  onAddSchedule,onEditSchedule,onExamConnect,onExamFallback,examConnected,examChecking,examWarning,examSource}:{
+  onAddSchedule,onEditSchedule,onExamConnect,examConnected,examChecking,examWarning,examSource}:{
   month:string
   onMonthChange:(month:string)=>void
   onWeekChange:(weekStart:string)=>void
@@ -102,7 +92,6 @@ export function CalendarPage({month,onMonthChange,onWeekChange,events,busy,offic
   examWarning?:string
   examSource?:string
   onExamConnect:()=>void
-  onExamFallback:()=>void
   onAddSchedule:(date:string)=>void
   onEditSchedule:(id:string)=>void
 }) {
@@ -186,16 +175,9 @@ export function CalendarPage({month,onMonthChange,onWeekChange,events,busy,offic
 
   const eventMap=useMemo(()=>{
     const map=new Map<string,CalendarEvent[]>()
-    const seen=new Set<string>()
-    for(const event of events){
+    for(const event of dedupeScheduleEvents(events)){
       const date=shanghaiDate(event.startTime)
-      // User-created events are distinct even if their title and time match a
-      // school event or another personal entry.
-      const key=event.id.startsWith('personal-') ? event.id :
-        [date,event.title,event.type,timeText(event.startTime),
-          event.type==='assignment'?(event.courseName||'').normalize('NFKC').replace(/\s+/g,'').toLowerCase():''].join('|')
-      if(!date||seen.has(key))continue
-      seen.add(key)
+      if(!date)continue
       const group=map.get(date)
       if(group)group.push(event)
       else map.set(date,[event])

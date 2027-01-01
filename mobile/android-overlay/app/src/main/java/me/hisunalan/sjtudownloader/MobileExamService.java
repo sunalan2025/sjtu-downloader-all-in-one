@@ -10,34 +10,68 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Comparator;
 import java.util.GregorianCalendar;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Mirrors desktop exam-service: primary j.sjtu.edu.cn study exam JSON, with
- * i.sjtu.edu.cn registrar exam listing as fallback. Both have independent
- * SSO sessions. No credentials are logged, forwarded or persisted here.
+ * Mirrors desktop exam-service: primary j.sjtu.edu.cn study exam JSON with a
+ * 3-second hedged fallback to i.sjtu.edu.cn registrar exam listing, plus
+ * deduplication across sources. Both have independent SSO sessions. No
+ * credentials are logged, forwarded or persisted here.
  */
 final class MobileExamService {
     private static final String STUDY = "https://j.sjtu.edu.cn";
     private static final String JIAOWU = "https://i.sjtu.edu.cn";
     private static final TimeZone SHANGHAI = TimeZone.getTimeZone("Asia/Shanghai");
     private static final long CACHE_MS = 5 * 60_000L;
+    private static final long EXAM_HEDGE_DELAY_MS = 3_000L;
+    private static final long EXAM_HEDGE_JOIN_WAIT_MS = 1_500L;
+    private static final int CALENDAR_INFO_CONNECT_MS = 4_500;
+    private static final int CALENDAR_INFO_READ_MS = 5_500;
+    private static final int EXAM_CONNECT_MS = 5_500;
+    private static final int EXAM_READ_MS = 7_500;
+    private static final ExecutorService HEDGE_IO = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "sjtu-exam-hedge");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private static final class SourceOutcome {
+        final boolean authorized;
+        final JSArray items;
+
+        SourceOutcome(boolean authorized, JSArray items) {
+            this.authorized = authorized;
+            this.items = items == null ? new JSArray() : items;
+        }
+    }
+
     private JSObject cached;
     private long cacheUntil;
     // Only status/response category; never cookies, redirect URLs or account IDs.
-    private String registrarDiagnostic="尚未请求";
-    private String studyDiagnostic="尚未请求";
+    private volatile String registrarDiagnostic = "尚未请求";
+    private volatile String studyDiagnostic = "尚未请求";
 
-    private void describe(String host,String value){
-        if("i.sjtu.edu.cn".equals(host))registrarDiagnostic=value;
-        if("j.sjtu.edu.cn".equals(host))studyDiagnostic=value;
+    private void describe(String host, String value) {
+        if ("i.sjtu.edu.cn".equals(host)) registrarDiagnostic = value;
+        if ("j.sjtu.edu.cn".equals(host)) studyDiagnostic = value;
     }
 
     synchronized void invalidate() {
@@ -45,74 +79,140 @@ final class MobileExamService {
         cacheUntil = 0;
     }
 
-    synchronized JSObject fetch(boolean force) {
-        long now=System.currentTimeMillis();
-        if(!force && cached!=null && now<cacheUntil)return cached;
-        JSArray exams=new JSArray();
-        boolean authorized=false;
-        String source="";
-        String warning="";
-        registrarDiagnostic="尚未请求";
-        studyDiagnostic="尚未请求";
-
-        // First use the official teaching-information service, matching the
-        // mobile SSO handshake that opens i.sjtu.edu.cn/jaccountlogin.
-        // A valid JSON response with zero exams still counts as logged in.
+    private SourceOutcome fetchStudyOutcome() {
         try {
-            JSONObject registrar=requestRegistrarExams();
-            if(registrar!=null){
-                authorized=true;
-                source="教务信息服务网";
-                exams=parseRegistrar(registrar);
+            JSONObject study = requestStudyExams();
+            if (study != null) {
+                return new SourceOutcome(true, dedupeExams(parseStudy(study)));
             }
-        }catch(Exception ignored){
-            warning="教务考试接口暂不可用，尝试学在交大备用源";
+        } catch (Exception ignored) {
+            if ("尚未请求".equals(studyDiagnostic)) studyDiagnostic = "请求异常";
         }
-        // If registrar lists no announced examinations, check the alternative
-        // school source instead of conflating an empty result with auth failure.
-        if(!authorized || exams.length()==0){
-            try{
-                JSONObject study=requestStudyExams();
-                if(study!=null){
-                    JSArray alternative=parseStudy(study);
-                    if(alternative.length()>0 || !authorized){
-                        exams=alternative;
-                        source="学在交大";
-                    }
-                    authorized=true;
-                    warning="";
+        return new SourceOutcome(false, new JSArray());
+    }
+
+    private SourceOutcome fetchRegistrarOutcome() {
+        try {
+            JSONObject registrar = requestRegistrarExams();
+            if (registrar != null) {
+                return new SourceOutcome(true, dedupeExams(parseRegistrar(registrar)));
+            }
+        } catch (Exception ignored) {
+            if ("尚未请求".equals(registrarDiagnostic)) registrarDiagnostic = "请求异常";
+        }
+        return new SourceOutcome(false, new JSArray());
+    }
+
+    synchronized JSObject fetch(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && cached != null && now < cacheUntil) return cached;
+        JSArray exams = new JSArray();
+        boolean authorized = false;
+        String source = "";
+        registrarDiagnostic = "尚未请求";
+        studyDiagnostic = "尚未请求";
+
+        // Primary: StudyAtSJTU (j.sjtu.edu.cn). If it responds within 3s with
+        // exams, return immediately; if slow (>3s), unauthorized, or empty,
+        // hedge/fallback to registrar (i.sjtu.edu.cn) and deduplicate both.
+        Future<SourceOutcome> studyFuture = HEDGE_IO.submit(this::fetchStudyOutcome);
+        SourceOutcome studyOutcome = null;
+        boolean studyTimedOut = false;
+        try {
+            studyOutcome = studyFuture.get(EXAM_HEDGE_DELAY_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException slow) {
+            studyTimedOut = true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            studyOutcome = new SourceOutcome(false, new JSArray());
+        } catch (Exception failed) {
+            studyOutcome = new SourceOutcome(false, new JSArray());
+        }
+
+        SourceOutcome registrarOutcome = null;
+        if (!studyTimedOut && studyOutcome != null
+                && studyOutcome.authorized && studyOutcome.items.length() > 0) {
+            exams = studyOutcome.items;
+            authorized = true;
+            source = "学在交大";
+        } else {
+            registrarOutcome = fetchRegistrarOutcome();
+            if (studyTimedOut) {
+                long joinMs = (registrarOutcome.authorized && registrarOutcome.items.length() > 0)
+                    ? EXAM_HEDGE_JOIN_WAIT_MS : 6_500L;
+                try {
+                    studyOutcome = studyFuture.get(joinMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException stillSlow) {
+                    studyOutcome = new SourceOutcome(false, new JSArray());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    studyOutcome = new SourceOutcome(false, new JSArray());
+                } catch (Exception failed) {
+                    studyOutcome = new SourceOutcome(false, new JSArray());
                 }
-            }catch(Exception ignored){
-                if(!authorized)warning="学校考试会话暂时不可用，正在通过 jAccount 自动恢复";
+            }
+
+            boolean studyOk = studyOutcome != null && studyOutcome.authorized;
+            boolean regOk = registrarOutcome != null && registrarOutcome.authorized;
+            boolean studyHas = studyOk && studyOutcome.items.length() > 0;
+            boolean regHas = regOk && registrarOutcome.items.length() > 0;
+
+            if (studyHas && regHas) {
+                exams = dedupeExams(studyOutcome.items, registrarOutcome.items);
+                authorized = true;
+                source = "学在交大";
+            } else if (studyHas) {
+                exams = studyOutcome.items;
+                authorized = true;
+                source = "学在交大";
+            } else if (regHas) {
+                exams = registrarOutcome.items;
+                authorized = true;
+                source = "教务信息服务网";
+            } else if (studyOk) {
+                exams = studyOutcome.items;
+                authorized = true;
+                source = "学在交大";
+            } else if (regOk) {
+                exams = registrarOutcome.items;
+                authorized = true;
+                source = "教务信息服务网";
             }
         }
-        JSObject result=new JSObject();
-        result.put("items",exams);
-        result.put("connected",authorized);
-        result.put("source",source);
-        if(!authorized) {
+
+        JSObject result = new JSObject();
+        result.put("items", exams);
+        result.put("connected", authorized);
+        result.put("source", source);
+        if (!authorized) {
             // The UI can distinguish a missing service cookie from an
             // authenticated-looking cookie whose API still returns a login
             // redirect/HTML. Never expose actual cookie values.
-            boolean iCookie=!SchoolWebSession.cookie(JIAOWU+
-                "/kwgl/kscx_cxXsksxxIndex.html").isEmpty();
-            boolean studyCookie=!SchoolWebSession.cookie(STUDY+
-                "/app/stu/exam/semester/list").isEmpty();
-            String explanation=!iCookie&&!studyCookie
+            boolean iCookie = !SchoolWebSession.cookie(JIAOWU
+                + "/kwgl/kscx_cxXsksxxIndex.html").isEmpty();
+            boolean studyCookie = !SchoolWebSession.cookie(STUDY
+                + "/app/stu/exam/semester/list").isEmpty();
+            String explanation = !iCookie && !studyCookie
                 ? "考试站点尚未建立会话，正在尝试正常的 jAccount 单点登录"
                 : "已读取到学校站点 Cookie，但考试接口尚未完成验证";
-            result.put("warning",explanation+"；教务："+registrarDiagnostic+
-                "；学在交大："+studyDiagnostic);
-            result.put("registrarCookiePresent",iCookie);
-            result.put("studyCookiePresent",studyCookie);
+            result.put("warning", explanation + "；学在交大：" + studyDiagnostic
+                + "；教务：" + registrarDiagnostic);
+            result.put("registrarCookiePresent", iCookie);
+            result.put("studyCookiePresent", studyCookie);
         }
-        cached=result;
-        cacheUntil=System.currentTimeMillis()+(authorized?CACHE_MS:15_000L);
+        cached = result;
+        cacheUntil = System.currentTimeMillis() + (authorized ? CACHE_MS : 15_000L);
         return result;
     }
 
     private JSONObject jsonRequest(String address, String referer,
-                                          String body) throws Exception {
+                                   String body) throws Exception {
+        return jsonRequest(address, referer, body, EXAM_CONNECT_MS, EXAM_READ_MS);
+    }
+
+    private JSONObject jsonRequest(String address, String referer,
+                                   String body, int connectTimeoutMs,
+                                   int readTimeoutMs) throws Exception {
         URL url = new URL(address);
         String host = url.getHost();
         if (!"https".equalsIgnoreCase(url.getProtocol()) ||
@@ -120,13 +220,13 @@ final class MobileExamService {
             throw new Exception("不支持的考试服务地址");
         String cookies = SchoolWebSession.cookie(address);
         if (cookies.isEmpty()) {
-            describe(host,"无站点 Cookie");
+            describe(host, "无站点 Cookie");
             return null;
         }
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(6500);
-        connection.setReadTimeout(7500);
+        connection.setConnectTimeout(connectTimeoutMs);
+        connection.setReadTimeout(readTimeoutMs);
         connection.setUseCaches(false);
         connection.setRequestProperty("Accept", "application/json");
         // Match the mobile WebView that established the portal's CAS session.
@@ -192,39 +292,108 @@ final class MobileExamService {
         }
     }
 
+    /** Match desktop exam-service semester mapping:
+     * Sep–Jan -> semester 1 (Fall), Feb–Jun -> semester 2 (Spring), Jul–Aug -> semester 3 (Summer). */
+    static String[] termFor(int year, int month) {
+        if (month >= 9) return new String[]{year + "-" + (year + 1), "1"};
+        if (month == 1) return new String[]{(year - 1) + "-" + year, "1"};
+        if (month <= 6) return new String[]{(year - 1) + "-" + year, "2"};
+        return new String[]{(year - 1) + "-" + year, "3"};
+    }
+
     private static String[] term() {
         Calendar now = new GregorianCalendar(SHANGHAI, Locale.ROOT);
-        int year = now.get(Calendar.YEAR);
-        int month = now.get(Calendar.MONTH) + 1;
-        if (month >= 9) return new String[]{year+"-"+(year+1),"1"};
-        if (month <= 2) return new String[]{(year-1)+"-"+year,"1"};
-        if (month <= 7) return new String[]{(year-1)+"-"+year,"2"};
-        return new String[]{(year-1)+"-"+year,"3"};
+        return termFor(now.get(Calendar.YEAR), now.get(Calendar.MONTH) + 1);
+    }
+
+    static String examDedupeKey(JSONObject item) {
+        String raw = item.optString("courseName", "").trim();
+        if (raw.isEmpty()) raw = item.optString("title", "").trim();
+        String normalized = Normalizer.normalize(raw, Normalizer.Form.NFKC)
+            .replaceFirst("^\\[考试\\]\\s*", "")
+            .replaceFirst("\\s*\\([^)]*\\)\\s*$", "")
+            .replaceAll("\\s+", "")
+            .toLowerCase(Locale.ROOT);
+        String start = item.optString("startTime", "").trim();
+        String day = start.length() >= 10 ? start.substring(0, 10) : start;
+        String hhmm = start.length() >= 16 ? start.substring(11, 16) : "";
+        return normalized + "|" + day + "|" + hhmm;
+    }
+
+    private static JSObject copyJsObject(JSONObject source) {
+        JSObject copy = new JSObject();
+        Iterator<String> keys = source.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            try {
+                copy.put(key, source.get(key));
+            } catch (Exception ignored) { }
+        }
+        return copy;
+    }
+
+    static JSArray dedupeExams(JSArray... sources) {
+        LinkedHashMap<String, JSObject> byKey = new LinkedHashMap<>();
+        for (JSArray source : sources) {
+            if (source == null) continue;
+            for (int i = 0; i < source.length(); i++) {
+                JSONObject item = source.optJSONObject(i);
+                if (item == null) continue;
+                String key = examDedupeKey(item);
+                JSObject existing = byKey.get(key);
+                if (existing == null) {
+                    byKey.put(key, copyJsObject(item));
+                } else {
+                    String nextLoc = item.optString("location", "").trim();
+                    if (existing.optString("location", "").trim().isEmpty() && !nextLoc.isEmpty()) {
+                        existing.put("location", nextLoc);
+                    }
+                    String nextType = item.optString("examType", "").trim();
+                    if (existing.optString("examType", "").trim().isEmpty() && !nextType.isEmpty()) {
+                        existing.put("examType", nextType);
+                    }
+                }
+            }
+        }
+        List<JSObject> sorted = new ArrayList<>(byKey.values());
+        sorted.sort(Comparator.comparing(obj -> obj.optString("startTime", "")));
+        JSArray out = new JSArray();
+        for (JSObject obj : sorted) out.put(obj);
+        return out;
     }
 
     private JSONObject requestStudyExams() throws Exception {
-        if (SchoolWebSession.cookie(STUDY + "/app/stu/exam/semester/list").isEmpty()){
-            studyDiagnostic="缺少 /app 会话 Cookie";
+        if (SchoolWebSession.cookie(STUDY + "/app/stu/exam/semester/list").isEmpty()) {
+            studyDiagnostic = "缺少 /app 会话 Cookie";
             return null;
         }
         String[] term = term();
-        JSONObject info = jsonRequest(STUDY + "/app/stu/school/calendar/info",
-            STUDY + "/app/ui/index", null);
-        if (info != null) {
-            JSONObject details = info.optJSONObject("data");
-            if (details != null) {
-                String year = details.optString("year", "");
-                String semester = details.optString("semester", "");
-                if (year.matches("20\\d{2}-20\\d{2}")) term[0] = year;
-                if (semester.matches("[123]")) term[1] = semester;
+        try {
+            JSONObject info = jsonRequest(
+                STUDY + "/app/stu/school/calendar/info",
+                STUDY + "/app/ui/index",
+                null,
+                CALENDAR_INFO_CONNECT_MS,
+                CALENDAR_INFO_READ_MS
+            );
+            if (info != null) {
+                JSONObject details = info.optJSONObject("data");
+                if (details != null) {
+                    String year = details.optString("year", "");
+                    String semester = details.optString("semester", "");
+                    if (year.matches("20\\d{2}-20\\d{2}")) term[0] = year;
+                    if (semester.matches("[123]")) term[1] = semester;
+                }
             }
+        } catch (Exception ignored) {
+            // Fall back to locally inferred Shanghai semester if calendar/info times out.
         }
         String address = STUDY + "/app/stu/exam/semester/list?locale=zh&year=" +
-            URLEncoder.encode(term[0],"UTF-8") + "&semester=" +
-            URLEncoder.encode(term[1],"UTF-8");
+            URLEncoder.encode(term[0], "UTF-8") + "&semester=" +
+            URLEncoder.encode(term[1], "UTF-8");
         JSONObject result = jsonRequest(address, STUDY + "/app/ui/exam", null);
-        if (result == null || result.optJSONObject("data") == null){
-            if(result!=null)studyDiagnostic="HTTP 200 JSON 格式变化";
+        if (result == null || result.optJSONObject("data") == null) {
+            if (result != null) studyDiagnostic = "HTTP 200 JSON 格式变化";
             return null;
         }
         return result;

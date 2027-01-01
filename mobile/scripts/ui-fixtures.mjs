@@ -143,6 +143,7 @@ export async function mockNative(page, { loggedIn = true, history = true, notifi
         'calendarWeekOfficial',
         'calendarWeekSupplement',
         'exams',
+        'openExamPortal',
         'resumeExamSession',
         'widgetStatus',
         'updateTodayWidget',
@@ -228,12 +229,12 @@ export async function mockNative(page, { loggedIn = true, history = true, notifi
           if (method === 'calendarWeek') return { items: weekItems(args).map(row=>progressCases&&row.id.startsWith('assignment:progress-')?Object.fromEntries(Object.entries(row).filter(([key])=>!['submissionKnown','submissionStatus','score','pointsPossible','grade','statusUpdatedAt'].includes(key))):row), officialConnected: true, needsSupplement: progressCases }
           if (method === 'calendarWeekOfficial') return { items: weekItems(args).filter(i => i.type === 'course'), connected: true }
           if (method === 'calendarWeekSupplement') return { items: weekItems(args).length?progress:[] }
-          if (method === 'exams') return { items: exams, connected: schoolEvents, source: schoolEvents ? '教务信息服务网' : '' }
+          if (method === 'exams') return { items: exams, connected: schoolEvents, source: schoolEvents ? '学在交大' : '' }
           if (method === 'resumeExamSession') return { connected: false }
           if (['widgetStatus', 'refreshTodayWidget'].includes(method)) return status
           if (method === 'pinTodayWidget') return { supported: true, requested: true }
-          if (method === 'appUpdateInfo') return { currentVersion: '1.0.1', canInstall: true }
-          if (method === 'checkAppUpdate') return { currentVersion: '1.0.1', latestVersion: '1.0.1', hasUpdate: false, tagName: 'android-v1.0.1', releaseNotes: '', releaseUrl: 'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.1', assetName: '', assetSize: 0, downloadUrl: '', checksumsUrl: '', downloadedReady: false, canInstall: true }
+          if (method === 'appUpdateInfo') return { currentVersion: '1.0.4', canInstall: true }
+          if (method === 'checkAppUpdate') return { currentVersion: '1.0.4', latestVersion: '1.0.4', hasUpdate: false, tagName: 'android-v1.0.4', releaseNotes: '', releaseUrl: 'https://github.com/sunalan2025/sjtu-downloader-all-in-one/releases/tag/android-v1.0.4', assetName: '', assetSize: 0, downloadUrl: '', checksumsUrl: '', downloadedReady: false, canInstall: true }
           if (method === 'installAppUpdate') return { ok: true, needsPermission: false }
           return { ok: true }
         }

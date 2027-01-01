@@ -78,6 +78,13 @@ public class WeeklyScheduleWidgetTest {
     @Test public void duplicateSourcesDoNotDuplicateTheRectangle(){
         TodayScheduleWidget.Item item=course(at(2,8,0),at(2,9,40),"物理");assertEquals(1,grid(item,item,item).days[0].size());
     }
+    @Test public void dualInstructorCourseWithMissingLocationMergesIntoOneBlock(){
+        TodayScheduleWidget.Item withoutPlace=new TodayScheduleWidget.Item(at(2,12,55),at(2,15,40),"思想道德与法治","",false,"course",false,"");
+        TodayScheduleWidget.Item withPlace=new TodayScheduleWidget.Item(at(2,12,55),at(2,15,40)," 思想道德与法治 ","东中院 2-106",false,"course",false,"");
+        WeeklyScheduleWidget.WeekGrid g=grid(withoutPlace,withPlace);
+        assertEquals(1,g.days[0].size());
+        assertEquals("东中院 2-106",g.days[0].get(0).item.place);
+    }
     @Test public void progressDoesNotEraseSubjectIdentity(){
         TodayScheduleWidget.Item active=course(at(2,8,0),at(2,9,40),"物理");
         assertEquals(1,WeeklyScheduleWidget.stage(active,at(2,7,0)));assertEquals(0,WeeklyScheduleWidget.stage(active,at(2,9,0)));assertEquals(-1,WeeklyScheduleWidget.stage(active,at(2,10,0)));

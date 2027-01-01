@@ -172,4 +172,77 @@ try{
   assert.equal(await page.locator('.recent-agenda-item').count(),0,'old account responses repainted Home after logout')
   await page.waitForFunction(()=>window.__calls.filter(c=>c.method==='updateTodayWidget').at(-1)?.args.clear===true)
   await page.close();console.log('PASS: cold offline cache preservation, Shanghai midnight refresh, stale profile after logout')
+
+  // Desktop-synced bug regressions: duplicate dual-instructor courses, duplicate exams,
+  // honest calendarWarning display, study-first exam portal connect, and current version fallback.
+  const syncPage=await browser.newPage({viewport:{width:390,height:844}});syncPage.setDefaultTimeout(15000)
+  const syncErrors=[];syncPage.on('pageerror',e=>syncErrors.push(e.message))
+  await mockNative(syncPage,{schoolEvents:false})
+  await syncPage.addInitScript(()=>{
+    const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date())
+    const at=clock=>today+'T'+clock+':00+08:00'
+    const original=window.Capacitor.nativePromise
+    const dupCourses=[
+      {id:'official:dup-a',title:'思想道德与法治',startTime:at('12:55'),endTime:at('15:40'),courseName:'正式课表',location:'',type:'course'},
+      {id:'official:dup-b',title:' 思想道德与法治 ',startTime:at('12:55'),endTime:at('15:40'),courseName:'东中院 2-106',location:'东中院 2-106',type:'course'}
+    ]
+    const dupExams=[
+      {id:'exam:study:1',title:'大学物理',courseName:'大学物理',startTime:at('18:30'),endTime:at('20:30'),location:'',type:'exam',examType:'期末考试'},
+      {id:'exam:jiaowu:1',title:'[考试] 大学物理（期末）',courseName:'大学物理',startTime:at('18:30'),endTime:at('20:30'),location:'东下院 115',type:'exam',examType:''}
+    ]
+    window.Capacitor.nativePromise=async(plugin,method,args)=>{
+      if(method==='checkAppUpdate')return new Promise(()=>{})
+      if(method==='calendarWeek'){
+        const inWeek=today>=args.weekStart&&today<new Date(Date.parse(args.weekStart+'T00:00:00Z')+7*86400000).toISOString().slice(0,10)
+        return {items:inWeek?dupCourses:[],officialConnected:true,needsSupplement:false,warning:'正式课程已加载，正在补充同步 Canvas 作业。'}
+      }
+      if(method==='calendarWeekOfficial'){
+        const inWeek=today>=args.weekStart&&today<new Date(Date.parse(args.weekStart+'T00:00:00Z')+7*86400000).toISOString().slice(0,10)
+        return {items:inWeek?dupCourses:[],connected:true}
+      }
+      if(method==='exams')return {items:dupExams,connected:true,source:'学在交大'}
+      return original(plugin,method,args)
+    }
+  })
+  await syncPage.goto('http://127.0.0.1:4179')
+  await syncPage.getByText('界面测试账号',{exact:true}).waitFor()
+  await syncPage.locator('.recent-agenda-item').filter({hasText:'思想道德与法治'}).first().waitFor()
+  assert.equal(await syncPage.locator('.recent-agenda-item').filter({hasText:'思想道德与法治'}).count(),1,'Home duplicated same-slot course')
+  assert.ok((await syncPage.locator('.recent-agenda-item').filter({hasText:'思想道德与法治'}).first().innerText()).includes('东中院 2-106'),'Home dropped non-empty location while deduplicating')
+  assert.equal(await syncPage.locator('.recent-agenda-item').filter({hasText:'大学物理考试'}).count(),1,'Home duplicated cross-source exam')
+  assert.ok((await syncPage.locator('.recent-agenda-item').filter({hasText:'大学物理考试'}).first().innerText()).includes('东下院 115'),'Home dropped exam location while deduplicating')
+  await syncPage.waitForFunction(()=>window.__calls.some(c=>c.method==='updateTodayWidget'&&c.args.items.some(i=>i.title.includes('思想道德与法治'))))
+  const widgetCourseCount=await syncPage.evaluate(()=>{
+    const last=window.__calls.filter(c=>c.method==='updateTodayWidget').at(-1)
+    return last.args.items.filter(i=>i.title.includes('思想道德与法治')).length
+  })
+  assert.equal(widgetCourseCount,1,'widget payload duplicated same-slot course')
+  await syncPage.getByRole('button',{name:'日历',exact:true}).click();await settle(syncPage)
+  await syncPage.getByText('正式课程已加载，正在补充同步 Canvas 作业。',{exact:true}).waitFor()
+  assert.equal(await syncPage.locator('.week-time-event').filter({hasText:'思想道德与法治'}).count(),1,'Calendar week duplicated same-slot course')
+  assert.equal(await syncPage.locator('.week-time-event').filter({hasText:'大学物理考试'}).count(),1,'Calendar week duplicated cross-source exam')
+  await syncPage.getByRole('button',{name:'下载',exact:true}).click();await settle(syncPage)
+  await syncPage.getByText('当前版本 v1.0.4 · 检查新版本',{exact:true}).waitFor()
+  assert.deepEqual(syncErrors,[])
+  await syncPage.close()
+
+  // Verify exam connect button opens study portal (j.sjtu.edu.cn) rather than jiaowu.
+  const examBtnPage=await browser.newPage({viewport:{width:390,height:844}});examBtnPage.setDefaultTimeout(15000)
+  await mockNative(examBtnPage,{schoolEvents:false})
+  await examBtnPage.addInitScript(()=>{
+    const original=window.Capacitor.nativePromise
+    window.Capacitor.nativePromise=async(plugin,method,args)=>{
+      if(method==='exams')return {items:[],connected:false,source:'',warning:'考试会话未建立'}
+      if(method==='resumeExamSession')return {connected:false,requiresInteraction:true}
+      if(method==='openExamPortal'){window.__calls.push({plugin,method,args});return {ok:false}}
+      return original(plugin,method,args)
+    }
+  })
+  await examBtnPage.goto('http://127.0.0.1:4179')
+  await examBtnPage.getByText('界面测试账号',{exact:true}).waitFor()
+  await examBtnPage.getByRole('button',{name:'日历',exact:true}).click();await settle(examBtnPage)
+  await examBtnPage.getByRole('button',{name:'连接考试安排',exact:true}).click()
+  const examSource=await examBtnPage.evaluate(()=>window.__calls.find(c=>c.method==='openExamPortal')?.args?.source)
+  assert.equal(examSource,'study','exam connect button should open study portal first')
+  await examBtnPage.close();console.log('PASS: desktop-synced dedupe, calendar warning, study exam connect, and version fallback')
 }finally{await browser.close();await server.httpServer.close()}
