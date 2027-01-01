@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import native, { type AppUpdateCheckResult } from './native'
+import native, { APP_VERSION, type AppUpdateCheckResult } from './native'
 import { useTransientMessage } from './TransientMessage'
 
 function formatSize(bytes: number): string {
@@ -19,7 +19,7 @@ export function UpdateSettings({
   const [downloading, setDownloading] = useState(false)
   const [phase, setPhase] = useState<'idle' | 'downloading' | 'verifying'>('idle')
   const [progress, setProgress] = useState<{ bytes: number; total: number }>({ bytes: 0, total: 0 })
-  const [currentVersion, setCurrentVersion] = useState(info?.currentVersion || '1.0.1')
+  const [currentVersion, setCurrentVersion] = useState(info?.currentVersion || APP_VERSION)
   const [canInstall, setCanInstall] = useState<boolean>(info?.canInstall ?? true)
   const [needsPermission, setNeedsPermission] = useState(false)
   const [message, setMessage] = useTransientMessage()

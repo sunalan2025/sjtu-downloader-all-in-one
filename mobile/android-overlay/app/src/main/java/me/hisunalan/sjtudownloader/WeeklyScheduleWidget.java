@@ -10,9 +10,11 @@ import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.RemoteViews;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 
@@ -70,22 +72,42 @@ public final class WeeklyScheduleWidget extends AppWidgetProvider {
     static boolean topLane(TodayScheduleWidget.Item item){
         return item.assignment||"homework".equals(item.category)||item.allDay||(item.deadline&&!"exam".equals(item.category));
     }
-    private static String normalized(String value){return value==null?"":value.replaceAll("\\s+","").toLowerCase(Locale.ROOT);}
+    private static String normalized(String value){
+        if(value==null)return "";
+        return Normalizer.normalize(value,Normalizer.Form.NFKC).replaceAll("\\s+","").toLowerCase(Locale.ROOT);
+    }
     static WeekGrid weekGrid(ArrayList<TodayScheduleWidget.Item> all,long now){
         WeekGrid grid=new WeekGrid(now);
         float earliest=1440,latest=0;
         for(int day=0;day<7;day++){
             long date=grid.dates[day],next=TodayScheduleWidget.midnight(date,1);
-            HashSet<String> seen=new HashSet<>();
+            HashSet<String> seenTop=new HashSet<>();
+            HashMap<String,Integer> courseIndexByKey=new HashMap<>();
             for(TodayScheduleWidget.Item item:all){
                 boolean top=topLane(item);
                 long effectiveEnd=Math.max(item.end,item.start+60_000);
                 if(top?item.start<date||item.start>=next:item.start>=next||effectiveEnd<=date)continue;
-                String owner=item.deadline||!"course".equals(item.category)?normalized(item.courseName):"";
-                String key=item.start+"|"+item.end+"|"+item.category+"|"+normalized(item.title)+"|"+normalized(item.place)+"|"+owner;
-                if(!seen.add(key))continue;
-                if(top){grid.topItems[day].add(item);continue;}
+                if(top){
+                    String owner=item.deadline||!"course".equals(item.category)?normalized(item.courseName):"";
+                    String key=item.start+"|"+item.end+"|"+item.category+"|"+normalized(item.title)+"|"+normalized(item.place)+"|"+owner;
+                    if(!seenTop.add(key))continue;
+                    grid.topItems[day].add(item);
+                    continue;
+                }
+                boolean isCourse="course".equals(item.category)&&!item.deadline;
+                String placeKey=isCourse?"":normalized(item.place);
+                String owner=item.deadline||!isCourse?normalized(item.courseName):"";
+                String key=item.start+"|"+item.end+"|"+item.category+"|"+normalized(item.title)+"|"+placeKey+"|"+owner;
                 float start=Math.max(0,(item.start-date)/60_000f),end=Math.min(1440,(effectiveEnd-date)/60_000f);
+                Integer existingIdx=courseIndexByKey.get(key);
+                if(existingIdx!=null){
+                    ClassBlock prev=grid.days[day].get(existingIdx);
+                    if(prev.item.place.isEmpty()&&!item.place.isEmpty()){
+                        grid.days[day].set(existingIdx,new ClassBlock(item,start,end));
+                    }
+                    continue;
+                }
+                courseIndexByKey.put(key,grid.days[day].size());
                 grid.days[day].add(new ClassBlock(item,start,end));earliest=Math.min(earliest,start);latest=Math.max(latest,end);
             }
             grid.days[day].sort(Comparator.comparingDouble((ClassBlock b)->b.start).thenComparingDouble(b->b.end).thenComparing(b->b.item.title));

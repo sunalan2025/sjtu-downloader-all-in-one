@@ -5,7 +5,7 @@ import { autoRetry } from './AutoRetry'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Haptics } from '@capacitor/haptics'
-import native, { isAndroid, type AppUpdateCheckResult, type CanvasCourse, type DownloadProgress, type CalendarEvent, type CourseDownloadItem } from './native'
+import native, { APP_VERSION, isAndroid, type AppUpdateCheckResult, type CanvasCourse, type DownloadProgress, type CalendarEvent, type CourseDownloadItem } from './native'
 import { BatchCourseBrowser, type CourseBrowserHandle, type CourseSelection } from './BatchCourseBrowser'
 import { CalendarPage, currentMonth, currentWeekStart, shanghaiDate } from './CalendarPage'
 import { readExamSnapshot, saveExamSnapshot, clearExamSnapshot } from './ExamSnapshot'
@@ -23,7 +23,7 @@ import { PageHeader, SettingsEntry } from './MaterialUI'
 import { acceptCourseAssignments, courseAssignments, useScheduleColors } from './ScheduleColors'
 import { useConfirmation } from './Confirmation'
 import { scheduleKind, scheduleLabel, schedulePlace, scheduleCourse, dateOffset, shortDate, clockText,
-  compareEvents, eventMillis, occurrenceKey, scheduleTimeRange, scheduleTitle, assignmentStatusText, assignmentProgress } from './ScheduleUtils'
+  compareEvents, dedupeScheduleEvents, eventMillis, occurrenceKey, scheduleTimeRange, scheduleTitle, assignmentStatusText, assignmentProgress } from './ScheduleUtils'
 import { PersonalScheduleEditor, asCalendarEvent, readPersonalEvents,
   PERSONAL_STORAGE_KEY, type PersonalEvent } from './PersonalSchedule'
 
@@ -268,8 +268,7 @@ export default function App() {
       const normalized = missing ? {
         ...response,
         items: mergeOfficialWeeks(response.items, backup),
-        warning: (response.warning ? response.warning + ' ' : '') +
-          '本周正式课程暂时未返回，已保留最近成功同步的课表；可重新授权或同步。'
+        warning: '本周正式课表暂未更新，已保留上次同步的课表。'
       } : response
       // Empty/unauthorized results must not erase previously verified lessons.
       rememberWeek(week, {
@@ -806,7 +805,7 @@ export default function App() {
       } else if(!saved.length){
         // The Canvas response can still independently supply assignments.
         setCalendarWarning(response.warning ||
-          '正在使用首页登录的交大账号自动恢复课表，请稍后重试。')
+          '正式课表暂未同步，已保留上次课程记录，稍后会自动重试。')
       }
     }).catch(()=>{ /* Regular response handles transport errors. */ })
     try {
@@ -823,7 +822,7 @@ export default function App() {
       setOfficialConnected(!!result.officialConnected)
       const warning=result.warning ||
         (!result.officialConnected
-          ? '正在通过首页已登录的交大账号同步课表；如果学校服务暂时不可用，课程仍可查看上次同步版本。'
+          ? '正式课表暂未同步，已保留上次课程记录，稍后会自动重试。'
           : '')
       setCalendarWarning(warning)
       lastCalendarFetch.current = Date.now()
@@ -911,16 +910,11 @@ export default function App() {
   const agendaVisibleThrough=isAndroid&&(loggedIn||sessionChecking)
     ? (homeLoadedThrough?homeLoadedThrough<agendaEnd?homeLoadedThrough:agendaEnd:today) : agendaEnd
   const upcomingEvents=useMemo(()=>{
-    const seen=new Set<string>()
     const until=agendaVisibleThrough
-    return [...homeSchoolEvents,...examEvents,...personalCalendar].filter(event=>{
+    return dedupeScheduleEvents([...homeSchoolEvents,...examEvents,...personalCalendar]).filter(event=>{
       const day=shanghaiDate(event.startTime)
       return day>=today&&day<=until
-    }).sort(compareEvents).filter(event=>{
-      const key=occurrenceKey(event)
-      if(seen.has(key))return false
-      seen.add(key);return true
-    })
+    }).sort(compareEvents)
   },[homeSchoolEvents,examEvents,personalCalendar,today,agendaVisibleThrough])
   const firstThree=[today,dateOffset(today,1),dateOffset(today,2)].filter(day=>day<=agendaVisibleThrough)
   const extraAgendaDates=Array.from(new Set(upcomingEvents
@@ -946,7 +940,7 @@ export default function App() {
     // Canvas-only snapshot when the official school calendar SSO is unavailable.
     const schoolReady=loggedIn&&homeWidgetLoaded&&homeTimetableVerified
     const school=schoolReady?homeSchoolEvents:[]
-    const rows=[...school,...examEvents,...personalCalendar].sort(compareEvents)
+    const rows=dedupeScheduleEvents([...school,...examEvents,...personalCalendar]).sort(compareEvents)
     const now=Date.now()
     const cutoff=Date.parse(dateOffset(today,22)+'T00:00:00+08:00')
     const seen=new Set<string>()
@@ -1087,13 +1081,12 @@ export default function App() {
                 officialConnected={officialConnected}
                 examConnected={examConnected} examChecking={examChecking}
                 examWarning={examWarning} examSource={examSource}
-                onExamConnect={()=>{if(loggedIn)void connectExams('jiaowu');else void login()}}
-                onExamFallback={()=>{if(loggedIn)void connectExams('study');else void login()}}
+                onExamConnect={()=>{if(loggedIn)void connectExams('study');else void login()}}
                 onAddSchedule={addSchedule} onEditSchedule={editSchedule}/>
               {!loggedIn&&<div className="calendar-notice">
                 个人日程可离线使用；登录交我办后将合并显示学校课表与作业。
               </div>}
-              {calendarWarning&&<p className="calendar-notice" role="status">部分日程暂未更新，联网后会自动更新。</p>}
+              {calendarWarning&&<p className="calendar-notice" role="status">{calendarWarning}</p>}
           </>}
           {tab === 'downloads' && <div className="downloads-layout">
             <PageHeader title="下载" subtitle="文件任务与应用设置" className="downloads-heading">
@@ -1157,7 +1150,7 @@ export default function App() {
                 {isAndroid && <SettingsEntry title="系统权限" description="通知、准时更新与后台运行" icon="shield"
                   onClick={trigger=>setSettingsSheet('permissions',trigger)}/>}
                 {isAndroid && <SettingsEntry title="应用更新"
-                  description={appUpdate?.hasUpdate ? '发现新版本 v' + appUpdate.latestVersion + ' · 点击查看更新' : '当前版本 v' + (appUpdate?.currentVersion || '1.0.1') + ' · 检查新版本'}
+                  description={appUpdate?.hasUpdate ? '发现新版本 v' + appUpdate.latestVersion + ' · 点击查看更新' : '当前版本 v' + (appUpdate?.currentVersion || APP_VERSION) + ' · 检查新版本'}
                   icon="refresh"
                   onClick={trigger=>setSettingsSheet('update',trigger)}/>}
                 {isAndroid && <SettingsEntry title="桌面日程小组件" description="添加到桌面，随时查看日程" icon="calendar"

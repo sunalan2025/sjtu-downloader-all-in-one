@@ -7,6 +7,34 @@ export type ScheduleKind='schedule'|'homework'|'exam'
 const shanghaiClockFormatter = new Intl.DateTimeFormat('zh-CN',{
   timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
 })
+const shanghaiDayFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+})
+export function shanghaiDateKey(time: string): string {
+  if (!time) return ''
+  if (/^\d{4}-\d\d-\d\d$/.test(time)) return time
+  const d = new Date(time)
+  if (Number.isNaN(d.getTime())) return time.slice(0, 10)
+  const parts = shanghaiDayFormatter.formatToParts(d)
+  return [
+    parts.find(x => x.type === 'year')?.value,
+    parts.find(x => x.type === 'month')?.value,
+    parts.find(x => x.type === 'day')?.value
+  ].join('-')
+}
+export function normalizeScheduleTitle(text: string): string {
+  return text.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+}
+export function examDedupeKey(event: Pick<CalendarEvent, 'courseName' | 'title' | 'startTime'>): string {
+  const raw = (event.courseName || event.title || '').trim()
+  const name = raw
+    .normalize('NFKC')
+    .replace(/^\[考试\]\s*/, '')
+    .replace(/\s*\([^)]*\)\s*$/, '')
+    .replace(/\s+/g, '')
+    .toLowerCase()
+  return name + '|' + shanghaiDateKey(event.startTime) + '|' + clockText(event.startTime)
+}
 const EXAM_WORDS=/(考试|期中|期末|随堂测|测试|测验|小测|笔试|机考|闭卷|开卷|quiz|exam|midterm|final\s*exam|\btest\b)/i
 export function scheduleKind(item:CalendarEvent):ScheduleKind {
   if(item.type==='exam')return 'exam'
@@ -112,4 +140,91 @@ export function assignmentProgress(item: CalendarEvent) {
     score: item.score, pointsPossible: item.pointsPossible, grade: item.grade,
     statusUpdatedAt: item.statusUpdatedAt
   }
+}
+
+/** Single-source deduplication shared by Home, Calendar, verified week cache,
+ * and widget snapshot serialization. Merges dual-instructor / merged-section
+ * official courses and multi-source exam records while keeping personal events
+ * and same-name assignments from distinct courses separate. */
+export function dedupeScheduleEvents(events: CalendarEvent[]): CalendarEvent[] {
+  if (events.length <= 1) return [...events]
+  const out: CalendarEvent[] = []
+  const indexByKey = new Map<string, number>()
+
+  for (const event of events) {
+    if (event.id.startsWith('personal-')) {
+      const existing = indexByKey.get(event.id)
+      if (existing === undefined) {
+        indexByKey.set(event.id, out.length)
+        out.push(event)
+      }
+      continue
+    }
+
+    const date = shanghaiDateKey(event.startTime)
+    if (!date) continue
+
+    let key: string
+    if (event.type === 'exam') {
+      key = 'exam|' + examDedupeKey(event)
+    } else if (event.type === 'course') {
+      key = [
+        'course',
+        date,
+        normalizeScheduleTitle(event.title),
+        clockText(event.startTime),
+        clockText(event.endTime)
+      ].join('|')
+    } else if (event.type === 'assignment') {
+      key = [
+        'assignment',
+        date,
+        normalizeScheduleTitle(event.title),
+        clockText(event.startTime),
+        normalizeScheduleTitle(event.courseName || '')
+      ].join('|')
+    } else {
+      key = [
+        'event',
+        date,
+        normalizeScheduleTitle(event.title),
+        clockText(event.startTime),
+        clockText(event.endTime)
+      ].join('|')
+    }
+
+    const existingIdx = indexByKey.get(key)
+    if (existingIdx === undefined) {
+      indexByKey.set(key, out.length)
+      out.push(event)
+      continue
+    }
+
+    const prev = out[existingIdx]
+    const prevPlace = schedulePlace(prev)
+    const nextPlace = schedulePlace(event)
+    const mergedLocation = prev.location?.trim() || event.location?.trim() || (!prevPlace ? nextPlace : '')
+    const prevCourse = prev.courseName?.trim() || ''
+    const nextCourse = event.courseName?.trim() || ''
+    const mergedCourse =
+      prevCourse && prevCourse !== '正式课表'
+        ? prevCourse
+        : nextCourse && nextCourse !== '正式课表'
+          ? nextCourse
+          : prevCourse || nextCourse
+    const useNextProgress =
+      event.submissionKnown &&
+      (!prev.submissionKnown || (event.statusUpdatedAt || 0) >= (prev.statusUpdatedAt || 0))
+    const mergedProgress = useNextProgress ? assignmentProgress(event) : {}
+
+    out[existingIdx] = {
+      ...prev,
+      ...mergedProgress,
+      location: mergedLocation || prev.location,
+      courseName: mergedCourse,
+      examType: prev.examType || event.examType
+    }
+  }
+
+  return out
 }

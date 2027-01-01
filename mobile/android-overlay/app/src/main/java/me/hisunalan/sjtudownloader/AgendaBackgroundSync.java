@@ -3,7 +3,9 @@ package me.hisunalan.sjtudownloader;
 import android.content.Context;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.text.Normalizer;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 
 final class AgendaBackgroundSync {
     static final Object LOCK = new Object();
@@ -14,7 +16,21 @@ final class AgendaBackgroundSync {
         catch (Exception ignored) { return new JSONArray(); }
     }
     static String fingerprint(JSONObject item) {
-        return item.optString("source", "school") + "|" + (item.optBoolean("assignment")?"homework":item.optString("category")) + "|" + item.optString("title") + "|" + item.optLong("startMs") + "|" + (item.optBoolean("assignment")?item.optString("courseName"):"");
+        String source = item.optString("source", "school");
+        String category = item.optBoolean("assignment") ? "homework" : item.optString("category");
+        String rawTitle = item.optString("title");
+        String title = "course".equals(category) && !"personal".equals(source)
+            ? Normalizer.normalize(rawTitle, Normalizer.Form.NFKC).replaceAll("\\s+", "").toLowerCase(Locale.ROOT)
+            : rawTitle;
+        return source + "|" + category + "|" + title + "|" + item.optLong("startMs") + "|" + (item.optBoolean("assignment")?item.optString("courseName"):"");
+    }
+    private static JSONObject mergeRecord(JSONObject previous, JSONObject incoming) {
+        JSONObject merged = AssignmentStatus.merge(previous, incoming);
+        if (previous != null && merged.optString("location", "").trim().isEmpty()
+                && !previous.optString("location", "").trim().isEmpty()) {
+            try { merged.put("location", previous.optString("location", "").trim()); } catch (Exception ignored) {}
+        }
+        return merged;
     }
     static void foreground(Context context, JSONArray incoming, boolean clear, boolean preserveSchool) {
         synchronized (LOCK) {
@@ -31,7 +47,11 @@ final class AgendaBackgroundSync {
             for(int i=0;i<oldStatus.length();i++){JSONObject item=oldStatus.optJSONObject(i);if(item!=null)previous.put(fingerprint(item),item);}
             for (int i = 0; i < incoming.length(); i++) {
                 JSONObject item = incoming.optJSONObject(i);
-                if (item != null) merged.put(fingerprint(item),AssignmentStatus.merge(previous.get(fingerprint(item)),item));
+                if (item != null) {
+                    String fp = fingerprint(item);
+                    JSONObject base = merged.containsKey(fp) ? merged.get(fp) : previous.get(fp);
+                    merged.put(fp, mergeRecord(base, item));
+                }
             }
             JSONArray items = new JSONArray();
             for (JSONObject item : merged.values()) items.put(item);
@@ -95,7 +115,7 @@ final class AgendaBackgroundSync {
                         JSONObject item = response.items.optJSONObject(i);
                         if (item != null && item.optLong("startMs") >= now - 8 * TodayScheduleWidget.DAY
                                 && item.optLong("startMs") < now + 22 * TodayScheduleWidget.DAY)
-                            merged.put(fingerprint(item),AssignmentStatus.merge(merged.get(fingerprint(item)),item));
+                            merged.put(fingerprint(item), mergeRecord(merged.get(fingerprint(item)), item));
                     }
                     JSONArray snapshot = new JSONArray();
                     for (JSONObject item : merged.values()) snapshot.put(item);

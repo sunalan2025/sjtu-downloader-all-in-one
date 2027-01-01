@@ -36,7 +36,9 @@ final class AppUpdater {
     static final String RELEASE_PAGE_PREFIX = "https://github.com/" + REPO + "/releases";
     static final String RELEASE_DOWNLOAD_PREFIX = RELEASE_PAGE_PREFIX + "/download/";
     private static final Pattern ANDROID_TAG = Pattern.compile("^android-v([0-9]+\\.[0-9]+\\.[0-9]+)$");
+    private static final Pattern APK_VERSION_IN_NAME = Pattern.compile("v([0-9]+\\.[0-9]+\\.[0-9]+)\\.apk$");
     private static final Pattern SAFE_APK_NAME = Pattern.compile("^[A-Za-z0-9._-]+\\.apk$");
+    private static final long STALE_PART_AGE_MS = 6L * 60L * 60L * 1000L;
     private static final Pattern SHA_LINE = Pattern.compile("^([a-fA-F0-9]{64})\\s+\\*?([^\\s/\\\\]+)$");
 
     interface ProgressListener {
@@ -53,7 +55,7 @@ final class AppUpdater {
                 return info.versionName.trim();
             }
         } catch (Exception ignored) { }
-        return "1.0.1";
+        return "1.0.4";
     }
 
     static boolean canInstallPackages(Context context) {
@@ -71,6 +73,12 @@ final class AppUpdater {
         if (tagName == null) return null;
         Matcher m = ANDROID_TAG.matcher(tagName.trim());
         return m.matches() ? m.group(1) : null;
+    }
+
+    static String extractApkVersionFromName(String apkName) {
+        if (apkName == null) return null;
+        Matcher m = APK_VERSION_IN_NAME.matcher(apkName.trim());
+        return m.find() ? m.group(1) : null;
     }
 
     static int compareSemver(String left, String right) {
@@ -182,6 +190,52 @@ final class AppUpdater {
             }
             if (f.isFile()) f.delete();
         }
+    }
+
+    /** Clean already-installed/older APKs, orphaned .sha256 markers, and abandoned .part
+     * files in cacheDir/updates/ on app startup without requiring network access. */
+    static int cleanupInstalledOrStaleUpdates(Context context) {
+        return cleanupInstalledOrStaleUpdates(context, System.currentTimeMillis());
+    }
+
+    static int cleanupInstalledOrStaleUpdates(Context context, long nowMs) {
+        if (context == null) return 0;
+        File dir = new File(context.getCacheDir(), "updates");
+        if (!dir.isDirectory()) return 0;
+        File[] files = dir.listFiles();
+        if (files == null || files.length == 0) return 0;
+        String current = currentVersion(context);
+        int removed = 0;
+
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            if (name.endsWith(".part")) {
+                if (nowMs - f.lastModified() >= STALE_PART_AGE_MS && f.delete()) removed++;
+                continue;
+            }
+            if (name.endsWith(".apk")) {
+                String apkVer = extractApkVersionFromName(name);
+                if (apkVer != null && compareSemver(apkVer, current) <= 0) {
+                    if (f.delete()) removed++;
+                    File sha = new File(dir, name + ".sha256");
+                    if (sha.isFile() && sha.delete()) removed++;
+                }
+            }
+        }
+        // Second pass: remove any orphaned .sha256 marker whose APK no longer exists.
+        File[] remaining = dir.listFiles();
+        if (remaining != null) {
+            for (File f : remaining) {
+                if (!f.isFile()) continue;
+                String name = f.getName();
+                if (name.endsWith(".sha256")) {
+                    String baseApk = name.substring(0, name.length() - ".sha256".length());
+                    if (!new File(dir, baseApk).isFile() && f.delete()) removed++;
+                }
+            }
+        }
+        return removed;
     }
 
     JSObject checkForUpdate(Context context) throws Exception {

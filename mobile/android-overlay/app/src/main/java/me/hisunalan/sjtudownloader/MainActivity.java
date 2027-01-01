@@ -1,20 +1,68 @@
 package me.hisunalan.sjtudownloader;
 
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.os.Bundle;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.view.WindowManager;
 import android.view.View;
+import android.webkit.WebView;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 
 /** Keep a true edge-to-edge WebView; the React shell applies native inset paddings. */
 public class MainActivity extends BridgeActivity {
+    private static final String HOUSEKEEPING_PREFS = "sjtu_app_housekeeping_v1";
+    private static final String KEY_LAST_VERSION_CODE = "last_version_code";
+
     @Override public void onResume() {
         super.onResume();
         AppAppearance.activity(this);
+    }
+
+    @SuppressWarnings("deprecation")
+    private long currentVersionCode() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info == null) return -1L;
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? info.getLongVersionCode()
+                : (long) info.versionCode;
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+
+    /** Clear stale WebView HTTP/code cache once after an app upgrade (preserving
+     * CookieManager, localStorage and SharedPreferences) and sweep already-installed
+     * update APKs in the background. */
+    private void performUpgradeHousekeeping(WebView webView) {
+        try {
+            long versionCode = currentVersionCode();
+            if (versionCode > 0L) {
+                SharedPreferences prefs = getSharedPreferences(HOUSEKEEPING_PREFS, Context.MODE_PRIVATE);
+                long previous = prefs.getLong(KEY_LAST_VERSION_CODE, -1L);
+                if (previous != versionCode) {
+                    if (webView != null) {
+                        webView.clearCache(true);
+                    }
+                    prefs.edit().putLong(KEY_LAST_VERSION_CODE, versionCode).apply();
+                }
+            }
+        } catch (Exception ignored) { }
+
+        final Context appContext = getApplicationContext();
+        Thread cleaner = new Thread(() -> {
+            try {
+                AppUpdater.cleanupInstalledOrStaleUpdates(appContext);
+            } catch (Exception ignored) { }
+        }, "sjtu-update-cleaner");
+        cleaner.setDaemon(true);
+        cleaner.start();
     }
 
     @Override
@@ -29,9 +77,11 @@ public class MainActivity extends BridgeActivity {
                                WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
         getWindow().setBackgroundDrawable(new ColorDrawable(canvas));
         getWindow().getDecorView().setBackgroundColor(canvas);
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
+        WebView bridgeWebView = getBridge() != null ? getBridge().getWebView() : null;
+        if (bridgeWebView != null) {
+            bridgeWebView.setBackgroundColor(Color.TRANSPARENT);
         }
+        performUpgradeHousekeeping(bridgeWebView);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         // Match the CSS top edge even on OEMs that inset the WebView.
         getWindow().setStatusBarColor(Color.TRANSPARENT);

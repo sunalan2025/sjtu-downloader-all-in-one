@@ -60,4 +60,38 @@ public class AppUpdaterTest {
             temp.delete();
         }
     }
+
+    @Test public void cleanupInstalledOrStaleUpdatesRemovesOldApksAndKeepsNewerOnes() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        File dir = AppUpdater.updatesDir(context);
+        File oldApk = new File(dir, "SJTU-Downloader-Android-v1.0.0.apk");
+        File oldSha = new File(dir, "SJTU-Downloader-Android-v1.0.0.apk.sha256");
+        File orphanSha = new File(dir, "SJTU-Downloader-Android-v9.9.8.apk.sha256");
+        File stalePart = new File(dir, "SJTU-Downloader-Android-v9.9.9.apk.part");
+        File futureApk = new File(dir, "SJTU-Downloader-Android-v99.0.0.apk");
+        File futureSha = new File(dir, "SJTU-Downloader-Android-v99.0.0.apk.sha256");
+        try {
+            for (File f : new File[]{oldApk, oldSha, orphanSha, stalePart, futureApk, futureSha}) {
+                try (FileOutputStream out = new FileOutputStream(f)) {
+                    out.write("x".getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            long now = System.currentTimeMillis();
+            stalePart.setLastModified(now - 8L * 60L * 60L * 1000L);
+
+            assertEquals("1.0.0", AppUpdater.extractApkVersionFromName(oldApk.getName()));
+            int removed = AppUpdater.cleanupInstalledOrStaleUpdates(context, now);
+            assertTrue(removed >= 4);
+            assertFalse(oldApk.exists());
+            assertFalse(oldSha.exists());
+            assertFalse(orphanSha.exists());
+            assertFalse(stalePart.exists());
+            assertTrue(futureApk.exists());
+            assertTrue(futureSha.exists());
+        } finally {
+            for (File f : new File[]{oldApk, oldSha, orphanSha, stalePart, futureApk, futureSha}) {
+                f.delete();
+            }
+        }
+    }
 }

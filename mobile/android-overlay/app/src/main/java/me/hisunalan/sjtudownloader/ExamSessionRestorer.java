@@ -38,6 +38,7 @@ final class ExamSessionRestorer {
     private WebView webView;
     private FrameLayout host;
     private Runnable timeout;
+    private Runnable loginCheck;
     private int stage=0;
     private boolean loadedRegistrarExam=false;
     private boolean seenJaccountLogin=false;
@@ -68,6 +69,7 @@ final class ExamSessionRestorer {
             if(host==null)throw new Exception("WebView host missing");
             webView=new WebView(activity);
             SchoolWebSession.configure(webView);
+            webView.getSettings().setCacheMode(android.webkit.WebSettings.LOAD_NO_CACHE);
             webView.getSettings().setSupportMultipleWindows(false);
             // Android requires attaching the WebView for navigation/redirects
             // to actually run. Keep offscreen but in the same CookieManager.
@@ -84,24 +86,50 @@ final class ExamSessionRestorer {
                     if(done.get() || stage!=site || location==null)return;
                     if(location.startsWith("https://jaccount.sjtu.edu.cn/")){
                         seenJaccountLogin=true;
-                        // Real account interaction is required; no hidden form
-                        // submission and no pretending Canvas implies CAS login.
+                        // Allow brief automatic SSO redirect, but abort early
+                        // when an interactive jAccount login form is presented
+                        // instead of stalling for the full site timeout.
+                        if(loginCheck!=null)ui.removeCallbacks(loginCheck);
+                        final int capturedSite=site;
+                        loginCheck=()->{
+                            if(done.get()||stage!=capturedSite||webView!=view)return;
+                            String current=view.getUrl();
+                            if(current==null||!current.startsWith("https://jaccount.sjtu.edu.cn/"))return;
+                            String lower=current.toLowerCase(java.util.Locale.ROOT);
+                            if(lower.contains("/jaccount/jalogin")
+                                || lower.contains("/jaccount/expresslogin")
+                                || lower.contains("/qrcode")){
+                                openSite(capturedSite+1);
+                                return;
+                            }
+                            view.evaluateJavascript(
+                                "Boolean(document.querySelector('input[name=\"user\"],input[id=\"user\"],#passwordForm,.login-box'))",
+                                value->{
+                                    if(done.get()||stage!=capturedSite||webView!=view)return;
+                                    if("true".equals(value))openSite(capturedSite+1);
+                                });
+                        };
+                        ui.postDelayed(loginCheck,1600);
                         return;
                     }
-                    if(site==0 && location.startsWith(REGISTRAR+"/")){
+                    // Primary site 0: StudyAtSJTU (j.sjtu.edu.cn).
+                    // Secondary site 1: Registrar (i.sjtu.edu.cn).
+                    if(site==0 && location.startsWith(STUDY+"/")
+                        && !location.contains("/login")){
+                        verify();
+                    } else if(site==1 && location.startsWith(REGISTRAR+"/")){
                         if(!loadedRegistrarExam) {
                             loadedRegistrarExam=true;
                             // The /jaccountlogin handshake alone does not
                             // initialize the registrar's /kwgl cookie path.
                             ui.postDelayed(()->{
-                                if(done.get()||stage!=0||webView!=view)return;
+                                if(done.get()||stage!=1||webView!=view)return;
                                 view.loadUrl(REGISTRAR_EXAM);
                             },500);
                         } else if(location.startsWith(REGISTRAR+"/kwgl/")){
                             verify();
                         }
-                    } else if(site==1 && location.startsWith(STUDY+"/")
-                        && !location.contains("/login"))verify();
+                    }
                 }
             });
             final int captured=site;
@@ -109,8 +137,8 @@ final class ExamSessionRestorer {
                 if(done.get()||stage!=captured)return;
                 openSite(captured+1);
             };
-            ui.postDelayed(timeout,11500);
-            webView.loadUrl(site==0?REGISTRAR_ENTRY:STUDY_ENTRY);
+            ui.postDelayed(timeout,8500);
+            webView.loadUrl(site==0?STUDY_ENTRY:REGISTRAR_ENTRY);
         }catch(Exception e){
             openSite(site+1);
         }
@@ -146,6 +174,8 @@ final class ExamSessionRestorer {
     private void clearWebView(){
         if(timeout!=null)ui.removeCallbacks(timeout);
         timeout=null;
+        if(loginCheck!=null)ui.removeCallbacks(loginCheck);
+        loginCheck=null;
         if(webView!=null){
             try{
                 webView.stopLoading();

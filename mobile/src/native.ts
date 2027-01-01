@@ -161,6 +161,10 @@ type NativeCanvasApi = {
   ): Promise<PluginListenerHandle>
 }
 
+declare const __APP_VERSION__: string
+
+export const APP_VERSION = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.0.4'
+
 const native = registerPlugin<NativeCanvasApi>('SjtuCanvas')
 export const isAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android'
 export default native
