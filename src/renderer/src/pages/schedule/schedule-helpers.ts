@@ -1,5 +1,6 @@
 import type { ScheduleEvent } from '@shared/types'
 import { isWeekInZcd, parseWeekNumber } from '@shared/schedule-zcd'
+import { pad2, parseLocalDateKey } from './calendar-utils'
 import type {
   TimeSlotDef,
   SlotRangeInfo,
@@ -8,6 +9,69 @@ import type {
 } from './schedule-types'
 
 export { isWeekInZcd, parseWeekNumber }
+
+/** 规范化课程名用于跨源匹配（忽略首尾及内部空白、统一小写） */
+export function normalizeCourseMatchName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, '')
+}
+
+/** 根据系统日期推导交大当前学年学期代码（9-1月为秋季 _3，2-6月为春季 _12，7-8月为夏季 _16） */
+export function getCurrentAcademicSemester(now: Date = new Date()): {
+  xnm: number
+  xqm: '3' | '12' | '16'
+  termCode: string
+} {
+  const year = now.getFullYear()
+  const month = now.getMonth() + 1
+  if (month >= 9) {
+    return { xnm: year, xqm: '3', termCode: `${year}-${year + 1}-1` }
+  }
+  if (month === 1) {
+    return { xnm: year - 1, xqm: '3', termCode: `${year - 1}-${year}-1` }
+  }
+  if (month >= 2 && month <= 6) {
+    return { xnm: year - 1, xqm: '12', termCode: `${year - 1}-${year}-2` }
+  }
+  return { xnm: year - 1, xqm: '16', termCode: `${year - 1}-${year}-3` }
+}
+
+/** 安全解析本地空格分隔时间或带时区的 ISO 时间字符串 */
+export function parseScheduleDate(raw?: string | null): Date | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)
+  const normalized = hasExplicitTz
+    ? trimmed
+    : trimmed.includes('T')
+      ? trimmed
+      : trimmed.replace(' ', 'T')
+  const d = new Date(normalized)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+/** 在浏览器中安全打开外链，失败时提示用户而非静默丢弃 */
+export function openExternalSafe(url: string): void {
+  if (typeof window === 'undefined' || !window.api?.openExternal) return
+  void Promise.resolve(window.api.openExternal(url))
+    .then(res => {
+      if (res && res.ok === false) {
+        window.dispatchEvent(
+          new CustomEvent('app:toast', {
+            detail: { message: '打开外部链接失败，请稍后重试', type: 'error' }
+          })
+        )
+      }
+    })
+    .catch(err => {
+      const msg = err instanceof Error ? err.message : '打开外部链接失败'
+      window.dispatchEvent(
+        new CustomEvent('app:toast', {
+          detail: { message: msg, type: 'error' }
+        })
+      )
+    })
+}
 
 export const SJTU_TIME_SLOTS: TimeSlotDef[] = [
   {
@@ -148,8 +212,8 @@ export function getSlotIdFromJc(jc: string): number {
 export function getSlotRangeFromTime(startTime: string, endTime?: string): SlotRangeInfo {
   if (!startTime) return { startSlot: 1, endSlot: 1, span: 1, isLabOrLongSession: false }
 
-  // 1. 若为思政大课
-  if (startTime.includes('12:55') || startTime.includes('6-8')) {
+  // 1. 仅对教务节次描述（非具体时刻串）匹配 6-8 节思政大课
+  if (!startTime.includes(':') && startTime.includes('6-8')) {
     return {
       startSlot: 3,
       endSlot: 4,
@@ -345,50 +409,39 @@ export function formatWeeksRange(rawWeeks: number[]): string {
   return ranges.join(', ')
 }
 
-/** 辅助获取日期字符串 YYYY-MM-DD */
+/** 辅助获取本地日期字符串 YYYY-MM-DD（兼容带时区偏移或 Z 结尾的 ISO 时间戳） */
 export function getEventDateStr(timeStr: string): string {
   if (!timeStr) return ''
-  if (/^\d{4}-\d{2}-\d{2}/.test(timeStr)) {
-    return timeStr.slice(0, 10)
-  }
-  try {
-    const d = new Date(timeStr)
-    if (isNaN(d.getTime())) return ''
-    const pad = (n: number) => String(n).padStart(2, '0')
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-  } catch {
-    return ''
-  }
+  return parseLocalDateKey(timeStr) ?? ''
 }
 
 /** 辅助格式化短日期 M/D */
 export function formatShortDate(timeStr: string): string {
   if (!timeStr) return ''
-  const m = timeStr.match(/(?:^\d{4}-)?0?(\d{1,2})-0?(\d{1,2})/)
-  if (m) return `${m[1]}/${m[2]}`
-  try {
-    const d = new Date(timeStr)
-    if (!isNaN(d.getTime())) return `${d.getMonth() + 1}/${d.getDate()}`
-  } catch { /* ignore */ }
+  const dateKey = parseLocalDateKey(timeStr)
+  if (dateKey) {
+    const [, m, d] = dateKey.split('-')
+    return `${Number(m)}/${Number(d)}`
+  }
   return ''
 }
 
-/** 辅助提取标准展示时刻 HH:mm */
+/** 辅助提取标准本地展示时刻 HH:mm（带时区后缀的 ISO 串转换为本地时刻） */
 export function formatEventTime(timeStr: string): string {
   if (!timeStr) return ''
-  const m = timeStr.match(/(\d{1,2}:\d{2})/)
+  const trimmed = timeStr.trim()
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const d = parseScheduleDate(trimmed)
+    if (d) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  }
+  const m = trimmed.match(/(\d{1,2}:\d{2})/)
   return m ? m[1] : timeStr
 }
 
 /** 获取排课或日程的标准官方作息时间展示文本 */
 export function getEventDisplayTime(item: ScheduleEvent): string {
-  // 1. 若为思政大课 (6-8 节连堂，12:55 开始)
-  if (
-    item.startTime.includes('12:55') ||
-    item.startTime.includes('6-8') ||
-    item.title.includes('思想道德') ||
-    item.title.includes('思政')
-  ) {
+  // 1. 若为无具体时刻的教务 6-8 节连堂描述
+  if (!item.startTime.includes(':') && item.startTime.includes('6-8')) {
     return '12:55 ~ 15:40 · 第6-8节'
   }
 
@@ -396,6 +449,9 @@ export function getEventDisplayTime(item: ScheduleEvent): string {
   if (item.startTime.includes(':')) {
     const s = formatEventTime(item.startTime)
     const e = formatEventTime(item.endTime)
+    if (item.type === 'course' && s === '12:55' && e === '15:40') {
+      return '12:55 ~ 15:40 · 第6-8节'
+    }
     return e ? `${s} ~ ${e}` : s
   }
 
@@ -451,8 +507,8 @@ export function buildDateSearchAliases(rawTime?: string): string {
   if (m) {
     const monthNum = Number(m[2])
     const dayNum = Number(m[3])
-    const monthPad = String(monthNum).padStart(2, '0')
-    const dayPad = String(dayNum).padStart(2, '0')
+    const monthPad = pad2(monthNum)
+    const dayPad = pad2(dayNum)
     parts.push(
       `${monthPad}-${dayPad}`,
       `${monthPad}/${dayPad}`,

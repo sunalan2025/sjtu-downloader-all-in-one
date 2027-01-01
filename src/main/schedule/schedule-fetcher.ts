@@ -7,21 +7,37 @@ import type {
   ScheduleEvent,
   ScheduleWeek,
   ScheduleFetchResult,
+  ScheduleFetchProgressPayload,
   JiaowuCourseItem
 } from '../../shared/types'
 import { getClockRangeFromJc, isWeekInZcd, parseWeekNumber } from '../../shared/schedule-zcd'
 import { safeFetch } from '../canvas/safe-fetch'
-import { fetchCanvasUpcomingDeadlines } from './canvas-schedule'
-import { fetchExamEvents, tagExamCourseConflicts, invalidateExamEventsCache } from './exam-service'
+import { fetchCanvasUpcomingDeadlines, invalidateCanvasScheduleCache } from './canvas-schedule'
+import {
+  dedupeExamEvents,
+  fetchExamEvents,
+  fetchExamEventsForTerms,
+  tagExamCourseConflicts,
+  invalidateExamEventsCache
+} from './exam-service'
+import { fetchSignedUpActivities, invalidateActivityLogin } from './activity-adapter'
 import { fetchJiaowuSchedule, invalidateJiaowuLogin } from './jiaowu-adapter'
 import { invalidateStudyAtSjtuLogin } from './study-adapter'
 import { snapshotSjtuSessionCookies } from '../auth'
+import {
+  SSO_LOAD_URL_TIMEOUT_MS,
+  SSO_PROBE_TIMEOUT_MS,
+  SSO_TOTAL_TIMEOUT_MS,
+  execJsBounded,
+  loadUrlBounded
+} from './sso-window-utils'
 
 // 向后兼容统一重导出子模块 API
 export * from './canvas-schedule'
 export * from './jiaowu-adapter'
 export * from './study-adapter'
 export * from './exam-service'
+export * from './activity-adapter'
 export * from './ics-generator'
 
 const CALENDAR_BASE = 'https://calendar.sjtu.edu.cn'
@@ -29,17 +45,29 @@ const CALENDAR_REFERER = 'https://calendar.sjtu.edu.cn/ui/calendar'
 
 let _calendarLoginPromise: Promise<boolean> | null = null
 let _calendarSsoDone = false
+let _calendarValidatedAt = 0
+const SSO_VALIDATION_TTL_MS = 60_000
 const _inflightScheduleFetches = new Map<string, Promise<ScheduleFetchResult>>()
+const _scheduleProgressSubscribers = new Map<
+  string,
+  Set<(payload: Omit<ScheduleFetchProgressPayload, 'requestId'>) => void>
+>()
+const _inflightFastSnapshots = new Map<string, Omit<ScheduleFetchProgressPayload, 'requestId'>>()
 
 
 /** 注销或重置会话时清除 SSO 状态缓存 */
 export function invalidateCalendarLogin(): void {
   _calendarSsoDone = false
+  _calendarValidatedAt = 0
   _calendarLoginPromise = null
   _inflightScheduleFetches.clear()
+  _scheduleProgressSubscribers.clear()
+  _inflightFastSnapshots.clear()
   invalidateJiaowuLogin()
   invalidateStudyAtSjtuLogin()
   invalidateExamEventsCache()
+  invalidateActivityLogin()
+  invalidateCanvasScheduleCache()
 }
 
 /** 探测交我办课表会话是否有效 */
@@ -53,14 +81,20 @@ export async function isCalendarSessionValid(ses: Electron.Session): Promise<boo
     }
 
     // 轻量探测真实 JSON API（使用 redirect: 'manual' 避免 SPA 壳页 200 误判）
-    const resp = await safeFetch(ses, `${CALENDAR_BASE}/api/calendar/list`, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        Referer: CALENDAR_REFERER
-      }
-    })
+    const resp = await safeFetch(
+      ses,
+      `${CALENDAR_BASE}/api/calendar/list`,
+      {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          Referer: CALENDAR_REFERER
+        }
+      },
+      1,
+      SSO_PROBE_TIMEOUT_MS
+    )
 
     if (resp.status >= 300 && resp.status < 400) {
       return false
@@ -101,14 +135,12 @@ async function completeCalendarSso(ses: Electron.Session): Promise<boolean> {
   }
 
   try {
+    const deadline = Date.now() + SSO_TOTAL_TIMEOUT_MS
     const loginUrl = `${CALENDAR_BASE}/login`
     console.log('[schedule] 加载课表 SSO 登录入口（静默握手）:', loginUrl)
 
-    await win.loadURL(loginUrl).catch(err => {
-      console.warn('[schedule] SSO loadURL 抛出异常（重定向跳转通常会抛错，可忽略）:', err)
-    })
+    await loadUrlBounded(win, loginUrl, 'Calendar SSO', SSO_LOAD_URL_TIMEOUT_MS)
 
-    const deadline = Date.now() + 15_000
     while (Date.now() < deadline) {
       if (win.isDestroyed()) return false
       const currentUrl = win.webContents.getURL() || ''
@@ -126,31 +158,28 @@ async function completeCalendarSso(ses: Electron.Session): Promise<boolean> {
 
       // 2. OAuth2 同意授权页面（如果有确认按钮则自动点击）
       if (currentUrl.includes('oauth2/authorize') || currentUrl.includes('oauth2/approval')) {
-        try {
-          await win.webContents.executeJavaScript(`
-            (() => {
-              const confirmBtn = document.querySelector('#btn_confirm, button[name="authorized"], input[type="submit"][name="authorized"], .btn-primary');
-              if (confirmBtn) {
-                confirmBtn.click();
-                return true;
-              }
-              return false;
-            })()
-          `).catch(() => {})
-        } catch { /* ignore */ }
+        await execJsBounded(
+          win,
+          `(() => {
+            const confirmBtn = document.querySelector('#btn_confirm, button[name="authorized"], input[type="submit"][name="authorized"], .btn-primary');
+            if (confirmBtn) { confirmBtn.click(); return true; }
+            return false;
+          })()`,
+          false
+        )
       }
 
       // 3. 真实未登录判定：页面停止加载，且页面停留在 jAccount 登录表单
       if (!win.webContents.isLoading() && currentUrl.includes('jaccount.sjtu.edu.cn')) {
-        try {
-          const hasLoginForm = await win.webContents.executeJavaScript(`
-            Boolean(document.querySelector('input[name="user"], input[id="user"], #passwordForm, .login-box'))
-          `).catch(() => false)
-          if (hasLoginForm) {
-            console.log('[schedule] 检测到 jAccount 登录表单，当前会话未登录或已失效')
-            return false
-          }
-        } catch { /* ignore */ }
+        const hasLoginForm = await execJsBounded(
+          win,
+          `Boolean(document.querySelector('input[name="user"], input[id="user"], #passwordForm, .login-box'))`,
+          false
+        )
+        if (hasLoginForm) {
+          console.log('[schedule] 检测到 jAccount 登录表单，当前会话未登录或已失效')
+          return false
+        }
       }
 
       await new Promise(r => setTimeout(r, 300))
@@ -180,8 +209,13 @@ async function completeCalendarSso(ses: Electron.Session): Promise<boolean> {
 /** 确保课表 SSO 登录完成 */
 export async function ensureCalendarLoggedIn(ses: Electron.Session): Promise<boolean> {
   if (_calendarSsoDone) {
-    if (await isCalendarSessionValid(ses)) return true
+    if (Date.now() - _calendarValidatedAt < SSO_VALIDATION_TTL_MS) return true
+    if (await isCalendarSessionValid(ses)) {
+      _calendarValidatedAt = Date.now()
+      return true
+    }
     _calendarSsoDone = false
+    _calendarValidatedAt = 0
   }
   if (_calendarLoginPromise) return _calendarLoginPromise
 
@@ -189,6 +223,7 @@ export async function ensureCalendarLoggedIn(ses: Electron.Session): Promise<boo
     try {
       if (await isCalendarSessionValid(ses)) {
         _calendarSsoDone = true
+        _calendarValidatedAt = Date.now()
         return true
       }
 
@@ -206,6 +241,7 @@ export async function ensureCalendarLoggedIn(ses: Electron.Session): Promise<boo
       const ok = await completeCalendarSso(ses)
       if (ok) {
         _calendarSsoDone = true
+        _calendarValidatedAt = Date.now()
         void snapshotSjtuSessionCookies(ses).catch(() => {})
         return true
       }
@@ -273,13 +309,19 @@ export async function fetchCalendarEvents(
   let meetingCalendarId: string | null = null
   let privateCalendarId: string | null = null
   try {
-    const calListResp = await safeFetch(ses, `${CALENDAR_BASE}/api/calendar/list`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Referer: CALENDAR_REFERER
-      }
-    })
+    const calListResp = await safeFetch(
+      ses,
+      `${CALENDAR_BASE}/api/calendar/list`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Referer: CALENDAR_REFERER
+        }
+      },
+      1,
+      SSO_PROBE_TIMEOUT_MS
+    )
     if (calListResp.ok) {
       const listData = (await calListResp.json()) as {
         data?: {
@@ -305,21 +347,34 @@ export async function fetchCalendarEvents(
     'X-Requested-With': 'XMLHttpRequest'
   }
 
-  let resp = await safeFetch(ses, url, {
-    method: 'GET',
-    redirect: 'manual',
-    headers: reqHeaders
-  })
+  let resp = await safeFetch(
+    ses,
+    url,
+    {
+      method: 'GET',
+      redirect: 'manual',
+      headers: reqHeaders
+    },
+    2,
+    10_000
+  )
 
   if (resp.status === 401 || resp.status === 403 || (resp.status >= 300 && resp.status < 400)) {
     _calendarSsoDone = false
+    _calendarValidatedAt = 0
     const reauthed = await ensureCalendarLoggedIn(ses)
     if (reauthed) {
-      resp = await safeFetch(ses, url, {
-        method: 'GET',
-        redirect: 'manual',
-        headers: reqHeaders
-      })
+      resp = await safeFetch(
+        ses,
+        url,
+        {
+          method: 'GET',
+          redirect: 'manual',
+          headers: reqHeaders
+        },
+        2,
+        10_000
+      )
     }
   }
 
@@ -407,6 +462,37 @@ export async function fetchCalendarEvents(
     }
   })
 
+  // 2.5 对同日同时段同课名的重复排课条目语义合并（如双师/合班思政大课返回两条不同 eventId 的完全同课记录）
+  const dedupedEvents: ScheduleEvent[] = []
+  const courseIndexByKey = new Map<string, number>()
+  for (const ev of events) {
+    if (ev.type !== 'course' || !ev.startTime) {
+      dedupedEvents.push(ev)
+      continue
+    }
+    const normTitle = (ev.courseName || ev.title || '').trim().toLowerCase().replace(/\s+/g, '')
+    const startKey = ev.startTime.trim().slice(0, 16)
+    const endKey = (ev.endTime || '').trim().slice(0, 16)
+    const dedupeKey = `${normTitle}|${startKey}|${endKey}`
+    const existingIdx = courseIndexByKey.get(dedupeKey)
+    if (existingIdx !== undefined) {
+      const prev = dedupedEvents[existingIdx]
+      const mergedTeacher =
+        prev.teacher && ev.teacher && !prev.teacher.includes(ev.teacher)
+          ? `${prev.teacher} / ${ev.teacher}`
+          : prev.teacher || ev.teacher
+      dedupedEvents[existingIdx] = {
+        ...prev,
+        location: prev.location || ev.location,
+        teacher: mergedTeacher,
+        description: prev.description || ev.description
+      }
+      continue
+    }
+    courseIndexByKey.set(dedupeKey, dedupedEvents.length)
+    dedupedEvents.push(ev)
+  }
+
   // 3. 周次严格按时间升序排序并去重
   const sortedRawWeeks = [...rawWeeks].sort((a, b) => a.startTime.localeCompare(b.startTime))
   const seenWeeks = new Set<string>()
@@ -459,14 +545,14 @@ export async function fetchCalendarEvents(
   )
   const scopedEvents =
     !hasExplicitRange && activeRegularWeeks.length > 0
-      ? events.filter(ev => {
+      ? dedupedEvents.filter(ev => {
           if (ev.type !== 'course' || !ev.startTime) return true
           const dk = ev.startTime.slice(0, 10)
           return activeRegularWeeks.some(
             w => dk >= w.startTime.slice(0, 10) && dk <= w.endTime.slice(0, 10)
           )
         })
-      : events
+      : dedupedEvents
 
   return { events: scopedEvents, weeks, currentWeek, semesterTitle }
 }
@@ -764,31 +850,33 @@ async function backfillMissingCourseEventsFromJiaowu(
 
   let enrollmentYear: number | null = null
   let hadAuthOrTransientFailure = false
+  let authFailed = false
   const filledTerms: string[] = []
   const allEvents: ScheduleEvent[] = []
   const allExtraWeeks: ScheduleWeek[] = []
 
-  for (const t of missingTerms) {
+  const processTerm = async (t: (typeof missingTerms)[number]): Promise<void> => {
+    if (authFailed) return
     if (enrollmentYear !== null && Number(t.xnm) < enrollmentYear) {
-      continue
+      return
     }
     try {
       const res = await fetchJiaowuSchedule(ses, t.xnm, t.xqm)
       if (res.studentGrade) {
         const gradeYear = parseInt(res.studentGrade, 10)
         if (!Number.isNaN(gradeYear) && gradeYear >= 2000 && gradeYear <= 2035) {
-          enrollmentYear = gradeYear
-          if (Number(t.xnm) < gradeYear) continue
+          enrollmentYear = enrollmentYear === null ? gradeYear : Math.min(enrollmentYear, gradeYear)
+          if (Number(t.xnm) < gradeYear) return
         }
       }
       if (!res.ok) {
         hadAuthOrTransientFailure = true
         if (res.error === 'NEED_LOGIN') {
-          break
+          authFailed = true
         }
-        continue
+        return
       }
-      if (res.courses.length === 0) continue
+      if (res.courses.length === 0) return
 
       let termWeeks = t.weeks
       const minExpectedWeeks = t.xqm === '16' ? 2 : 4
@@ -831,6 +919,22 @@ async function backfillMissingCourseEventsFromJiaowu(
     }
   }
 
+  // 先探测最新学期以尽快获取 studentGrade 与登录态，随后对剩余学期有界并发（3 路）补全
+  await processTerm(missingTerms[0])
+  if (!authFailed && missingTerms.length > 1) {
+    const remaining = missingTerms.slice(1).filter(t => enrollmentYear === null || Number(t.xnm) >= enrollmentYear)
+    const BACKFILL_CONCURRENCY = 3
+    let cursor = 0
+    await Promise.all(
+      Array.from({ length: Math.min(BACKFILL_CONCURRENCY, remaining.length) }, async () => {
+        while (!authFailed && cursor < remaining.length) {
+          const term = remaining[cursor++]
+          await processTerm(term)
+        }
+      })
+    )
+  }
+
   console.log(
     `[schedule] 年日历跨学期补全: 候选=${missingTerms.map(t => `${t.xnm}_${t.xqm}`).join(',')}, 补全=[${filledTerms.join(',')}], 新增排课=${allEvents.length}${hadAuthOrTransientFailure ? ' (部分未认证)' : ''}`
   )
@@ -838,29 +942,291 @@ async function backfillMissingCourseEventsFromJiaowu(
   return { events: allEvents, extraWeeks: allExtraWeeks, partial: hadAuthOrTransientFailure }
 }
 
+function isEventWithinRange(ev: ScheduleEvent, startDate: string, endDate: string): boolean {
+  const minYmd = startDate.slice(0, 10)
+  const maxYmd = endDate.slice(0, 10)
+  const evStart = (ev.startTime || '').slice(0, 10)
+  const evEnd = (ev.endTime || ev.startTime || '').slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(evStart)) return false
+  return evEnd >= minYmd && evStart <= maxYmd
+}
+
+function buildActivityDedupeKey(ev: Pick<ScheduleEvent, 'title' | 'startTime'>): string {
+  const title = String(ev.title || '').replace(/\s+/g, '').trim().toLowerCase()
+  const slot = String(ev.startTime || '').slice(0, 16)
+  return `${title}|${slot}`
+}
+
+export interface ScheduleSourceTimeouts {
+  calendarMs?: number
+  currentExamsMs?: number
+  termExamsMs?: number
+  assignmentsMs?: number
+  activitiesMs?: number
+}
+
+const DEFAULT_SOURCE_TIMEOUTS: Required<ScheduleSourceTimeouts> = {
+  calendarMs: 12_000,
+  currentExamsMs: 12_000,
+  termExamsMs: 15_000,
+  assignmentsMs: 20_000,
+  activitiesMs: 16_000
+}
+
+async function withSourceTimeout<T>(
+  label: string,
+  promise: Promise<T>,
+  ms: number,
+  fallback: T
+): Promise<{ value: T; timedOut: boolean }> {
+  const t0 = Date.now()
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let timedOut = false
+  try {
+    const value = await Promise.race([
+      promise,
+      new Promise<T>(resolve => {
+        timer = setTimeout(() => {
+          timedOut = true
+          console.warn(`[schedule] 数据源超时熔断: ${label} (${ms}ms)`)
+          resolve(fallback)
+        }, ms)
+      })
+    ])
+    if (!timedOut && Date.now() - t0 > 500) {
+      console.log(`[schedule] 数据源完成: ${label} (${Date.now() - t0}ms)`)
+    }
+    return { value, timedOut }
+  } catch (err) {
+    console.warn(`[schedule] 数据源异常: ${label}:`, err instanceof Error ? err.message : String(err))
+    return { value: fallback, timedOut }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 export async function fetchAllScheduleEvents(
   ses: Electron.Session,
-  options?: { startDate?: string; endDate?: string }
+  options?: { startDate?: string; endDate?: string; _timeouts?: ScheduleSourceTimeouts },
+  onProgress?: (payload: Omit<ScheduleFetchProgressPayload, 'requestId'>) => void
 ): Promise<ScheduleFetchResult> {
   const dedupeKey = `${options?.startDate || ''}|${options?.endDate || ''}`
+  if (onProgress) {
+    let subs = _scheduleProgressSubscribers.get(dedupeKey)
+    if (!subs) {
+      subs = new Set()
+      _scheduleProgressSubscribers.set(dedupeKey, subs)
+    }
+    subs.add(onProgress)
+  }
+
   const existing = _inflightScheduleFetches.get(dedupeKey)
-  if (existing) return existing
+  if (existing) {
+    const cachedFast = _inflightFastSnapshots.get(dedupeKey)
+    if (onProgress && cachedFast) {
+      try {
+        onProgress(cachedFast)
+      } catch {
+        /* ignore subscriber error */
+      }
+    }
+    try {
+      return await existing
+    } finally {
+      if (onProgress) {
+        _scheduleProgressSubscribers.get(dedupeKey)?.delete(onProgress)
+      }
+    }
+  }
+
+  const emitProgress = (payload: Omit<ScheduleFetchProgressPayload, 'requestId'>): void => {
+    if (payload.stage === 'fast') {
+      _inflightFastSnapshots.set(dedupeKey, payload)
+    }
+    const subs = _scheduleProgressSubscribers.get(dedupeKey)
+    if (!subs || subs.size === 0) return
+    for (const cb of Array.from(subs)) {
+      try {
+        cb(payload)
+      } catch {
+        /* ignore subscriber error */
+      }
+    }
+  }
+
+  const hasExplicitRange = Boolean(options?.startDate && options?.endDate)
+  const timeouts = { ...DEFAULT_SOURCE_TIMEOUTS, ...(options?._timeouts || {}) }
+  const overlappingTerms =
+    hasExplicitRange && options?.startDate && options?.endDate
+      ? enumerateOverlappingJiaowuTerms(options.startDate, options.endDate)
+      : []
 
   const task = (async (): Promise<ScheduleFetchResult> => {
   try {
+    const startedAt = Date.now()
     let calError: string | null = null
-    const [calRes, ddlEvents, examEvents] = await Promise.all([
-      fetchCalendarEvents(ses, options?.startDate, options?.endDate).catch(err => {
+
+    if (!hasExplicitRange) {
+      // 默认本学期路径：同样采用两阶段渐进上屏 + 单源超时熔断，交我办课表就绪（~2s）立即推送快轨，作业与考试后台并行合入
+      const calPromise = withSourceTimeout(
+        'calendar',
+        fetchCalendarEvents(ses, options?.startDate, options?.endDate).catch(err => {
+          const msg = err instanceof Error ? err.message : String(err)
+          calError = msg
+          console.warn('[schedule] 拉取交我办课表失败:', msg)
+          return { events: [], weeks: [], currentWeek: undefined, semesterTitle: undefined }
+        }),
+        timeouts.calendarMs,
+        { events: [], weeks: [], currentWeek: undefined, semesterTitle: undefined }
+      )
+
+      const ddlPromise = withSourceTimeout(
+        'canvas-assignments',
+        fetchCanvasUpcomingDeadlines(ses).catch(() => []),
+        timeouts.assignmentsMs,
+        [] as ScheduleEvent[]
+      )
+
+      const examPromise = withSourceTimeout(
+        'current-exams',
+        fetchExamEvents(ses).catch(err => {
+          console.warn('[schedule] 拉取考试日程失败:', err)
+          return []
+        }),
+        timeouts.currentExamsMs,
+        [] as ScheduleEvent[]
+      )
+
+      const calOut = await calPromise
+      if (calError === 'NEED_LOGIN') {
+        return {
+          ok: false,
+          events: [],
+          error: 'NEED_LOGIN'
+        }
+      }
+
+      const calRes = calOut.value
+      console.log(
+        `[schedule] 本学期快轨就绪 events=${calRes.events.length} weeks=${calRes.weeks.length}${calOut.timedOut ? ' (timeout)' : ''} (${Date.now() - startedAt}ms)`
+      )
+      emitProgress({
+        stage: 'fast',
+        events: calRes.events,
+        weeks: calRes.weeks,
+        currentWeek: calRes.currentWeek,
+        semesterTitle: calRes.semesterTitle,
+        partial: calOut.timedOut || undefined
+      })
+
+      const ddlStagePromise = ddlPromise.then(out => {
+        emitProgress({
+          stage: 'assignments',
+          events: out.value,
+          partial: out.timedOut || undefined
+        })
+        return out
+      })
+
+      const examStagePromise = examPromise.then(out => {
+        tagExamCourseConflicts(out.value, calRes.events)
+        emitProgress({
+          stage: 'exams',
+          events: out.value,
+          partial: out.timedOut || undefined
+        })
+        return out
+      })
+
+      const [ddlOut, examOut] = await Promise.all([ddlStagePromise, examStagePromise])
+      tagExamCourseConflicts(examOut.value, calRes.events)
+
+      const partialSources: Array<'calendar' | 'courses' | 'exams' | 'assignments' | 'activities'> = []
+      if (calOut.timedOut) partialSources.push('calendar')
+      if (ddlOut.timedOut) partialSources.push('assignments')
+      if (examOut.timedOut) partialSources.push('exams')
+      const partial = partialSources.length > 0
+      const allEvents = [...calRes.events, ...ddlOut.value, ...examOut.value]
+      console.log(
+        `[schedule] 本学期全量同步完成 events=${allEvents.length} ddl=${ddlOut.value.length} exams=${examOut.value.length} partial=${partial}${partial ? ` sources=${partialSources.join(',')}` : ''} (${Date.now() - startedAt}ms)`
+      )
+      emitProgress({
+        stage: 'done',
+        partial: partial || undefined,
+        ...(partial ? { partialSources } : {})
+      })
+
+      return {
+        ok: true,
+        events: allEvents,
+        weeks: calRes.weeks,
+        currentWeek: calRes.currentWeek,
+        semesterTitle: calRes.semesterTitle,
+        ...(partial ? { partial: true, partialSources } : {})
+      }
+    }
+
+    // 显式日期区间（年日历 / 往期月份）：两阶段渐进加载，快轨（日历+考试）先上屏，后台并行补齐往期排课、Canvas 作业与已报名活动
+    const startDate = options!.startDate!
+    const endDate = options!.endDate!
+
+    const calPromise = withSourceTimeout(
+      'calendar',
+      fetchCalendarEvents(ses, startDate, endDate).catch(err => {
         const msg = err instanceof Error ? err.message : String(err)
         calError = msg
         console.warn('[schedule] 拉取交我办课表失败:', msg)
         return { events: [], weeks: [], currentWeek: undefined, semesterTitle: undefined }
       }),
-      fetchCanvasUpcomingDeadlines(ses).catch(() => []),
+      timeouts.calendarMs,
+      { events: [], weeks: [], currentWeek: undefined, semesterTitle: undefined }
+    )
+
+    const currentExamPromise = withSourceTimeout(
+      'current-exams',
       fetchExamEvents(ses).catch(err => {
         console.warn('[schedule] 拉取考试日程失败:', err)
         return []
-      })
+      }),
+      timeouts.currentExamsMs,
+      [] as ScheduleEvent[]
+    )
+
+    const termExamPromise =
+      overlappingTerms.length > 0
+        ? withSourceTimeout(
+            'term-exams',
+            fetchExamEventsForTerms(ses, overlappingTerms).catch(err => {
+              console.warn('[schedule] 批量拉取往期考试失败:', err)
+              return { events: [], partial: true }
+            }),
+            timeouts.termExamsMs,
+            { events: [] as ScheduleEvent[], partial: true }
+          )
+        : Promise.resolve({ value: { events: [] as ScheduleEvent[], partial: false }, timedOut: false })
+
+    const ddlPromise = withSourceTimeout(
+      'canvas-assignments',
+      fetchCanvasUpcomingDeadlines(ses, { includeCompleted: true, startDate, endDate }).catch(() => []),
+      timeouts.assignmentsMs,
+      [] as ScheduleEvent[]
+    )
+
+    const activityPromise = withSourceTimeout(
+      'signed-up-activities',
+      fetchSignedUpActivities(ses, startDate, endDate).catch(err => {
+        console.warn('[schedule] 拉取已报名活动/讲座失败:', err)
+        return { events: [], partial: true }
+      }),
+      timeouts.activitiesMs,
+      { events: [] as ScheduleEvent[], partial: true }
+    )
+
+    // 快轨完成：立即推送日历 + 考试，不等最慢的 Canvas 作业或活动窗口
+    const [calOut, currentExamOut, termExamOut] = await Promise.all([
+      calPromise,
+      currentExamPromise,
+      termExamPromise
     ])
 
     if (calError === 'NEED_LOGIN') {
@@ -871,40 +1237,144 @@ export async function fetchAllScheduleEvents(
       }
     }
 
-    // 当显式传入跨学期/全年区间且校历已清空往期「课程」日历或缺少往期校历周次时，自动从教务网 (i.sjtu.edu.cn) 补全所有已修学期每日排课
-    let backfilledCourses: ScheduleEvent[] = []
-    let mergedWeeks = calRes.weeks
-    let partialBackfill = false
-    if (options?.startDate && options?.endDate) {
-      const backfill = await backfillMissingCourseEventsFromJiaowu(
-        ses,
-        calRes.weeks,
-        calRes.events,
-        options.startDate,
-        options.endDate
-      )
-      backfilledCourses = backfill.events
-      mergedWeeks = mergeScheduleWeeks(calRes.weeks, backfill.extraWeeks)
-      partialBackfill = backfill.partial
-    }
+    const calRes = calOut.value
+    const mergedExams = dedupeExamEvents([...currentExamOut.value, ...termExamOut.value.events]).filter(ev =>
+      isEventWithinRange(ev, startDate, endDate)
+    )
+    tagExamCourseConflicts(mergedExams, calRes.events)
 
-    let combinedCalEvents = calRes.events
-    if (backfilledCourses.length > 0) {
-      const seenCourseSlot = new Set(
-        calRes.events
-          .filter(ev => ev.type === 'course')
-          .map(ev => `${ev.title}|${ev.startTime}`)
-      )
-      const dedupedBackfill = backfilledCourses.filter(
-        ev => !seenCourseSlot.has(`${ev.title}|${ev.startTime}`)
-      )
-      combinedCalEvents = [...calRes.events, ...dedupedBackfill]
+    const partialSourcesSet = new Set<'calendar' | 'courses' | 'exams' | 'assignments' | 'activities'>()
+    if (calOut.timedOut) partialSourcesSet.add('calendar')
+    if (currentExamOut.timedOut || termExamOut.timedOut || termExamOut.value.partial) {
+      partialSourcesSet.add('exams')
+    }
+    const fastPartialSources = Array.from(partialSourcesSet)
+
+    console.log(
+      `[schedule] 年日历快轨就绪 events=${calRes.events.length + mergedExams.length} exams=${mergedExams.length} (${Date.now() - startedAt}ms)`
+    )
+    emitProgress({
+      stage: 'fast',
+      events: [...calRes.events, ...mergedExams],
+      weeks: calRes.weeks,
+      currentWeek: calRes.currentWeek,
+      semesterTitle: calRes.semesterTitle,
+      partial: fastPartialSources.length > 0 || undefined,
+      ...(fastPartialSources.length > 0 ? { partialSources: fastPartialSources } : {})
+    })
+
+    // 后台补全 1：往期教务排课（依赖 calRes，但绝不等待 Canvas 作业或活动）
+    const courseBackfillPromise = backfillMissingCourseEventsFromJiaowu(
+      ses,
+      calRes.weeks,
+      calRes.events,
+      startDate,
+      endDate
+    )
+      .catch(() => ({ events: [] as ScheduleEvent[], extraWeeks: [] as ScheduleWeek[], partial: true }))
+      .then(backfill => {
+        const seenCourseSlot = new Set(
+          calRes.events.filter(ev => ev.type === 'course').map(ev => `${ev.title}|${ev.startTime}`)
+        )
+        const dedupedBackfill = backfill.events.filter(
+          ev => !seenCourseSlot.has(`${ev.title}|${ev.startTime}`)
+        )
+        const mergedWeeksLocal = mergeScheduleWeeks(calRes.weeks, backfill.extraWeeks)
+        emitProgress({
+          stage: 'courses',
+          events: dedupedBackfill,
+          weeks: mergedWeeksLocal,
+          partial: backfill.partial || undefined,
+          ...(backfill.partial ? { partialSources: ['courses'] } : {})
+        })
+        return { dedupedBackfill, extraWeeks: backfill.extraWeeks, partial: backfill.partial }
+      })
+
+    // 后台补全 2：Canvas 历史+当前作业 DDL
+    const ddlStagePromise = ddlPromise.then(out => {
+      const filtered = out.value.filter(ev => isEventWithinRange(ev, startDate, endDate))
+      emitProgress({
+        stage: 'assignments',
+        events: filtered,
+        partial: out.timedOut || undefined,
+        ...(out.timedOut ? { partialSources: ['assignments'] } : {})
+      })
+      return { events: filtered, timedOut: out.timedOut }
+    })
+
+    // 后台补全 3：个人已报名讲座/活动
+    const activityStagePromise = activityPromise.then(out => {
+      const actPartial = out.timedOut || out.value.partial
+      emitProgress({
+        stage: 'activities',
+        events: out.value.events,
+        partial: actPartial || undefined,
+        ...(actPartial ? { partialSources: ['activities'] } : {})
+      })
+      return { events: out.value.events, partial: actPartial }
+    })
+
+    const [courseBackfill, ddlStage, activityStage] = await Promise.all([
+      courseBackfillPromise,
+      ddlStagePromise,
+      activityStagePromise
+    ])
+
+    if (courseBackfill.partial) partialSourcesSet.add('courses')
+    if (ddlStage.timedOut) partialSourcesSet.add('assignments')
+    if (activityStage.partial) partialSourcesSet.add('activities')
+    const partialSources = Array.from(partialSourcesSet)
+    const partialBackfill = partialSources.length > 0
+    const mergedWeeks = mergeScheduleWeeks(calRes.weeks, courseBackfill.extraWeeks)
+    let combinedCalEvents =
+      courseBackfill.dedupedBackfill.length > 0
+        ? [...calRes.events, ...courseBackfill.dedupedBackfill]
+        : calRes.events
+
+    // 合并个人已报名讲座/活动（按归一化标题 + 分钟级开始时间去重，匹配时补全链接与主办方信息）
+    if (activityStage.events.length > 0) {
+      const activityIndexByKey = new Map<string, number>()
+      combinedCalEvents.forEach((ev, idx) => {
+        if (ev.type === 'activity') {
+          activityIndexByKey.set(buildActivityDedupeKey(ev), idx)
+        }
+      })
+      const nextCalEvents = [...combinedCalEvents]
+      for (const act of activityStage.events) {
+        const key = buildActivityDedupeKey(act)
+        const existingIdx = activityIndexByKey.get(key)
+        if (existingIdx !== undefined) {
+          const prev = nextCalEvents[existingIdx]
+          nextCalEvents[existingIdx] = {
+            ...prev,
+            location: prev.location || act.location,
+            htmlUrl: prev.htmlUrl || act.htmlUrl,
+            description: prev.description
+              ? act.description && !prev.description.includes(act.description)
+                ? `${prev.description}\n${act.description}`
+                : prev.description
+              : act.description
+          }
+        } else {
+          activityIndexByKey.set(key, nextCalEvents.length)
+          nextCalEvents.push(act)
+        }
+      }
+      combinedCalEvents = nextCalEvents
     }
 
     // 为考试事件标注与日常排课的时段冲突
-    tagExamCourseConflicts(examEvents, combinedCalEvents)
+    tagExamCourseConflicts(mergedExams, combinedCalEvents)
 
-    const allEvents = [...combinedCalEvents, ...ddlEvents, ...examEvents]
+    const allEvents = [...combinedCalEvents, ...ddlStage.events, ...mergedExams]
+    console.log(
+      `[schedule] 年日历全量完成 events=${allEvents.length} ddl=${ddlStage.events.length} activities=${activityStage.events.length} partial=${partialBackfill}${partialBackfill ? ` sources=${partialSources.join(',')}` : ''} (${Date.now() - startedAt}ms)`
+    )
+    emitProgress({
+      stage: 'done',
+      partial: partialBackfill || undefined,
+      ...(partialBackfill ? { partialSources } : {})
+    })
 
     return {
       ok: true,
@@ -912,7 +1382,7 @@ export async function fetchAllScheduleEvents(
       weeks: mergedWeeks,
       currentWeek: calRes.currentWeek,
       semesterTitle: calRes.semesterTitle,
-      ...(partialBackfill ? { partial: true } : {})
+      ...(partialBackfill ? { partial: true, partialSources } : {})
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
@@ -928,6 +1398,12 @@ export async function fetchAllScheduleEvents(
   try {
     return await task
   } finally {
-    _inflightScheduleFetches.delete(dedupeKey)
+    if (_inflightScheduleFetches.get(dedupeKey) === task) {
+      _inflightScheduleFetches.delete(dedupeKey)
+      _scheduleProgressSubscribers.delete(dedupeKey)
+      _inflightFastSnapshots.delete(dedupeKey)
+    } else if (onProgress) {
+      _scheduleProgressSubscribers.get(dedupeKey)?.delete(onProgress)
+    }
   }
 }

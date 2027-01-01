@@ -109,6 +109,12 @@ export function registerAuthHandlers(): void {
       console.warn('[auth:solve-captcha] 无效的 dataUrl')
       return { ok: false, error: 'invalid_data_url' }
     }
+    if (dataUrl.length > 2 * 1024 * 1024) {
+      console.warn('[auth:solve-captcha] 验证码图片过大')
+      return { ok: false, error: 'payload_too_large' }
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10_000)
     try {
       const commaIdx = dataUrl.indexOf(',')
       const base64Str = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : dataUrl
@@ -120,7 +126,8 @@ export function registerAuthHandlers(): void {
       console.log(`[auth:solve-captcha] 正在向 geek.sjtu.edu.cn 请求验证码识别 (图片大小: ${buf.length} 字节)...`)
       const resp = await fetch('https://geek.sjtu.edu.cn/captcha-solver/', {
         method: 'POST',
-        body: formData
+        body: formData,
+        signal: controller.signal
       })
 
       if (!resp.ok) {
@@ -136,9 +143,11 @@ export function registerAuthHandlers(): void {
       console.warn('[auth:solve-captcha] 识别服务未返回识别结果:', data)
       return { ok: false, error: data.error || 'no_result' }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err)
+      const errMsg = err instanceof Error ? (err.name === 'AbortError' ? 'timeout' : err.message) : String(err)
       console.warn('[auth:solve-captcha] 请求异常:', errMsg)
       return { ok: false, error: errMsg }
+    } finally {
+      clearTimeout(timer)
     }
   })
 

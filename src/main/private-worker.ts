@@ -139,10 +139,20 @@ export async function startEmbeddedDevWorker(startPort = 6880, maxPort = 6889): 
 
         if (pathname === '/api/tasks' && req.method === 'POST') {
           let rawBody = ''
+          let bodyTooLarge = false
+          const MAX_DEV_BODY_BYTES = 1024 * 1024
           req.on('data', chunk => {
+            if (bodyTooLarge) return
             rawBody += chunk
+            if (Buffer.byteLength(rawBody, 'utf8') > MAX_DEV_BODY_BYTES) {
+              bodyTooLarge = true
+              res.writeHead(413, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }))
+              req.destroy()
+            }
           })
           req.on('end', () => {
+            if (bodyTooLarge) return
             try {
               const payload = JSON.parse(rawBody || '{}') as Partial<PrivateWorkerTaskPayload>
               const taskId = payload.taskId || `task_dev_${Date.now()}`
@@ -187,10 +197,20 @@ export async function startEmbeddedDevWorker(startPort = 6880, maxPort = 6889): 
 
         if (pathname === '/api/tasks/batch-status' && req.method === 'POST') {
           let rawBody = ''
+          let bodyTooLarge = false
+          const MAX_DEV_BODY_BYTES = 1024 * 1024
           req.on('data', chunk => {
+            if (bodyTooLarge) return
             rawBody += chunk
+            if (Buffer.byteLength(rawBody, 'utf8') > MAX_DEV_BODY_BYTES) {
+              bodyTooLarge = true
+              res.writeHead(413, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }))
+              req.destroy()
+            }
           })
           req.on('end', () => {
+            if (bodyTooLarge) return
             try {
               const parsed = JSON.parse(rawBody || '{}') as { taskIds?: string[] }
               const taskIds = Array.isArray(parsed.taskIds) ? parsed.taskIds : []
@@ -265,6 +285,9 @@ export async function startEmbeddedDevWorker(startPort = 6880, maxPort = 6889): 
             res.writeHead(403, { 'Content-Type': 'application/json' })
             return res.end(JSON.stringify({ ok: false, error: '安全拦截：仅允许代理交大官方域名' }))
           }
+          const abortCtrl = new AbortController()
+          const onClientClose = (): void => { abortCtrl.abort() }
+          req.once('close', onClientClose)
           try {
             const forwardHeaders: Record<string, string> = {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) SJTU-Downloader-Worker/1.0',
@@ -272,7 +295,7 @@ export async function startEmbeddedDevWorker(startPort = 6880, maxPort = 6889): 
             }
             if (req.headers.range) forwardHeaders['Range'] = req.headers.range
             if (req.headers.referer) forwardHeaders['Referer'] = req.headers.referer
-            const upstream = await fetch(targetUrl, { method: 'GET', headers: forwardHeaders })
+            const upstream = await fetch(targetUrl, { method: 'GET', headers: forwardHeaders, signal: abortCtrl.signal })
             const respHeaders: Record<string, string> = {
               'Access-Control-Allow-Origin': '*'
             }
@@ -284,16 +307,36 @@ export async function startEmbeddedDevWorker(startPort = 6880, maxPort = 6889): 
             res.writeHead(upstream.status, respHeaders)
             if (!upstream.body) return res.end()
             const reader = upstream.body.getReader()
-            while (true) {
+            while (!abortCtrl.signal.aborted && !res.destroyed) {
               const { done, value } = await reader.read()
               if (done) break
-              res.write(Buffer.from(value))
+              if (!res.write(Buffer.from(value))) {
+                await new Promise<void>(resolve => {
+                  const doneWait = (): void => {
+                    res.removeListener('drain', doneWait)
+                    res.removeListener('close', doneWait)
+                    resolve()
+                  }
+                  res.once('drain', doneWait)
+                  res.once('close', doneWait)
+                })
+              }
             }
-            return res.end()
+            if (abortCtrl.signal.aborted) {
+              await reader.cancel().catch(() => undefined)
+            }
+            if (!res.writableEnded) return res.end()
+            return
           } catch (proxyErr) {
+            if (abortCtrl.signal.aborted || res.headersSent) {
+              if (!res.writableEnded) res.end()
+              return
+            }
             res.writeHead(502, { 'Content-Type': 'application/json' })
             const errMsg = proxyErr instanceof Error ? proxyErr.message : '代理请求异常'
             return res.end(JSON.stringify({ ok: false, error: errMsg }))
+          } finally {
+            req.removeListener('close', onClientClose)
           }
         }
 

@@ -5,6 +5,10 @@ import type { AiChatMessage, AiLectureSession } from '../../shared/types'
 
 const MAX_STORED_SESSIONS = 80
 const MAX_MESSAGES_PER_SESSION = 60
+const MAX_MESSAGE_CONTENT_CHARS = 100_000
+const MAX_THINKING_CHARS = 40_000
+const MAX_TOOL_TRACES_PER_MESSAGE = 50
+const MAX_TOOL_PREVIEW_CHARS = 1_000
 
 interface PersistedSessionsFile {
   version: 1
@@ -20,14 +24,15 @@ function sanitizeMessage(raw: unknown): AiChatMessage | null {
   const msg: AiChatMessage = {
     id: r.id,
     role: r.role,
-    content: r.content,
+    content: r.content.slice(0, MAX_MESSAGE_CONTENT_CHARS),
     createdAt: typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : Date.now()
   }
-  if (typeof r.thinking === 'string' && r.thinking) msg.thinking = r.thinking
+  if (typeof r.thinking === 'string' && r.thinking) msg.thinking = r.thinking.slice(0, MAX_THINKING_CHARS)
   if (typeof r.thinkingSec === 'number' && Number.isFinite(r.thinkingSec)) msg.thinkingSec = r.thinkingSec
   if (typeof r.model === 'string' && r.model) msg.model = r.model
   if (Array.isArray(r.toolTraces)) {
     const traces = r.toolTraces
+      .slice(-MAX_TOOL_TRACES_PER_MESSAGE)
       .filter((t): t is NonNullable<AiChatMessage['toolTraces']>[number] => {
         if (!t || typeof t !== 'object') return false
         const o = t as Record<string, unknown>
@@ -38,7 +43,11 @@ function sanitizeMessage(raw: unknown): AiChatMessage | null {
           (o.status === 'running' || o.status === 'done' || o.status === 'error')
         )
       })
-      .map(t => ({ ...t, status: t.status === 'running' ? ('done' as const) : t.status }))
+      .map(t => ({
+        ...t,
+        status: t.status === 'running' ? ('done' as const) : t.status,
+        ...(typeof t.outputPreview === 'string' ? { outputPreview: t.outputPreview.slice(0, MAX_TOOL_PREVIEW_CHARS) } : {})
+      }))
     if (traces.length > 0) msg.toolTraces = traces
   }
   return msg
@@ -121,7 +130,7 @@ export class LectureChatMemoryStore {
       await fs.mkdir(dir, { recursive: true })
       const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`
       try {
-        await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8')
+        await fs.writeFile(tmpPath, JSON.stringify(payload), 'utf-8')
         await fs.rename(tmpPath, this.filePath)
       } catch (err) {
         await fs.unlink(tmpPath).catch(() => undefined)

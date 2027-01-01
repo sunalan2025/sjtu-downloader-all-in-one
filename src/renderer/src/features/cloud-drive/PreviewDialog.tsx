@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { formatBytes, formatDate } from '@shared/utils'
 import { Button, Dialog } from '../../components/ui'
+import { isAudioFile, isImageFile, isVideoFile } from '../file-manager/files'
 import { FileIcon, type FileSelection } from './FileViews'
 
 export function PreviewDialog({
@@ -16,10 +17,9 @@ export function PreviewDialog({
 }) {
   const [url, setUrl] = useState('')
   const [error, setError] = useState('')
-  const ext = file.item.name.split('.').pop()?.toLowerCase() ?? ''
-  const image = /^(png|jpg|jpeg|gif|webp|bmp|avif)$/.test(ext)
-  const video = /^(mp4|webm|mov)$/.test(ext)
-  const audio = /^(mp3|wav|m4a|ogg|flac)$/.test(ext)
+  const image = isImageFile(file.item)
+  const video = isVideoFile(file.item)
+  const audio = isAudioFile(file.item)
   const previewable = image || video || audio
   useEffect(() => {
     let cancelled = false

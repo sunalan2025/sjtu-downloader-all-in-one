@@ -1,12 +1,17 @@
 import { app } from 'electron'
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import { appendFile, appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AppLogEntry, AppLogLevel } from '../../shared/types'
 
 const MAX_MEMORY_ENTRIES = 600
 const MAX_LOG_FILE_BYTES = 2 * 1024 * 1024 // 2MB 自动轮转
+const FLUSH_INTERVAL_MS = 100
 
 const memoryEntries: AppLogEntry[] = []
+const pendingDiskLines: string[] = []
+let flushTimer: ReturnType<typeof setTimeout> | null = null
+let flushingDisk = false
+let cachedLogFileSize: number | null = null
 let loggerInstalled = false
 let logFilePathCache: string | null = null
 let rawConsoleLog: typeof console.log = console.log.bind(console)
@@ -83,11 +88,12 @@ function resolveLogFilePath(): string {
   return logFilePathCache
 }
 
-function rotateIfNeeded(filePath: string): void {
+function rotateIfNeeded(filePath: string, incomingBytes = 0): void {
   try {
-    if (!existsSync(filePath)) return
-    const st = statSync(filePath)
-    if (st.size < MAX_LOG_FILE_BYTES) return
+    if (cachedLogFileSize === null) {
+      cachedLogFileSize = existsSync(filePath) ? statSync(filePath).size : 0
+    }
+    if (cachedLogFileSize + incomingBytes < MAX_LOG_FILE_BYTES) return
     const backup = `${filePath}.1`
     if (existsSync(backup)) {
       try {
@@ -96,9 +102,55 @@ function rotateIfNeeded(filePath: string): void {
         /* ignore */
       }
     }
-    renameSync(filePath, backup)
+    if (existsSync(filePath)) {
+      renameSync(filePath, backup)
+    }
+    cachedLogFileSize = 0
   } catch {
     /* ignore */
+  }
+}
+
+function scheduleDiskFlush(): void {
+  if (flushTimer || flushingDisk) return
+  flushTimer = setTimeout(() => {
+    flushTimer = null
+    if (pendingDiskLines.length === 0 || flushingDisk) return
+    const batch = pendingDiskLines.splice(0, pendingDiskLines.length).join('')
+    const byteLen = Buffer.byteLength(batch, 'utf8')
+    flushingDisk = true
+    try {
+      const filePath = resolveLogFilePath()
+      rotateIfNeeded(filePath, byteLen)
+      cachedLogFileSize = (cachedLogFileSize ?? 0) + byteLen
+      appendFile(filePath, batch, 'utf8', () => {
+        flushingDisk = false
+        if (pendingDiskLines.length > 0) scheduleDiskFlush()
+      })
+    } catch {
+      flushingDisk = false
+      /* 单元测试或只读环境静默忽略磁盘写入失败 */
+    }
+  }, FLUSH_INTERVAL_MS)
+  flushTimer.unref?.()
+}
+
+/** 崩溃或应用退出前同步落盘所有缓冲日志，避免丢失最后关键记录 */
+export function flushLogsSync(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  if (pendingDiskLines.length === 0) return
+  const batch = pendingDiskLines.splice(0, pendingDiskLines.length).join('')
+  const byteLen = Buffer.byteLength(batch, 'utf8')
+  try {
+    const filePath = resolveLogFilePath()
+    rotateIfNeeded(filePath, byteLen)
+    appendFileSync(filePath, batch, 'utf8')
+    cachedLogFileSize = (cachedLogFileSize ?? 0) + byteLen
+  } catch {
+    /* 单元测试或只读环境静默忽略磁盘写入失败 */
   }
 }
 
@@ -122,13 +174,12 @@ export function appendLogEntry(
   }
 
   if (opts.writeToDisk !== false) {
-    try {
-      const filePath = resolveLogFilePath()
-      rotateIfNeeded(filePath)
-      const line = `[${new Date(ts).toISOString()}] [${level.toUpperCase()}] [${entry.scope}] ${entry.message}\n`
-      appendFileSync(filePath, line, 'utf8')
-    } catch {
-      /* 单元测试或只读环境静默忽略磁盘写入失败 */
+    const line = `[${new Date(ts).toISOString()}] [${level.toUpperCase()}] [${entry.scope}] ${entry.message}\n`
+    pendingDiskLines.push(line)
+    if (level === 'error' && pendingDiskLines.length >= 20) {
+      flushLogsSync()
+    } else {
+      scheduleDiskFlush()
     }
   }
   return entry
@@ -159,7 +210,7 @@ export function logAppOperation(
  * 1. 给 npm run dev 控制台输出加上清晰时间戳；
  * 2. 将所有 console.log/warn/error 与未捕获异常统一脱敏写入环形内存与本地滚动日志。
  */
-export function installGlobalLogger(): void {
+export function installGlobalLogger(opts?: { registerProcessHandlers?: boolean }): void {
   if (loggerInstalled) return
   loggerInstalled = true
 
@@ -181,16 +232,20 @@ export function installGlobalLogger(): void {
   console.warn = wrap('warn', rawConsoleWarn)
   console.error = wrap('error', rawConsoleError)
 
-  process.on('uncaughtException', err => {
-    appendLogEntry('error', 'uncaught', err?.stack || String(err))
-    rawConsoleError(`[${formatClockTime(Date.now())}] [ERROR] [uncaught]`, err)
-  })
+  if (opts?.registerProcessHandlers !== false) {
+    process.on('uncaughtException', err => {
+      appendLogEntry('error', 'uncaught', err?.stack || String(err))
+      flushLogsSync()
+      rawConsoleError(`[${formatClockTime(Date.now())}] [ERROR] [uncaught]`, err)
+    })
 
-  process.on('unhandledRejection', reason => {
-    const msg = reason instanceof Error ? reason.stack || reason.message : String(reason)
-    appendLogEntry('error', 'rejection', msg)
-    rawConsoleError(`[${formatClockTime(Date.now())}] [ERROR] [rejection]`, reason)
-  })
+    process.on('unhandledRejection', reason => {
+      const msg = reason instanceof Error ? reason.stack || reason.message : String(reason)
+      appendLogEntry('error', 'rejection', msg)
+      flushLogsSync()
+      rawConsoleError(`[${formatClockTime(Date.now())}] [ERROR] [rejection]`, reason)
+    })
+  }
 }
 
 export function getRecentSanitizedLogs(limit = 200): AppLogEntry[] {

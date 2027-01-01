@@ -71,12 +71,17 @@ export async function submitDownloadBatch(
   // both 模式建立镜像映射（增量合并现有镜像；非 both 时保留既有映射，防冲掉后台已在传任务）。
   // 合并前先剪枝：两侧均终态的镜像关系已无统计价值，残留只会污染后续单模式批次
   // （TransferCenter 聚合 / skip-done 判断会查到陈旧 error 镜像），到终态即剪。
+  const createdPairs: Record<string, string> = {}
   if (opts.isBothMode) {
     const pairs: Record<string, string> = pruneSettledLinks(
       opts.existingCloudLinkedIds ?? store.cloudLinkedIds,
       store.progress
     )
-    for (const spec of specs) pairs[spec.taskId] = spec.taskId + '_cloud'
+    for (const spec of specs) {
+      const cloudId = spec.taskId + '_cloud'
+      pairs[spec.taskId] = cloudId
+      createdPairs[spec.taskId] = cloudId
+    }
     store.setCloudLinkedIds(pairs)
   }
 
@@ -90,18 +95,29 @@ export async function submitDownloadBatch(
   }
 
   if (!result.ok) {
-    // 回滚：仅清掉本批次刚建立的镜像 + 每任务标 error（渲染端可见失败原因）
+    // 回滚：基于最新 store.cloudLinkedIds 仅移除本批次建立的镜像键，避免覆盖并发提交新增的映射
+    const freshStore = useAppStore.getState()
     if (opts.isBothMode) {
-      if (opts.existingCloudLinkedIds) {
-        store.setCloudLinkedIds(opts.existingCloudLinkedIds)
-      } else {
-        const next = { ...store.cloudLinkedIds }
-        for (const spec of specs) delete next[spec.taskId]
-        store.setCloudLinkedIds(next)
+      const next = { ...freshStore.cloudLinkedIds }
+      let changed = false
+      for (const [tid, cloudId] of Object.entries(createdPairs)) {
+        if (next[tid] === cloudId) {
+          delete next[tid]
+          changed = true
+        }
       }
+      if (opts.existingCloudLinkedIds) {
+        for (const [tid, cloudId] of Object.entries(opts.existingCloudLinkedIds)) {
+          if (!(tid in createdPairs) && !(tid in next)) {
+            next[tid] = cloudId
+            changed = true
+          }
+        }
+      }
+      if (changed) freshStore.setCloudLinkedIds(next)
     }
     for (const spec of specs) {
-      store.applyProgress({
+      freshStore.applyProgress({
         taskId: spec.taskId,
         state: 'error',
         received: 0,

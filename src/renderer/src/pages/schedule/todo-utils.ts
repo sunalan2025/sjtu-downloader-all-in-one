@@ -1,11 +1,151 @@
 import type { ScheduleEvent, TodoItem } from '@shared/types'
+import { cleanParenthesesInTitle } from '@shared/utils'
+
+export type CountdownTier = 'critical' | 'warning' | 'calm' | 'muted' | 'none'
+
+export interface CountdownBadgeInfo {
+  label: string
+  tier: CountdownTier
+}
+
+export interface FormattedScheduleCardText {
+  primaryTitle: string
+  secondaryCourse?: string
+}
+
+function normalizeDedupToken(raw?: string | null): string {
+  if (!raw) return ''
+  return cleanParenthesesInTitle(raw)
+    .replace(/（[^）]*）|\([^)]*\)/g, '')
+    .replace(/\d+班/g, '')
+    .replace(/[\s·\-_:：,，。/]+/g, '')
+    .trim()
+    .toLowerCase()
+}
+
+/**
+ * 清洗日程/待办展示标题：剥离 [考试]/[作业] 等冗余前缀，提取考试类型并格式化为「类型 · 课程名」，
+ * 若主标题已包含课程名则自动省略副标题中的重复课程名，避免双行重复。
+ */
+export function formatScheduleCardDisplay(input: {
+  title?: string | null
+  courseName?: string | null
+  source?: TodoItem['source'] | 'course' | 'activity'
+  examType?: string | null
+}): FormattedScheduleCardText {
+  const rawTitle = typeof input.title === 'string' ? input.title.trim() : ''
+  const rawCourse = typeof input.courseName === 'string' ? input.courseName.trim() : ''
+  const cleanCourse = rawCourse ? cleanParenthesesInTitle(rawCourse).trim() || rawCourse : ''
+
+  // 剥离前导方括号标签（如 [考试]、[作业]、[待办]）
+  let stripped = rawTitle
+    .replace(/^(?:[[【]\s*(?:考试|作业|待办|讲座|活动|课程|DDL)\s*[\]】]\s*)+/i, '')
+    .trim()
+
+  if (input.source === 'exam') {
+    // 提取尾部括号内的考试类别（如 "(期末考试)"、"（期中随堂考）"）
+    let examLabel = typeof input.examType === 'string' ? input.examType.trim() : ''
+    const trailingExamMatch = stripped.match(/\s*[（(]([^()（）]*(?:考|测验|答辩)[^()（）]*)[)）]\s*$/)
+    if (trailingExamMatch) {
+      if (!examLabel) examLabel = trailingExamMatch[1].trim()
+      stripped = stripped.slice(0, trailingExamMatch.index).trim()
+    }
+    const cleanSubject = stripped ? cleanParenthesesInTitle(stripped).trim() || stripped : ''
+    const isGenericExamTitle = /^(?:期末|期中|随堂|补考|缓考)?(?:考试|测验)?$/.test(cleanSubject)
+    if (!examLabel && isGenericExamTitle && cleanSubject) {
+      examLabel = cleanSubject
+    }
+
+    const subject = !isGenericExamTitle && cleanSubject ? cleanSubject : cleanCourse
+    const primaryTitle =
+      examLabel && subject
+        ? subject.includes(examLabel)
+          ? subject
+          : `${examLabel} · ${subject}`
+        : subject || examLabel || '考试安排'
+
+    const primaryToken = normalizeDedupToken(primaryTitle)
+    const courseToken = normalizeDedupToken(cleanCourse)
+    const courseBaseToken = normalizeDedupToken(cleanCourse.split(/\s+/)[0])
+    const isCourseAlreadyCovered =
+      !courseToken ||
+      primaryToken.includes(courseToken) ||
+      courseToken.includes(primaryToken) ||
+      (courseBaseToken.length >= 2 && primaryToken.includes(courseBaseToken))
+
+    return {
+      primaryTitle,
+      secondaryCourse: isCourseAlreadyCovered ? undefined : cleanCourse
+    }
+  }
+
+  // 非考试条目：规范「XX作业-具体名称」为「XX作业 · 具体名称」
+  if (stripped) {
+    stripped = stripped.replace(/^(.+?作业)\s*[-—–]\s*(.+)$/, '$1 · $2').trim()
+  }
+  const primaryTitle = stripped || cleanCourse || '未命名日程'
+  const primaryToken = normalizeDedupToken(primaryTitle)
+  const courseToken = normalizeDedupToken(cleanCourse)
+  const courseBaseToken = normalizeDedupToken(cleanCourse.split(/\s+/)[0])
+  const isCourseAlreadyCovered =
+    !courseToken ||
+    primaryToken.includes(courseToken) ||
+    (courseBaseToken.length >= 3 && primaryToken.includes(courseBaseToken))
+
+  return {
+    primaryTitle,
+    secondaryCourse: isCourseAlreadyCovered ? undefined : cleanCourse
+  }
+}
+
+/**
+ * 计算右侧倒计时胶囊的展示文案与紧迫度分级：
+ * - critical: 已逾期或 ≤3 天（高对比暖红/橙）
+ * - warning: 4–7 天（柔和琥珀/暖红）
+ * - calm: >7 天（浅蓝或中性浅灰）
+ * - muted: 考试已结束
+ */
+export function getCountdownTier(
+  dueAt?: string,
+  now = Date.now(),
+  source?: TodoItem['source']
+): CountdownBadgeInfo {
+  const dueMs = parseTodoDueMs(dueAt)
+  if (dueMs === null) return { label: '', tier: 'none' }
+
+  const base = formatTodoCountdown(dueAt, now, source)
+  const diffMs = dueMs - now
+  if (diffMs < 0) {
+    return source === 'exam'
+      ? { label: base.label, tier: 'muted' }
+      : { label: base.label, tier: 'critical' }
+  }
+
+  const remainingDays = diffMs / 86_400_000
+  if (remainingDays <= 3) return { label: base.label, tier: 'critical' }
+  if (remainingDays <= 7) return { label: base.label, tier: 'warning' }
+  return { label: base.label, tier: 'calm' }
+}
 
 /**
  * 解析截止日期字符串为毫秒时间戳；兼容 "YYYY-MM-DD HH:mm" 与 ISO-8601。
  */
 export function parseTodoDueMs(dueAt?: string): number | null {
   if (!dueAt) return null
-  const normalized = dueAt.trim().includes('T') ? dueAt.trim() : dueAt.trim().replace(' ', 'T')
+  const trimmed = dueAt.trim()
+  if (!trimmed) return null
+  // 纯日期字符串按本地当日 23:59:59.999 解析，避免 JS 默认按 UTC 零点解析造成早 8 小时过期
+  const dateOnly = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (dateOnly) {
+    const year = Number(dateOnly[1])
+    const month = Number(dateOnly[2])
+    const day = Number(dateOnly[3])
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return new Date(year, month - 1, day, 23, 59, 59, 999).getTime()
+    }
+    return null
+  }
+  const normalized = trimmed.includes('T') ? trimmed : trimmed.replace(' ', 'T')
   const ms = Date.parse(normalized)
   return Number.isFinite(ms) ? ms : null
 }

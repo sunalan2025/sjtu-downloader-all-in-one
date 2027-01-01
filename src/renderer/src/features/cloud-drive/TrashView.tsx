@@ -6,7 +6,7 @@ import { NetdiskViewModeSwitch } from '../../components/DownloadUI'
 import { Toast } from '../../components/Toast'
 import { FloatingDock } from '../../components/FloatingDock'
 import { IconArrowLeft } from '../../components/Icons'
-import { useToast } from '../../hooks/useToast'
+import { useToast, type ToastType } from '../../hooks/useToast'
 import { SelectionSurface } from '../file-manager/SelectionSurface'
 import { FileIcon } from './FileViews'
 
@@ -20,13 +20,14 @@ export function TrashView({
   onChanged
 }: {
   onBack: () => void
-  onChanged?: (message: string) => void
+  onChanged?: (message: string, type?: ToastType) => void
 }) {
   const [page, setPage] = useState(1)
   const [revision, setRevision] = useState(0)
   const [items, setItems] = useState<CloudTrashItem[]>([])
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [mode, setMode] = useState<'list' | 'grid'>(() => {
@@ -56,7 +57,7 @@ export function TrashView({
   useEffect(() => {
     let cancelled = false
     setLoading(true)
-    hideToast()
+    setLoadError('')
     setSelected(new Set())
     void window.api.cloudpan
       .listTrash(page)
@@ -71,7 +72,13 @@ export function TrashView({
         setTotal(res.data.totalNum)
       })
       .catch(err => {
-        if (!cancelled) showToast(err instanceof Error ? err.message : '读取失败', 'error', 5000)
+        if (!cancelled) {
+          const message = err instanceof Error ? err.message : '读取失败'
+          setItems([])
+          setTotal(0)
+          setLoadError(message)
+          showToast(message, 'error', 5000)
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -79,7 +86,7 @@ export function TrashView({
     return () => {
       cancelled = true
     }
-  }, [page, revision, hideToast, showToast])
+  }, [page, revision, showToast])
 
   // 回收站列表项
   const filteredItems = items
@@ -94,20 +101,35 @@ export function TrashView({
     }
   }
 
-  // 批量还原
+  // 批量还原（分批限流并发）
   const handleBatchRestore = async () => {
-    const targets = filteredItems.filter(it => selected.has(it.id))
+    const targets = filteredItems.filter(it => selected.has(it.id) && it.canRestore)
     if (!targets.length || lock.current) return
     lock.current = true
     setBusy(true)
     hideToast()
     try {
-      const results = await Promise.allSettled(targets.map(it => window.api.cloudpan.restoreTrash(it.id)))
-      const succeeded = results.filter(r => r.status === 'fulfilled' && r.value.ok).length
+      const CHUNK = 10
+      let succeeded = 0
+      let firstError = ''
+      for (let i = 0; i < targets.length; i += CHUNK) {
+        const slice = targets.slice(i, i + CHUNK)
+        const results = await Promise.allSettled(slice.map(it => window.api.cloudpan.restoreTrash(it.id)))
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value.ok) succeeded++
+          else if (!firstError) {
+            firstError = r.status === 'rejected'
+              ? (r.reason instanceof Error ? r.reason.message : String(r.reason))
+              : (r.value.error || '还原失败')
+          }
+        }
+      }
       const failed = targets.length - succeeded
-      const msg = `已恢复 ${succeeded} 个项目${failed > 0 ? `（${failed} 项失败）` : ''}`
-      showToast(msg, failed > 0 && succeeded === 0 ? 'error' : 'success')
-      onChanged?.(msg)
+      const detail = failed > 0 ? `（${failed} 项失败${firstError ? `：${firstError}` : ''}）` : ''
+      const msg = `已恢复 ${succeeded} 个项目${detail}`
+      const toastType: ToastType = succeeded === 0 ? 'error' : failed > 0 ? 'info' : 'success'
+      showToast(msg, toastType, failed > 0 ? 5000 : 4000)
+      if (succeeded > 0) onChanged?.(msg, toastType)
       setSelected(new Set())
       setRevision(r => r + 1)
     } catch (err) {
@@ -118,20 +140,36 @@ export function TrashView({
     }
   }
 
-  // 批量永久删除
-  const handleBatchPurge = async (targets: CloudTrashItem[]) => {
+  // 批量永久删除（分批限流并发）
+  const handleBatchPurge = async (rawTargets: CloudTrashItem[]) => {
+    const targets = rawTargets.filter(it => it.canDelete)
     if (!targets.length || lock.current) return
     lock.current = true
     setBusy(true)
     hideToast()
     setConfirmAction(null)
     try {
-      const results = await Promise.allSettled(targets.map(it => window.api.cloudpan.purgeTrash(it.id)))
-      const succeeded = results.filter(r => r.status === 'fulfilled' && r.value.ok).length
+      const CHUNK = 10
+      let succeeded = 0
+      let firstError = ''
+      for (let i = 0; i < targets.length; i += CHUNK) {
+        const slice = targets.slice(i, i + CHUNK)
+        const results = await Promise.allSettled(slice.map(it => window.api.cloudpan.purgeTrash(it.id)))
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value.ok) succeeded++
+          else if (!firstError) {
+            firstError = r.status === 'rejected'
+              ? (r.reason instanceof Error ? r.reason.message : String(r.reason))
+              : (r.value.error || '删除失败')
+          }
+        }
+      }
       const failed = targets.length - succeeded
-      const msg = `已永久删除 ${succeeded} 个项目${failed > 0 ? `（${failed} 项失败）` : ''}`
-      showToast(msg, failed > 0 && succeeded === 0 ? 'error' : 'success')
-      onChanged?.(msg)
+      const detail = failed > 0 ? `（${failed} 项失败${firstError ? `：${firstError}` : ''}）` : ''
+      const msg = `已永久删除 ${succeeded} 个项目${detail}`
+      const toastType: ToastType = succeeded === 0 ? 'error' : failed > 0 ? 'info' : 'success'
+      showToast(msg, toastType, failed > 0 ? 5000 : 4000)
+      if (succeeded > 0) onChanged?.(msg, toastType)
       setSelected(new Set())
       setRevision(r => r + 1)
     } catch (err) {
@@ -150,9 +188,11 @@ export function TrashView({
     hideToast()
     setConfirmAction(null)
     try {
+      const owner = await window.api.cloudpan.getCachedToken().catch(() => null)
       const seenIds = new Set<string>()
       const allIds: string[] = []
       let curPage = 1
+      let truncated = false
       while (true) {
         const pageRes = await window.api.cloudpan.listTrash(curPage)
         if (!pageRes.ok || !pageRes.data) {
@@ -160,29 +200,54 @@ export function TrashView({
         }
         const batch = pageRes.data.contents || []
         for (const it of batch) {
-          if (it.id && !seenIds.has(it.id)) {
+          if (it.id && it.canDelete && !seenIds.has(it.id)) {
             seenIds.add(it.id)
             allIds.push(it.id)
           }
         }
         const totalItems = pageRes.data.totalNum || allIds.length
-        if (batch.length === 0 || allIds.length >= totalItems || curPage >= 200) break
+        if (batch.length === 0 || seenIds.size >= totalItems) break
+        if (curPage >= 200) {
+          truncated = true
+          break
+        }
         curPage += 1
       }
 
       let succeeded = 0
+      let abortedByAccountSwitch = false
+      let firstError = ''
       const CHUNK = 10
       for (let i = 0; i < allIds.length; i += CHUNK) {
+        if (!owner || (await window.api.cloudpan.getCachedToken().catch(() => null)) !== owner) {
+          abortedByAccountSwitch = true
+          break
+        }
         const slice = allIds.slice(i, i + CHUNK)
         const results = await Promise.allSettled(slice.map(id => window.api.cloudpan.purgeTrash(id)))
-        succeeded += results.filter(r => r.status === 'fulfilled' && r.value.ok).length
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value.ok) succeeded++
+          else if (!firstError) {
+            firstError = r.status === 'rejected'
+              ? (r.reason instanceof Error ? r.reason.message : String(r.reason))
+              : (r.value.error || '删除失败')
+          }
+        }
       }
 
+      const suffix = abortedByAccountSwitch
+        ? '（云盘账号已切换，其余清空未执行）'
+        : truncated
+          ? '（已达到 200 页单次上限，其余项目请再次清空）'
+          : firstError
+            ? `（${firstError}）`
+            : ''
       const msg = succeeded < allIds.length
-        ? `已清空 ${succeeded}/${allIds.length} 项（部分项目清空失败）`
-        : `已清空回收站共 ${succeeded} 项`
-      showToast(msg, succeeded === allIds.length ? 'success' : 'error', succeeded === allIds.length ? 4000 : 5000)
-      onChanged?.(msg)
+        ? `已清空 ${succeeded}/${allIds.length} 项（部分项目清空失败）${suffix}`
+        : `已清空回收站共 ${succeeded} 项${suffix}`
+      const toastType: ToastType = succeeded === 0 && allIds.length > 0 ? 'error' : (succeeded < allIds.length || abortedByAccountSwitch || truncated ? 'info' : 'success')
+      showToast(msg, toastType, toastType === 'success' ? 4000 : 5000)
+      if (succeeded > 0) onChanged?.(msg, toastType)
       setSelected(new Set())
       setPage(1)
       setRevision(r => r + 1)
@@ -206,7 +271,7 @@ export function TrashView({
       if (!res.ok) throw new Error(res.error || '还原失败')
       const msg = `已恢复「${item.name}」`
       showToast(msg, 'success')
-      onChanged?.(msg)
+      onChanged?.(msg, 'success')
       setRevision(r => r + 1)
     } catch (err) {
       showToast(err instanceof Error ? err.message : '还原失败', 'error', 5000)
@@ -229,14 +294,14 @@ export function TrashView({
       if (selected.size > 0) {
         event.preventDefault()
         setSelected(new Set())
-      } else {
+      } else if (!busy) {
         event.preventDefault()
         onBack()
       }
-    } else if (key === 'delete' && selected.size > 0) {
+    } else if (key === 'delete' && selected.size > 0 && !busy) {
       event.preventDefault()
-      const targets = filteredItems.filter(it => selected.has(it.id))
-      setConfirmAction({ type: 'purge-selected', items: targets })
+      const targets = filteredItems.filter(it => selected.has(it.id) && it.canDelete)
+      if (targets.length > 0) setConfirmAction({ type: 'purge-selected', items: targets })
     }
   }
 
@@ -304,6 +369,18 @@ export function TrashView({
         >
           {loading ? (
             <EmptyState title="正在读取回收站…">正在拉取已删除文件列表，请稍候。</EmptyState>
+          ) : loadError ? (
+            <EmptyState title="读取失败">
+              <p className="mb-3 break-all text-danger">{loadError}</p>
+              <Button
+                onClick={() => {
+                  hideToast()
+                  setRevision(r => r + 1)
+                }}
+              >
+                重试
+              </Button>
+            </EmptyState>
           ) : !filteredItems.length ? (
             <EmptyState title="回收站为空">
               没有被删除的文件或文件夹。
@@ -428,13 +505,25 @@ export function TrashView({
 
         {/* 底栏分页控制 */}
         <div className="flex shrink-0 items-center justify-center gap-3 border-t border-bd bg-surface-1 p-3">
-          <Button disabled={busy || loading || page <= 1} onClick={() => setPage(p => p - 1)}>
+          <Button
+            disabled={busy || loading || page <= 1}
+            onClick={() => {
+              hideToast()
+              setPage(p => p - 1)
+            }}
+          >
             上一页
           </Button>
           <span className="font-mono text-xs text-text-3">
             第 {page} 页 · 共 {totalPages} 页{total > 0 ? ` (共 ${total} 项)` : ''}
           </span>
-          <Button disabled={busy || loading || page >= totalPages} onClick={() => setPage(p => p + 1)}>
+          <Button
+            disabled={busy || loading || page >= totalPages}
+            onClick={() => {
+              hideToast()
+              setPage(p => p + 1)
+            }}
+          >
             下一页
           </Button>
         </div>
@@ -552,7 +641,7 @@ export function TrashView({
         <Button
           variant="primary"
           className="shrink-0 whitespace-nowrap"
-          disabled={busy}
+          disabled={busy || !filteredItems.some(it => selected.has(it.id) && it.canRestore)}
           onClick={() => void handleBatchRestore()}
           title="将所选文件还原至原路径"
         >
@@ -561,10 +650,10 @@ export function TrashView({
         <Button
           variant="danger"
           className="shrink-0 whitespace-nowrap"
-          disabled={busy}
+          disabled={busy || !filteredItems.some(it => selected.has(it.id) && it.canDelete)}
           onClick={() => {
-            const targets = filteredItems.filter(it => selected.has(it.id))
-            setConfirmAction({ type: 'purge-selected', items: targets })
+            const targets = filteredItems.filter(it => selected.has(it.id) && it.canDelete)
+            if (targets.length > 0) setConfirmAction({ type: 'purge-selected', items: targets })
           }}
           title="彻底删除所选文件，无法恢复"
         >

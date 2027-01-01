@@ -1,11 +1,25 @@
 import type { CloudOperationResult } from '@shared/cloud-drive'
 import { Button } from '../../components/ui'
-export function OperationResults({ results, onClear }: { results: CloudOperationResult[]; onClear: () => void }) {
+export function OperationResults({
+  results,
+  onClear,
+  raised = false
+}: {
+  results: CloudOperationResult[]
+  onClear: () => void
+  raised?: boolean
+}) {
   if (!results.length) return null
   const pending = results.filter(item => item.state === 'pending').length
   return (
-    <details className="mx-4 mt-3 shrink-0 rounded-lg border border-bd p-3 text-xs" open={pending > 0 || undefined}>
-      <summary className="cursor-pointer text-text-2">
+    <details
+      data-testid="cloud-operation-results"
+      className={`fixed right-4 z-[55] w-[min(92vw,30rem)] rounded-xl border border-bd bg-surface-1/95 p-3 text-xs shadow-2xl backdrop-blur-xl transition-[bottom] duration-200 ${
+        raised ? 'bottom-24' : 'bottom-12'
+      }`}
+      open={pending > 0 || undefined}
+    >
+      <summary className="cursor-pointer select-none text-text-2">
         操作结果：完成 {results.filter(item => item.state === 'done').length} 项 · 处理中 {pending} 项 · 未完成{' '}
         {results.filter(item => item.state === 'error').length} 项
       </summary>

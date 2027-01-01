@@ -107,11 +107,18 @@ export function ColumnView({
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <span
             role="checkbox"
-            aria-checked={c.state === 'all'}
+            aria-checked={c.state === 'some' ? 'mixed' : c.state === 'all'}
             tabIndex={0}
             onClick={e => {
               e.stopPropagation()
               c.onToggle()
+            }}
+            onKeyDown={e => {
+              if (e.key === ' ' || e.key === 'Enter') {
+                e.preventDefault()
+                e.stopPropagation()
+                c.onToggle()
+              }
             }}
             className="cursor-pointer shrink-0"
           >
@@ -141,7 +148,7 @@ export function ColumnView({
     >
       {/* 第 1 栏：课程列表（顶格起始，消除与上层面包屑重复） */}
       <div className="flex w-64 md:w-72 shrink-0 flex-col bg-surface-1/40 h-full">
-        <CourseSelectionSurface key={courses.map(course => course.id).join(',')} label="分栏课程" column items={selectableCourses(termGroups ? termGroups.flatMap(group => group.items) : courses)}
+        <CourseSelectionSurface key={JSON.stringify(courses.map(course => String(course.id)))} label="分栏课程" column items={selectableCourses(termGroups ? termGroups.flatMap(group => group.items) : courses)}
           onOpen={id => { const course = courses.find(c => String(c.id) === id); if (course) { onSelectCourse(course); scrollToRight() } }}
           className={`min-h-0 flex-1 overflow-y-auto py-2 ${hasSelection ? 'pb-24' : 'pb-8'}`}>
           {termGroups
@@ -153,9 +160,15 @@ export function ColumnView({
                       <div className="flex items-center gap-2 min-w-0">
                         <span
                           role="checkbox"
-                          aria-checked={termState === 'all'}
+                          aria-checked={termState === 'some' ? 'mixed' : termState === 'all'}
                           tabIndex={0}
                           onClick={() => toggleTermCourses(group.items, termState)}
+                          onKeyDown={e => {
+                            if (e.key === ' ' || e.key === 'Enter') {
+                              e.preventDefault()
+                              toggleTermCourses(group.items, termState)
+                            }
+                          }}
                           className="cursor-pointer shrink-0"
                           title={termState === 'all' ? '取消本学期全选' : '全选本学期课程'}
                         >
@@ -208,18 +221,29 @@ export function ColumnView({
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    <span
-                      role="checkbox"
-                      aria-checked={cat.state === 'all'}
-                      tabIndex={0}
-                      onClick={e => {
-                        e.stopPropagation()
-                        cat.onToggle()
-                      }}
-                      className="cursor-pointer shrink-0"
-                    >
-                      <TriCheckbox state={cat.state} size="sm" />
-                    </span>
+                    {cat.readOnly ? (
+                      <span className="inline-block w-4 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <span
+                        role="checkbox"
+                        aria-checked={cat.state === 'some' ? 'mixed' : cat.state === 'all'}
+                        tabIndex={0}
+                        onClick={e => {
+                          e.stopPropagation()
+                          cat.onToggle()
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === ' ' || e.key === 'Enter') {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            cat.onToggle()
+                          }
+                        }}
+                        className="cursor-pointer shrink-0"
+                      >
+                        <TriCheckbox state={cat.state} size="sm" />
+                      </span>
+                    )}
                     <MacOSFolderIcon size={24} />
                     <span className="truncate text-xs min-w-0 flex-1">{cat.name}</span>
                   </div>
@@ -252,7 +276,16 @@ export function ColumnView({
           <CourseSelectionSurface key={`${activeCourse.id}/${activeCategory.id}`} label="分栏课件" column
             items={selectableFiles(activeCategory.items)}
             onOpen={id => { const item = activeCategory.items.find(item => item.id === id); if (item) { setSelectedFileItem(item); scrollToRight() } }}
-            onActivate={id => { const item = activeCategory.items.find(item => item.id === id); if (item) { setSelectedFileItem(item); scrollToRight() } }}
+            onActivate={id => {
+              const item = activeCategory.items.find(item => item.id === id)
+              if (!item) return
+              if (selectedFileItem?.id === item.id) {
+                setSelectedFileItem(null)
+              } else {
+                setSelectedFileItem(item)
+                scrollToRight()
+              }
+            }}
             className={`min-h-0 flex-1 overflow-y-auto py-2 ${hasSelection ? 'pb-24' : 'pb-8'}`}>
             {activeCategory.isLoading && (
               <div className="flex items-center justify-center gap-2 p-6 text-xs text-text-3">
@@ -286,13 +319,17 @@ export function ColumnView({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0 flex-1">
                       <span onClick={e => e.stopPropagation()} className="shrink-0">
-                        <ItemCheckbox
-                          checked={item.selected}
-                          disabled={item.disabled}
-                          onChange={() => {
-                            if (!item.disabled) item.onToggle()
-                          }}
-                        />
+                        {item.academicDetail ? (
+                          <span className="inline-block w-4" aria-hidden="true" />
+                        ) : (
+                          <ItemCheckbox
+                            checked={item.selected}
+                            disabled={item.disabled}
+                            onChange={() => {
+                              if (!item.disabled) item.onToggle()
+                            }}
+                          />
+                        )}
                       </span>
                       <MacOSDocumentIcon filename={item.name} type={item.type} size={24} />
                       <span

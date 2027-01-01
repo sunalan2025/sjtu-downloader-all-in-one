@@ -6,6 +6,36 @@ import { groupCoursesByTerm as sharedGroupCoursesByTerm, sortAcademicTerms, getD
 import { type VideoPerspective } from '../../components/FloatingCommandIsland'
 import { NetdiskCategoryItem, NetdiskCourseItem, NetdiskFileItem } from './model'
 
+export function dispatchSingleDownload({
+  item,
+  course,
+  category,
+  onDownloadSingle,
+  actionLabels,
+  showToast
+}: {
+  item: NetdiskFileItem
+  course?: NetdiskCourseItem
+  category?: NetdiskCategoryItem
+  onDownloadSingle?: (item: NetdiskFileItem, course?: NetdiskCourseItem, category?: NetdiskCategoryItem) => void
+  actionLabels: ReturnType<typeof getDownloadActionLabels>
+  showToast?: (text: string, type?: 'success' | 'info') => void
+}): void {
+  if (item.disabled) return
+  if (onDownloadSingle) {
+    onDownloadSingle(item, course, category)
+  } else if (item.onDownloadSingle) {
+    item.onDownloadSingle()
+  } else if (item.onDownload) {
+    item.onDownload()
+  } else {
+    if (!item.selected) item.onToggle()
+    showToast?.(actionLabels.toastPromptMessage(item.name), 'info')
+    return
+  }
+  showToast?.(actionLabels.toastMessage(item.name), 'success')
+}
+
 // ─────────────────────────────────────────────────────────────
 // Category Icon Renderer
 // ─────────────────────────────────────────────────────────────
@@ -258,23 +288,14 @@ export function useCategoryViewLogic(params: CategoryViewLogicParams) {
 
   const handleSingleDownload = useCallback(
     (item: NetdiskFileItem) => {
-      if (item.disabled) return
-      // 直下必须存在真实回调（页面级 onDownloadSingle 或条目级 onDownloadSingle/onDownload）。
-      // [Bug Fix] 原实现兜底"未勾选则 onToggle + toast 已开始下载"——在旁听/好大学等
-      // 未接单文件直下的页面上，点击"下载"只做了勾选却谎报下载开始。禁止假成功提示：
-      // 无真实回调时回退为勾选并提示需点主按钮，不冒充下载已启动。
-      if (onDownloadSingle) {
-        onDownloadSingle(item, currentCourse, currentCategory)
-      } else if (item.onDownloadSingle) {
-        item.onDownloadSingle()
-      } else if (item.onDownload) {
-        item.onDownload()
-      } else {
-        if (!item.selected) item.onToggle()
-        showToast?.(actionLabels.toastPromptMessage(item.name), 'info')
-        return
-      }
-      showToast?.(actionLabels.toastMessage(item.name), 'success')
+      dispatchSingleDownload({
+        item,
+        course: currentCourse,
+        category: currentCategory,
+        onDownloadSingle,
+        actionLabels,
+        showToast
+      })
     },
     [onDownloadSingle, currentCourse, currentCategory, showToast, actionLabels]
   )

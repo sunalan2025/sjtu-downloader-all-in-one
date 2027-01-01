@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { BrowserWindow, session } from 'electron'
 import type Electron from 'electron'
-import { sanitizeForLog } from './safe-fetch'
+import { safeFetch, sanitizeForLog } from './safe-fetch'
 import type { PrivateWorkerConfig } from '../../shared/types'
 import { wrapWorkerProxyUrl } from '../private-worker'
 import { globalSpeedLimiter } from '../../shared/utils'
@@ -72,18 +72,60 @@ export interface HlsProgress {
 /** 串行化 captureM3u8 对共享 session.webRequest.onCompleted 的占用，防止并发互相清掉监听器或串视频（P1-05） */
 let captureM3u8Tail: Promise<void> = Promise.resolve()
 
-/** 打开 iframe URL，监听网络请求捕获 .m3u8 地址 */
+/** 打开 iframe URL，监听网络请求捕获 .m3u8 地址（支持 AbortSignal 及时中断排队与捕获） */
 export async function captureM3u8(
   ses: Electron.Session,
   iframeUrl: string,
-  timeoutMs = 20_000
+  timeoutMs = 20_000,
+  signal?: AbortSignal
 ): Promise<string | null> {
+  if (signal?.aborted) throw new Error('AbortError')
   const prev = captureM3u8Tail
   let releaseLock!: () => void
-  captureM3u8Tail = new Promise<void>(resolve => {
+  const myTurn = new Promise<void>(resolve => {
     releaseLock = resolve
   })
-  await prev
+  captureM3u8Tail = myTurn
+
+  let lockAcquired = false
+  try {
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('AbortError'))
+        return
+      }
+      const onAbort = (): void => {
+        reject(new Error('AbortError'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      prev.then(
+        () => {
+          signal?.removeEventListener('abort', onAbort)
+          if (signal?.aborted) {
+            releaseLock()
+            reject(new Error('AbortError'))
+          } else {
+            lockAcquired = true
+            resolve()
+          }
+        },
+        () => {
+          signal?.removeEventListener('abort', onAbort)
+          if (signal?.aborted) {
+            releaseLock()
+            reject(new Error('AbortError'))
+          } else {
+            lockAcquired = true
+            resolve()
+          }
+        }
+      )
+    })
+  } catch (err) {
+    // 若在等待前序任务时已中止，等 prev 完成后立即释放本节点锁，避免队列永久卡死
+    prev.finally(() => releaseLock())
+    throw err
+  }
 
   const win = new BrowserWindow({
     show: false,
@@ -118,14 +160,19 @@ export async function captureM3u8(
   ses.webRequest.onCompleted(filter, listener)
 
   try {
+    if (signal?.aborted) throw new Error('AbortError')
     await win.loadURL(iframeUrl)
     // 等待 m3u8 出现
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline && captured.length === 0) {
-      await sleep(500)
+      if (signal?.aborted) throw new Error('AbortError')
+      await sleep(500, signal)
     }
     return captured[0] ?? null
   } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.message === 'AbortError')) {
+      throw new Error('AbortError')
+    }
     // win.loadURL 可能因 DNS 失败抛出 net::ERR_NAME_NOT_RESOLVED
     const msg = err instanceof Error ? err.message : ''
     if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND/i.test(msg)) {
@@ -136,7 +183,7 @@ export async function captureM3u8(
     // [Bug Fix] 移除监听器：已通过 captureM3u8Tail 串行锁隔离，释放后才允许下一次捕获挂载
     try { ses.webRequest.onCompleted(filter, null) } catch { /* ignore */ }
     try { if (!win.isDestroyed()) win.destroy() } catch { /* ignore */ }
-    releaseLock()
+    if (lockAcquired) releaseLock()
   }
 }
 
@@ -161,16 +208,23 @@ export async function resolveM3u8(
       signal?.addEventListener('abort', onCallerAbort, { once: true })
       const timer = setTimeout(() => reqController.abort(new Error('m3u8 timeout')), M3U8_TIMEOUT_MS)
       try {
-        const fetchFn = (ses && typeof ses.fetch === 'function') ? ses.fetch.bind(ses) : fetch
         const targetUrl = wrapWorkerProxyUrl(url, privateWorker)
         const fetchHeaders: Record<string, string> = { Referer: TV_REFERER, 'User-Agent': USER_AGENT }
         if (privateWorker?.enabled && privateWorker.authToken?.trim()) {
           fetchHeaders['Authorization'] = `Bearer ${privateWorker.authToken.trim()}`
         }
-        const resp = await fetchFn(targetUrl, {
-          headers: fetchHeaders,
-          signal: reqController.signal
-        })
+        const resp = ses && typeof ses.fetch === 'function'
+          ? await safeFetch(
+              ses,
+              targetUrl,
+              { headers: fetchHeaders, signal: reqController.signal },
+              0,
+              M3U8_TIMEOUT_MS
+            )
+          : await fetch(targetUrl, {
+              headers: fetchHeaders,
+              signal: reqController.signal
+            })
         if (typeof resp.status === 'number' && (resp.status < 200 || resp.status >= 300)) {
           throw new Error(`m3u8 HTTP ${resp.status}`)
         }
@@ -330,15 +384,14 @@ export async function downloadHls(
 
     for (let w = 0; w < Math.min(maxWorkers, segments.length); w++) {
       workers.push((async () => {
-        while (idx < segments.length) {
+        while (true) {
           if (aborted || writeError || signal?.aborted) return
-          // 滑动窗口控速：当当前下标超前已写盘序号 >= MAX_AHEAD_SEGMENTS 或总缓冲内存超标时，挂起等待
-          while (idx - writeIdx >= MAX_AHEAD_SEGMENTS || getBufferedBytes() >= MAX_BUFFERED_BYTES) {
-            if (aborted || writeError || signal?.aborted) return
-            await new Promise((r) => setTimeout(r, 20))
-          }
+          // 原子检查并预占下标，严格限制超前窗口不超过 MAX_AHEAD_SEGMENTS 且缓冲不超过 MAX_BUFFERED_BYTES
           if (idx >= segments.length) break
-          if (aborted || writeError || signal?.aborted) return
+          if (idx - writeIdx >= MAX_AHEAD_SEGMENTS || getBufferedBytes() >= MAX_BUFFERED_BYTES) {
+            await new Promise((r) => setTimeout(r, 20))
+            continue
+          }
           const i = idx++
           let data: Buffer
           try {
@@ -746,9 +799,9 @@ export async function downloadModuleVideo(
     return { path: tsPath, format: 'ts' }
   }
 
-  // 捕获 m3u8
+  // 捕获 m3u8（透传 AbortSignal 支持及时取消）
   onProgress?.({ phase: 'capturing', segmentsDone: 0, segmentsTotal: 0, bytesWritten: 0, message: '正在捕获 m3u8 播放地址…' })
-  const m3u8 = await captureM3u8(ses, iframeUrl)
+  const m3u8 = await captureM3u8(ses, iframeUrl, 20_000, signal)
   if (!m3u8) throw new Error('未捕获到 m3u8 播放地址')
 
   if (signal?.aborted) throw new Error('AbortError')
@@ -759,13 +812,9 @@ export async function downloadModuleVideo(
 
   if (signal?.aborted) throw new Error('AbortError')
 
-  // remux / 纯音频
+  // remux / 纯音频（纯音频直接从 .ts 提取，避免冗余 remux 删除 .ts 导致回退失效）
   onProgress?.({ phase: 'remuxing', segmentsDone: 0, segmentsTotal: 0, bytesWritten: 0, message: '正在处理媒体格式…' })
   if (isAudioOnly) {
-    if (await remuxTsToMp4(tsPath, mp4Path, signal)) {
-      const ok = await extractAudioFromVideo(mp4Path, m4aPath, onProgress, signal)
-      if (ok) return { path: m4aPath, format: 'm4a' }
-    }
     const ok = await extractAudioFromVideo(tsPath, m4aPath, onProgress, signal)
     if (ok) return { path: m4aPath, format: 'm4a' }
     throw new Error('音频提取失败，未能生成纯音频文件（已保留缓存便于重试）')
@@ -853,13 +902,8 @@ export async function downloadHlsVideo(
       return { path: destMp4Path, format: 'mp4' }
     }
 
-    // 若 FFmpeg remux 失败，退化为将 .ts 转为目标文件名，防止文件丢失
-    try {
-      if (existsSync(tsPath) && !existsSync(destMp4Path)) {
-        renameSync(tsPath, destMp4Path)
-      }
-    } catch { /* ignore */ }
-    return { path: destMp4Path, format: 'ts' }
+    // 若 FFmpeg remux 失败，保留真实 .ts 扩展名与路径，避免把 MPEG-TS 伪装为 .mp4
+    return { path: tsPath, format: 'ts' }
   } catch (err) {
     if (options?.signal?.aborted || (err instanceof Error && err.message === 'AbortError')) {
       try { unlinkSync(tsPath) } catch { /* ignore */ }

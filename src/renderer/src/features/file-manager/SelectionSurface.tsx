@@ -40,6 +40,7 @@ export function SelectionSurface({
   const current = useRef(new Set<string>())
   current.current = new Set(items.filter(item => item.selected).map(item => item.id))
   const ids = items.filter(item => !item.disabled).map(item => item.id)
+  const idSet = new Set(ids)
   const [rectangle, setRectangle] = useState<SelectionRect | null>(null)
   const drag = useRef<{
     x: number
@@ -70,7 +71,7 @@ export function SelectionSurface({
     if (!event.shiftKey || anchor.current === null) anchor.current = id
   }
   const showMenu = (id: string | null, x: number, y: number) => {
-    if (!onContextMenu || (id && !ids.includes(id))) return
+    if (!onContextMenu || (id && !idSet.has(id))) return
     // A right click on an existing selection preserves the whole batch.
     const next = id ? current.current.has(id) ? new Set(current.current) : new Set([id]) : new Set<string>()
     commitRef.current(next)
@@ -87,9 +88,10 @@ export function SelectionSurface({
     const rect = { left: Math.min(state.x, x), top: Math.min(state.y, y), right: Math.max(state.x, x), bottom: Math.max(state.y, y) }
     setRectangle(rect)
     const hit = new Set(state.base)
+    const activeIds = new Set(ids)
     node.querySelectorAll<HTMLElement>('[data-selection-id]').forEach(row => {
       const id = row.dataset.selectionId!
-      if (!ids.includes(id)) return
+      if (!activeIds.has(id)) return
       const r = row.getBoundingClientRect()
       if (
         intersects(rect, {
@@ -164,7 +166,7 @@ export function SelectionSurface({
       onDoubleClickCapture={event => {
         if ((event.target as Element).closest(controls)) return
         const id = rowAt(event.target)?.dataset.selectionId
-        if (id && ids.includes(id)) {
+        if (id && idSet.has(id)) {
           event.stopPropagation()
           onOpen?.(id)
         }

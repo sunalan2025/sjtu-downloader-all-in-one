@@ -4,6 +4,7 @@
  * 对应 Python class_video.py 的 LTI 启动 / token 提取 / API 调用部分。
  * 使用 Electron hidden BrowserWindow 替代 Playwright。
  */
+import { createHash } from 'node:crypto'
 import { BrowserWindow } from 'electron'
 import type Electron from 'electron'
 import {
@@ -89,8 +90,8 @@ export function isSameLectureSession(a: CanvasVideoSession, b: CanvasVideoSessio
   // Known, different times must not be collapsed by a week number in a title.
   if (normTimeA.includes(':') && normTimeB.includes(':')) return false
 
-  const numA = extractLectureNum(a.videoName)
-  const numB = extractLectureNum(b.videoName)
+  const numA = extractExplicitLectureNum(a.videoName)
+  const numB = extractExplicitLectureNum(b.videoName)
   if (numA > 0 && numB > 0 && numA === numB) {
     const dateA = extractLectureDate(a.beginTime)
     const dateB = extractLectureDate(b.beginTime)
@@ -155,8 +156,8 @@ export function mergeAndDeduplicateLectures(
   }
 
   merged.sort((a, b) => {
-    const na = extractLectureNum(a.videoName)
-    const nb = extractLectureNum(b.videoName)
+    const na = extractExplicitLectureNum(a.videoName)
+    const nb = extractExplicitLectureNum(b.videoName)
     if (na > 0 && nb > 0 && na !== nb) return na - nb
     if (na > 0 && nb === 0) return -1
     if (na === 0 && nb > 0) return 1
@@ -547,6 +548,7 @@ export async function getVodVideoInfos(
   // 1. 若为全新 LTI 1.3 JWT Token，调用全新 resourcemanage/v1/course_vod_urls_new API (获取高清直链 MP4)
   if (isJwtToken(token)) {
     try {
+      const generation = vodCacheGeneration
       const newVodUrl = `https://v.sjtu.edu.cn/jy-application-resourcemanage/v1/course_vod_urls_new?courseId=${encodeURIComponent(videoId)}`
     const resp = await safeFetch(ses, newVodUrl, {
       headers: {
@@ -561,10 +563,10 @@ export async function getVodVideoInfos(
       const inner = (data.data || {}) as Record<string, unknown>
       const views = (inner.courseVodViewList as Array<Record<string, unknown>>) || []
       if (views.length > 0) {
-        // 缓存 ivsVideoId 供 PPT 切片使用
+        // 缓存 ivsVideoId 供 PPT 切片使用（仅同世代写入，避免登出后脏回填）
         const courIdNum = Number(views[0].courId || videoId)
-        if (Number.isFinite(courIdNum) && courIdNum > 0) {
-          ivsVideoIdCache.set(`${token}::${videoId}`, { ts: Date.now(), ivsVideoId: courIdNum })
+        if (generation === vodCacheGeneration && Number.isFinite(courIdNum) && courIdNum > 0) {
+          ivsVideoIdCache.set(vodCacheKey(token, videoId), { ts: Date.now(), ivsVideoId: courIdNum })
           if (ivsVideoIdCache.size > VOD_CACHE_MAX_SIZE) {
             const oldest = ivsVideoIdCache.keys().next().value
             if (oldest) ivsVideoIdCache.delete(oldest)
@@ -611,6 +613,7 @@ async function getVodVideoInfosLegacy(
   form.append('isAudit', 'true')
   form.append('id', videoId)
 
+  const generation = vodCacheGeneration
   const resp = await safeFetch(ses,
     `${VSJTU_CANVAS_BASE}/directOnDemandPlay/getVodVideoInfos`,
     {
@@ -631,8 +634,8 @@ async function getVodVideoInfosLegacy(
 
   // [PPT Fix] getVodVideoInfos 返回的 data.courId（数值型）即 PPT 切片 API 需要的 ivsVideoId。
   const courIdNum = Number(info.courId)
-  if (Number.isFinite(courIdNum) && courIdNum > 0) {
-    ivsVideoIdCache.set(`${token}::${videoId}`, { ts: Date.now(), ivsVideoId: courIdNum })
+  if (generation === vodCacheGeneration && Number.isFinite(courIdNum) && courIdNum > 0) {
+    ivsVideoIdCache.set(vodCacheKey(token, videoId), { ts: Date.now(), ivsVideoId: courIdNum })
     if (ivsVideoIdCache.size > VOD_CACHE_MAX_SIZE) {
       const oldest = ivsVideoIdCache.keys().next().value
       if (oldest) ivsVideoIdCache.delete(oldest)
@@ -674,16 +677,18 @@ const VOD_CACHE_TTL = 5 * 60 * 1000
 // Evict oldest entry (Map insertion order) when limit is exceeded.
 const VOD_CACHE_MAX_SIZE = 500
 
-/** 带缓存的 fetchVodVideoInfos：同 (token, videoId) 在 TTL 内复用解析结果。
- *  [Bug Fix] 缓存键含 token：LTI token 中途刷新后（如 401 重扫），旧 token 关联的
- *  频道结果不会被新 token 命中，避免用过期鉴权拿到的陈旧流地址。原先只按 videoId
- *  键，TTL 5min 内 token 换了仍可能返回旧 token 解析出的频道。 */
+function vodCacheKey(token: string, videoId: string): string {
+  const tokenHash = createHash('sha256').update(token).digest('hex').slice(0, 16)
+  return `${tokenHash}::${videoId}`
+}
+
+/** 带缓存的 fetchVodVideoInfos：同 (tokenHash, videoId) 在 TTL 内复用解析结果，避免在 Map 键中存放明文 JWT。 */
 export async function getVodChannelsCached(
   ses: Electron.Session,
   token: string,
   videoId: string
 ): Promise<CanvasClassVideoInfo[]> {
-  const cacheKey = `${token}::${videoId}`
+  const cacheKey = vodCacheKey(token, videoId)
   const hit = vodChannelsCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < VOD_CACHE_TTL) return hit.channels
   const pending = vodChannelsInFlight.get(cacheKey)
@@ -730,7 +735,7 @@ export async function resolveIvsVideoId(
   token: string,
   videoId: string
 ): Promise<number | null> {
-  const cacheKey = `${token}::${videoId}`
+  const cacheKey = vodCacheKey(token, videoId)
   const hit = ivsVideoIdCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < VOD_CACHE_TTL) return hit.ivsVideoId
   // 未命中：调 getVodVideoInfos 现取（会顺带回填缓存 + 流直链缓存）
@@ -798,6 +803,21 @@ export function parseChineseNumber(raw: string): number {
   return total + current
 }
 
+/** 仅提取明确的讲次编号（不含课程名或日期中的任意独立数字，避免 subject_vod_list_new 误排序或误去重） */
+export function extractExplicitLectureNum(name: string): number {
+  if (!name) return 0
+  const m1 = name.match(/第\s*(\d+)\s*[讲次课]/i)
+  if (m1) return Number.parseInt(m1[1], 10)
+  const m2 = name.match(/第\s*([零〇一二两三四五六七八九十百]+)\s*[讲次课]/)
+  if (m2) {
+    const parsed = parseChineseNumber(m2[1])
+    if (parsed > 0) return parsed
+  }
+  const m3 = name.match(/(?:lecture|lec|class)\s*(\d+)/i)
+  if (m3) return Number.parseInt(m3[1], 10)
+  return 0
+}
+
 /** 从 videoName 中提取讲次编号，支持多种命名规范：
  *  1. 标准：第X讲 / 第X次课
  *  2. 中文数字：第一讲 ~ 第九十九讲
@@ -806,20 +826,8 @@ export function parseChineseNumber(raw: string): number {
  */
 export function extractLectureNum(name: string): number {
   if (!name) return 0
-  // 1. Standard: 第X讲 / 第X次课
-  const m1 = name.match(/第\s*(\d+)\s*[讲次课]/i)
-  if (m1) return Number.parseInt(m1[1], 10)
-
-  // 2. Chinese numbers: 第一讲 ~ 第九十九讲
-  const m2 = name.match(/第\s*([零〇一二两三四五六七八九十百]+)\s*[讲次课]/)
-  if (m2) {
-    const parsed = parseChineseNumber(m2[1])
-    if (parsed > 0) return parsed
-  }
-
-  // 3. English: Lecture X / Lec X / Class X
-  const m3 = name.match(/(?:lecture|lec|class)\s*(\d+)/i)
-  if (m3) return Number.parseInt(m3[1], 10)
+  const explicit = extractExplicitLectureNum(name)
+  if (explicit > 0) return explicit
 
   // 4. Standalone leading or trailing digits: 01_导论 or 导论_01
   const m4 = name.match(/(?:^|[^\d])(\d{1,3})(?:[^\d]|$)/)
@@ -946,6 +954,7 @@ async function launchExtToolLti(
     // 等 v.sjtu 跳转完成，从 URL hash 提取 tokenId
     const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) break
       const cur = win.webContents.getURL()
       const m = cur.match(/tokenId=([^&]+)/)
       if (m) return decodeURIComponent(m[1])
@@ -953,7 +962,7 @@ async function launchExtToolLti(
     }
     throw new Error('LTI 跳转超时，未捕获到 tokenId')
   } finally {
-    win.destroy()
+    if (!win.isDestroyed()) win.destroy()
   }
 }
 
@@ -978,6 +987,7 @@ const VSHARE_BASE = 'https://vshare.sjtu.edu.cn'
 // 落盘——persist:sjtu 虽有 jAccount cookie，但从未访问过 vshare 时 vshare 域无 JSESSIONID，
 // /api/video/play/{uuid} 直接返回 USER_LOGIN_REQUIRED。首次调用前需 ensureVshareLogin。
 let _vshareLoginDone = false
+let _vshareAuthEpoch = 0
 
 // SSO in-flight Promise：并发下载多个 vshare 视频时，resolveDirectUrl 逐任务调
 // ensureVshareLogin，若无去重会同时开 N 个 BrowserWindow 走 SSO（隐藏失败再各弹可见窗
@@ -986,6 +996,7 @@ let _vshareLoginPromise: Promise<boolean> | null = null
 
 /** 标记 vshare 登录态失效（API 返回 USER_LOGIN_REQUIRED 时调用，强制下次重走 SSO） */
 export function invalidateVshareLogin(): void {
+  _vshareAuthEpoch++
   _vshareLoginDone = false
   _vshareLoginPromise = null
 }
@@ -1014,14 +1025,18 @@ export async function ensureVshareLogin(
 ): Promise<boolean> {
   if (_vshareLoginDone) return true
   if (_vshareLoginPromise) return _vshareLoginPromise
-  _vshareLoginPromise = (async () => {
+  const startEpoch = _vshareAuthEpoch
+  const loginTask = (async () => {
     if (_vshareLoginDone) return true
     if (await isVshareSessionValid(ses)) {
+      if (_vshareAuthEpoch !== startEpoch) return false
       _vshareLoginDone = true
       return true
     }
+    if (_vshareAuthEpoch !== startEpoch) return false
     console.log('[vshare] 触发 jAccount SSO（隐藏窗口）…')
     if (await completeVshareSso(ses, uuid)) {
+      if (_vshareAuthEpoch !== startEpoch) return false
       _vshareLoginDone = true
       return true
     }
@@ -1030,12 +1045,11 @@ export async function ensureVshareLogin(
     console.log(`[vshare] SSO 失败（jaccount 会话${jaSession ? '存在但未落 vshare cookie' : '不存在，请先在应用内登录'}）`)
     return false
   })()
+  _vshareLoginPromise = loginTask
   try {
-    return await _vshareLoginPromise
+    return await loginTask
   } finally {
-    // SSO 失败时清空 in-flight，允许下次重试；成功时 _vshareLoginDone 已置 true，
-    // 下次调用首行直接返回，不会再走到这里
-    if (!_vshareLoginDone) _vshareLoginPromise = null
+    if (_vshareLoginPromise === loginTask && !_vshareLoginDone) _vshareLoginPromise = null
   }
 }
 
@@ -1063,6 +1077,12 @@ async function completeVshareSso(
     await win.loadURL(`${VSHARE_BASE}/play/${uuid}`).catch(() => { /* SSO 跳转会 reject，忽略 */ })
     const deadline = Date.now() + 60_000
     while (Date.now() < deadline) {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) return false
+      const curUrl = win.webContents.getURL()
+      if (curUrl.includes('jaccount.sjtu.edu.cn/jaccount/jalogin') || curUrl.includes('/qrcode')) {
+        console.log('[vshare] SSO 重定向至 jAccount 登录页，会话已过期')
+        return false
+      }
       await sleep(1000)
       if (await isVshareSessionValid(ses)) {
         await sleep(500) // 等 cookie 完全落盘
@@ -1075,7 +1095,7 @@ async function completeVshareSso(
     console.log('[vshare] SSO 异常:', e)
     return false
   } finally {
-    win.destroy()
+    if (!win.isDestroyed()) win.destroy()
   }
 }
 

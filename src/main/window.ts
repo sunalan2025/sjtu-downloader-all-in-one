@@ -76,9 +76,9 @@ export function resolveAppIcon(): string {
 /**
  * 校验 Webview 目标地址是否属于交大及可信教学服务域
  * - 允许空字符串或 'about:blank'（未初始化或空白占位）
- * - 其余必须为 https: 协议
+ * - 允许 https: 或 http:（http: 仅限下列可信域名，兼容校内 v.sjtu.edu.cn 等遗留 SSO 回调）
  * - 域名必须属于 sjtu.edu.cn、sjtu.cn、cnmooc.org 及其子域名
- * - 拒绝 http:、javascript:、file: 或非信任外部域名
+ * - 拒绝 javascript:、file:、data: 或非信任外部域名
  */
 export function isSafeWebviewOrigin(rawUrl: string): boolean {
   if (typeof rawUrl !== 'string') return false
@@ -186,12 +186,10 @@ export function createMainWindow(): void {
   mainWindow.on('close', (e) => {
     // isQuitting 由托盘"退出"/window:quit/window:cancel-and-quit/before-quit 置位；否则拦截，
     // 发事件让 renderer 弹 Mac 风格确认窗，renderer 回调 window:minimize / window:cancel-and-quit / 不动。
-    // 覆盖 Alt+F4 / 任务栏右键关闭。
-    if (!isQuitting) {
+    // 覆盖 Alt+F4 / 任务栏右键关闭。若渲染进程已销毁或崩溃，则放行关闭以免窗口永久卡死。
+    if (!isQuitting && mainWindow && !mainWindow.webContents.isDestroyed() && !mainWindow.webContents.isCrashed()) {
       e.preventDefault()
-      if (mainWindow && !mainWindow.webContents.isDestroyed()) {
-        mainWindow.webContents.send('window:close-requested')
-      }
+      mainWindow.webContents.send('window:close-requested')
     }
   })
 

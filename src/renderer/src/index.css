@@ -502,3 +502,432 @@ input[type='range']:focus {
   scrollbar-width: none;
 }
 
+/* ─── 交大四季台历高清透画 + 1px 细十字网格 + 艺术字书写 & 上下翻月动效 ─── */
+.cal-serif-display {
+  font-family: Georgia, 'Songti SC', 'Noto Serif SC', 'STSong', 'Times New Roman', serif;
+}
+
+.cal-poem-calligraphy {
+  font-family: 'LXGW WenKai', 'STXingkai', '华文行楷', 'FZShuTi', '方正舒体', 'STKaiti', '华文楷体', 'KaiTi', '楷体', 'Kaiti SC', cursive, serif;
+  letter-spacing: 0.06em;
+}
+
+@keyframes calBrushWrite {
+  0% {
+    opacity: 0;
+    transform: translate3d(-4px, -3px, 0) scale(0.92);
+    clip-path: inset(0 100% 0 0);
+  }
+  65% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    clip-path: inset(0 0% 0 0);
+  }
+}
+
+.cal-brush-char {
+  display: inline-block;
+  animation: calBrushWrite var(--cal-brush-dur, 420ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: calc(var(--cal-brush-base-delay, 0ms) + var(--char-index, 0) * var(--cal-brush-step, 54ms));
+  will-change: transform, opacity, clip-path;
+}
+
+/* ─── 连续周行长卷 GPU 平移 + 顶部月标自然抹除淡出淡入 + 宣纸溶图交叉淡换 ─── */
+.cal-week-track {
+  transition: transform 560ms cubic-bezier(0.36, 0.04, 0.14, 1);
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.cal-week-track-instant {
+  transition: none;
+}
+
+@keyframes calHeaderWipeOutNext {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    clip-path: inset(0 0 0 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -7px, 0);
+    clip-path: inset(0 0 0 38%);
+  }
+}
+
+@keyframes calHeaderWipeOutPrev {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    clip-path: inset(0 0 0 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 7px, 0);
+    clip-path: inset(0 0 0 38%);
+  }
+}
+
+@keyframes calHeaderWipeInNext {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 7px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes calHeaderWipeInPrev {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -7px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes calArtFadeIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: var(--cal-backdrop-opacity);
+  }
+}
+
+@keyframes calArtFadeOut {
+  0% {
+    opacity: var(--cal-backdrop-opacity);
+  }
+  20% {
+    opacity: var(--cal-backdrop-opacity);
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.cal-header-wipe-out-next {
+  animation: calHeaderWipeOutNext 240ms cubic-bezier(0.4, 0, 0.2, 1) both;
+}
+
+.cal-header-wipe-out-prev {
+  animation: calHeaderWipeOutPrev 240ms cubic-bezier(0.4, 0, 0.2, 1) both;
+}
+
+.cal-header-wipe-in-next {
+  animation: calHeaderWipeInNext 380ms cubic-bezier(0.22, 1, 0.36, 1) 110ms both;
+}
+
+.cal-header-wipe-in-prev {
+  animation: calHeaderWipeInPrev 380ms cubic-bezier(0.22, 1, 0.36, 1) 110ms both;
+}
+
+.cal-art-fade-in {
+  animation: calArtFadeIn 600ms cubic-bezier(0.32, 0.04, 0.2, 1) both;
+}
+
+.cal-art-fade-out {
+  animation: calArtFadeOut 600ms cubic-bezier(0.32, 0.04, 0.2, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cal-week-track {
+    transition: none;
+  }
+
+  .cal-brush-char,
+  .cal-header-wipe-out-next,
+  .cal-header-wipe-out-prev,
+  .cal-header-wipe-in-next,
+  .cal-header-wipe-in-prev,
+  .cal-art-fade-in,
+  .cal-art-fade-out {
+    animation: none;
+  }
+}
+
+.cal-month-container {
+  container-type: inline-size;
+}
+
+.cal-art-card {
+  background-color: var(--cal-card-bg);
+  box-shadow:
+    0 1px 2px rgba(var(--color-bd-rgb), 0.04),
+    0 0 0 1px rgba(var(--cal-ambient-rgb, var(--color-accent-rgb)), var(--cal-ambient-alpha)),
+    0 12px 32px -18px rgba(var(--cal-ambient-rgb, var(--color-accent-rgb)), calc(var(--cal-ambient-alpha) * 2.4));
+}
+
+/*
+ * 12 段三次曲线缓动 mask-image 宣纸溶图（借鉴 larsenwork/postcss-easing-gradients 与 Apple Music）：
+ * - 零叠加黑/白遮罩框、零水平色阶断层、零模糊；
+ * - 纵向按 12 段缓动曲线把清晰原画从顶部 94% 自然溶入卡片纯白/深灰底色，日期区保留约 10%–14% 雅致淡影；
+ * - 左上角以超大平滑椭圆径向遮罩相交（mask-composite: intersect），让月标与行楷题词背后自动褪为洁净纸面，
+ *   画幅中右部建筑与四季景致保持 100% 清透锐利。
+ */
+.cal-artwork-masked {
+  -webkit-mask-image:
+    linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0.94) 0%,
+      rgba(0, 0, 0, 0.90) 6%,
+      rgba(0, 0, 0, 0.79) 12%,
+      rgba(0, 0, 0, 0.58) 17%,
+      rgba(0, 0, 0, 0.36) 22%,
+      rgba(0, 0, 0, 0.22) 28%,
+      rgba(0, 0, 0, 0.16) 36%,
+      rgba(0, 0, 0, 0.13) 48%,
+      rgba(0, 0, 0, 0.12) 66%,
+      rgba(0, 0, 0, 0.11) 84%,
+      rgba(0, 0, 0, 0.10) 100%
+    ),
+    radial-gradient(
+      ellipse 50% 30% at 15% 11%,
+      rgba(0, 0, 0, 0.08) 0%,
+      rgba(0, 0, 0, 0.14) 28%,
+      rgba(0, 0, 0, 0.32) 48%,
+      rgba(0, 0, 0, 0.62) 66%,
+      rgba(0, 0, 0, 0.88) 84%,
+      rgba(0, 0, 0, 1) 100%
+    );
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0.94) 0%,
+      rgba(0, 0, 0, 0.90) 6%,
+      rgba(0, 0, 0, 0.79) 12%,
+      rgba(0, 0, 0, 0.58) 17%,
+      rgba(0, 0, 0, 0.36) 22%,
+      rgba(0, 0, 0, 0.22) 28%,
+      rgba(0, 0, 0, 0.16) 36%,
+      rgba(0, 0, 0, 0.13) 48%,
+      rgba(0, 0, 0, 0.12) 66%,
+      rgba(0, 0, 0, 0.11) 84%,
+      rgba(0, 0, 0, 0.10) 100%
+    ),
+    radial-gradient(
+      ellipse 50% 30% at 15% 11%,
+      rgba(0, 0, 0, 0.08) 0%,
+      rgba(0, 0, 0, 0.14) 28%,
+      rgba(0, 0, 0, 0.32) 48%,
+      rgba(0, 0, 0, 0.62) 66%,
+      rgba(0, 0, 0, 0.88) 84%,
+      rgba(0, 0, 0, 1) 100%
+    );
+  mask-composite: intersect;
+}
+
+/* 年日历 12 张小月卡同源 12 段缓动宣纸溶图（整卡贯通，无 48px 硬切线，日期区约 14%–16% 淡雅水彩） */
+.cal-year-artwork-masked {
+  -webkit-mask-image:
+    linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0.90) 0%,
+      rgba(0, 0, 0, 0.84) 7%,
+      rgba(0, 0, 0, 0.68) 14%,
+      rgba(0, 0, 0, 0.44) 21%,
+      rgba(0, 0, 0, 0.27) 29%,
+      rgba(0, 0, 0, 0.19) 40%,
+      rgba(0, 0, 0, 0.16) 56%,
+      rgba(0, 0, 0, 0.14) 78%,
+      rgba(0, 0, 0, 0.12) 100%
+    ),
+    radial-gradient(
+      ellipse 46% 28% at 18% 10%,
+      rgba(0, 0, 0, 0.10) 0%,
+      rgba(0, 0, 0, 0.18) 32%,
+      rgba(0, 0, 0, 0.40) 56%,
+      rgba(0, 0, 0, 0.74) 78%,
+      rgba(0, 0, 0, 1) 100%
+    );
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0.90) 0%,
+      rgba(0, 0, 0, 0.84) 7%,
+      rgba(0, 0, 0, 0.68) 14%,
+      rgba(0, 0, 0, 0.44) 21%,
+      rgba(0, 0, 0, 0.27) 29%,
+      rgba(0, 0, 0, 0.19) 40%,
+      rgba(0, 0, 0, 0.16) 56%,
+      rgba(0, 0, 0, 0.14) 78%,
+      rgba(0, 0, 0, 0.12) 100%
+    ),
+    radial-gradient(
+      ellipse 46% 28% at 18% 10%,
+      rgba(0, 0, 0, 0.10) 0%,
+      rgba(0, 0, 0, 0.18) 32%,
+      rgba(0, 0, 0, 0.40) 56%,
+      rgba(0, 0, 0, 0.74) 78%,
+      rgba(0, 0, 0, 1) 100%
+    );
+  mask-composite: intersect;
+}
+
+.cal-footer-bar {
+  background: transparent;
+}
+
+.cal-hairline-grid {
+  border-color: var(--cal-hairline);
+}
+
+.cal-hairline-cell {
+  border-color: var(--cal-hairline);
+  background-color: transparent;
+}
+
+.cal-hairline-cell:hover {
+  background-color: var(--cal-cell-hover);
+}
+
+.cal-hairline-cell-outside {
+  border-color: var(--cal-hairline);
+  background-color: var(--cal-cell-outside-bg);
+  color: var(--cal-cell-outside-text);
+}
+
+.cal-hairline-cell-outside:hover {
+  background-color: var(--cal-cell-hover);
+}
+
+.cal-hairline-cell-selected {
+  border-color: var(--cal-hairline);
+  background-color: var(--cal-cell-selected-bg);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.cal-legend-pill {
+  background-color: var(--cal-legend-bg);
+  border: 1px solid var(--cal-legend-border);
+}
+
+/* Notion Calendar 风格事件条：左 2.5px 亮色竖条 + 高不透明浅色条 */
+.cal-chip-exam {
+  background-color: var(--cal-chip-exam-bg);
+  border-left: 2.5px solid var(--cal-chip-exam-bar);
+  color: var(--cal-chip-exam-text);
+}
+
+.cal-chip-assignment {
+  background-color: var(--cal-chip-hw-bg);
+  border-left: 2.5px solid var(--cal-chip-hw-bar);
+  color: var(--cal-chip-hw-text);
+}
+
+.cal-chip-manual {
+  background-color: var(--cal-chip-manual-bg);
+  border-left: 2.5px solid var(--cal-chip-manual-bar);
+  color: var(--cal-chip-manual-text);
+}
+
+.cal-chip-activity {
+  background-color: var(--cal-chip-act-bg);
+  border-left: 2.5px solid var(--cal-chip-act-bar);
+  color: var(--cal-chip-act-text);
+}
+
+.cal-chip-course {
+  background-color: var(--cal-chip-course-bg);
+  border-left: 2.5px solid var(--cal-chip-course-bar);
+  color: var(--cal-chip-course-text);
+}
+
+.cal-chip-done {
+  background-color: var(--cal-chip-done-bg);
+  border-left: 2.5px solid var(--cal-chip-done-bar);
+  color: var(--cal-chip-done-text);
+}
+
+/* 桌面宽容器展示事件标签条（Event Chips），窄容器自动降级为圆点 */
+.cal-cell-chips {
+  display: none;
+}
+
+.cal-cell-dots {
+  display: flex;
+}
+
+@media (min-width: 1024px) {
+  .cal-cell-chips {
+    display: flex;
+  }
+
+  .cal-cell-dots {
+    display: none;
+  }
+}
+
+@supports (container-type: inline-size) {
+  @media (min-width: 1024px) {
+    .cal-cell-chips {
+      display: none;
+    }
+
+    .cal-cell-dots {
+      display: flex;
+    }
+  }
+
+  @container (min-width: 520px) {
+    .cal-cell-chips {
+      display: flex;
+    }
+
+    .cal-cell-dots {
+      display: none;
+    }
+  }
+}
+
+.cal-canopy-pill {
+  background-color: var(--cal-canopy-pill-bg);
+  border: 1px solid var(--cal-canopy-pill-border);
+}
+
+.cal-canopy-pill:hover {
+  background-color: var(--cal-canopy-pill-hover);
+}
+
+dialog.cal-artwork-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  max-width: min(92vw, 760px);
+  max-height: 90vh;
+  overflow: visible;
+}
+
+dialog.cal-artwork-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.cal-artwork-dialog::backdrop {
+  background: var(--cal-dialog-backdrop);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+@media (forced-colors: active) {
+  .cal-art-card,
+  .cal-hairline-cell,
+  .cal-canopy-pill {
+    border: 1px solid CanvasText;
+  }
+}
+
+

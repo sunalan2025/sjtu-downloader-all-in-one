@@ -24,6 +24,11 @@ function buildCloudFolderSegments(cloudDestRoot?: string): string[] {
   return [...cleanRoot, CLOUD_PLANNER_FOLDER_NAME]
 }
 
+function isRemoteNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '')
+  return /\b404\b|not[_\s-]*found|no[_\s-]*such|不存在|路径错误|目录不存在|file not exist/i.test(msg)
+}
+
 /**
  * 将个人待办与每日日记与交大云盘进行双向增量合并与可读 Markdown 上传同步
  */
@@ -42,30 +47,63 @@ export async function syncPlannerWithCloud(opts?: {
   }
 
   const store = getPlannerStore()
+  const prevLastSync = store.getSnapshot().lastCloudSyncAt ?? 0
   const folderSegments = buildCloudFolderSegments(opts?.cloudDestRoot)
   const remoteBase = folderSegments.join('/')
   const snapshotRemotePath = `${remoteBase}/${CLOUD_SNAPSHOT_FILE_NAME}`
   let mergedEntries = 0
 
-  // 1. 先尝试探测远端是否已有 planner-snapshot.json，若存在则拉取并按时间戳增量合并（不丢双端新建内容）
+  // 1. 先尝试探测远端是否已有 planner-snapshot.json，若存在则拉取并按时间戳增量合并（不丢双端新建内容与删除墓碑）
+  let hasRemoteSnapshot = false
   try {
     const dirListing = await listDirectoryContents(userToken, folderSegments, 1, 100)
-    const hasRemoteSnapshot = dirListing.contents.some(
+    hasRemoteSnapshot = dirListing.contents.some(
       item => item.type === 'file' && item.name === CLOUD_SNAPSHOT_FILE_NAME
     )
-    if (hasRemoteSnapshot) {
-      const downloadUrl = await getFileDownloadUrl(userToken, [...folderSegments, CLOUD_SNAPSHOT_FILE_NAME])
-      const resp = await sjtuSession().fetch(downloadUrl, { method: 'GET' })
-      if (resp.ok) {
-        const rawJson = await resp.json()
-        const mergeRes = store.mergeRemoteSnapshot(rawJson)
-        if (mergeRes.mergedChanged) {
-          mergedEntries = Object.keys(mergeRes.snapshot.journals).length + mergeRes.snapshot.manualTodos.length
-        }
+  } catch (err) {
+    if (!isRemoteNotFoundError(err)) {
+      return {
+        ok: false,
+        uploadedFiles: 0,
+        mergedEntries: 0,
+        error: `读取云盘同步目录失败，已中止上传以避免覆盖远端记录：${err instanceof Error ? err.message : String(err)}`
       }
     }
-  } catch {
-    // 远端目录或快照尚不存在时属于首次同步，直接继续上传本地快照
+  }
+
+  if (hasRemoteSnapshot) {
+    try {
+      const downloadUrl = await getFileDownloadUrl(userToken, [...folderSegments, CLOUD_SNAPSHOT_FILE_NAME])
+      const resp = await sjtuSession().fetch(downloadUrl, { method: 'GET' })
+      if (!resp.ok) {
+        return {
+          ok: false,
+          uploadedFiles: 0,
+          mergedEntries: 0,
+          error: `拉取云端快照失败 (HTTP ${resp.status})，已中止上传以避免覆盖远端记录`
+        }
+      }
+      const rawJson = await resp.json()
+      if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+        return {
+          ok: false,
+          uploadedFiles: 0,
+          mergedEntries: 0,
+          error: '云端快照内容格式异常，已中止上传以避免覆盖远端记录'
+        }
+      }
+      const mergeRes = store.mergeRemoteSnapshot(rawJson)
+      if (mergeRes.mergedChanged) {
+        mergedEntries = Object.keys(mergeRes.snapshot.journals).length + mergeRes.snapshot.manualTodos.length
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        uploadedFiles: 0,
+        mergedEntries: 0,
+        error: `拉取或解析云端快照失败，已中止上传以避免覆盖远端记录：${err instanceof Error ? err.message : String(err)}`
+      }
+    }
   }
 
   const tmpDir = mkdtempSync(path.join(tmpdir(), 'sjtu-planner-sync-'))
@@ -82,12 +120,17 @@ export async function syncPlannerWithCloud(opts?: {
     await uploadLocalFileToCloud(userToken, localSnapFile, snapshotRemotePath, 'overwrite')
     uploadedFiles++
 
-    // 同步可读的每日 Markdown 文件（近期 30 篇，或上次同步后修改过的篇目）
-    const lastSync = store.getSnapshot().lastCloudSyncAt ?? 0
-    const allJournals = Object.values(current.journals).sort((a, b) => b.dateKey.localeCompare(a.dateKey))
-    const dirtyJournals = allJournals.filter(j => j.updatedAt > lastSync || allJournals.length <= 15).slice(0, 30)
+    // 同步可读的每日 Markdown 文件：基于合并前的 prevLastSync，按时间升序取最多 30 篇，确保超 30 篇时水位不越过未上传篇目
+    const allJournalsAsc = Object.values(current.journals).sort(
+      (a, b) => a.updatedAt - b.updatedAt || a.dateKey.localeCompare(b.dateKey)
+    )
+    const dirtyAll =
+      allJournalsAsc.length <= 15
+        ? allJournalsAsc
+        : allJournalsAsc.filter(j => j.updatedAt > prevLastSync)
+    const batch = dirtyAll.slice(0, 30)
 
-    for (const entry of dirtyJournals) {
+    for (const entry of batch) {
       const ym = entry.dateKey.slice(0, 7)
       const mdText = formatJournalMarkdownDocument(entry, {
         courses: opts?.scheduleEvents || [],
@@ -101,14 +144,18 @@ export async function syncPlannerWithCloud(opts?: {
       uploadedFiles++
     }
 
-    const finalRes = store.mergeRemoteSnapshot(current, syncTs)
+    const hasRemainingDirty = dirtyAll.length > batch.length
+    const nextWatermark = hasRemainingDirty
+      ? Math.max(prevLastSync, batch[batch.length - 1].updatedAt - 1)
+      : syncTs
+    const finalSnap = store.setLastCloudSyncAt(nextWatermark)
     return {
       ok: true,
       uploadedFiles,
       mergedEntries,
       remotePath: `/${remoteBase}`,
-      lastCloudSyncAt: syncTs,
-      snapshot: finalRes.snapshot
+      lastCloudSyncAt: nextWatermark,
+      snapshot: finalSnap
     }
   } catch (err) {
     return {

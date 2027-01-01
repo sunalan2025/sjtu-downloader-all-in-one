@@ -7,8 +7,9 @@
 import { ipcMain, dialog } from 'electron'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 import { triggerRescheduleAll } from '../concurrency'
-import { existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { digest } from '../backup/catalog'
 import type {
   CanvasAssignmentItem,
@@ -38,6 +39,7 @@ import {
   extractVshareLinks,
   sanitizeFsName
 } from './api'
+import { safeFetch } from './safe-fetch'
 import {
   buildClassVideoFileName,
   extractLectureNum
@@ -47,6 +49,17 @@ import { isLegacyCanvasVideo } from '../../shared/canvas-video'
 import { downloadModuleVideo } from './hls-download'
 import { cloudFileExists, uploadLocalFileToCloud } from '../cloudpan'
 
+import {
+  fetchCanvasAnnouncements,
+  fetchCanvasConversationDetail,
+  fetchCanvasDiscussions,
+  fetchCanvasGrades,
+  fetchCanvasInbox,
+  fetchCanvasPageDetail,
+  fetchCanvasPages,
+  fetchCanvasQuizzes,
+  fetchCanvasSyllabus
+} from './academics'
 import {
   setCanvasSession,
   getSession,
@@ -99,6 +112,7 @@ export function setHlsActiveReporter(reporter: HlsActiveReporter): void {
 }
 
 const concurrencyResolvers = new Set<() => void>()
+let reservedHlsSlots = 0
 
 export function notifyConcurrencySlotAvailable(): void {
   if (concurrencyResolvers.size === 0) return
@@ -129,13 +143,35 @@ function isAbortLikeError(err: unknown): boolean {
   return err instanceof Error && (err.name === 'AbortError' || err.message === 'AbortError')
 }
 
-async function waitForConcurrencySlot(signal?: AbortSignal): Promise<void> {
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length)
+  if (items.length === 0) return results
+  let nextIdx = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const i = nextIdx++
+      try {
+        results[i] = { status: 'fulfilled', value: await fn(items[i], i) }
+      } catch (reason) {
+        results[i] = { status: 'rejected', reason }
+      }
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+async function waitForConcurrencySlot(signal?: AbortSignal): Promise<() => void> {
   if (signal?.aborted) {
     const err = new Error('AbortError')
     err.name = 'AbortError'
     throw err
   }
-  if (!_concurrencyProvider) return
+  if (!_concurrencyProvider) return () => {}
   while (true) {
     if (signal?.aborted) {
       const err = new Error('AbortError')
@@ -143,7 +179,15 @@ async function waitForConcurrencySlot(signal?: AbortSignal): Promise<void> {
       throw err
     }
     const { active, concurrency } = _concurrencyProvider()
-    if (active < concurrency) return
+    if (active + reservedHlsSlots < concurrency) {
+      reservedHlsSlots++
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        reservedHlsSlots = Math.max(0, reservedHlsSlots - 1)
+      }
+    }
     let resolver!: () => void
     const slotPromise = new Promise<void>(r => { resolver = r })
     concurrencyResolvers.add(resolver)
@@ -279,62 +323,31 @@ export function registerCanvasHandlers(): void {
         const overwrite = conflictStrategy === 'overwrite'
         const filtered = sessions.filter(s => selectedTeachers.includes(s.teacher))
         const specs: CanvasDownloadTaskSpec[] = []
+        const legacyTargets: Array<{ s: CanvasVideoSession; idx: number; lecNum: number; needTeacher: boolean; needPpt: boolean; teacherFile: string; pptFile: string }> = []
 
         for (let idx = 0; idx < filtered.length; idx++) {
           const s = filtered[idx]
           const isLegacy = isLegacyCanvasVideo(s)
           if (isLegacy) {
-            const streamUrls = await fetchLegacyVodStreamUrls(session, s.videoId)
             const lecNum = extractLectureNum(s.videoName) || (idx + 1)
-            if (streamUrls.teacherUrl) {
-              const fileName = `${cleanCourse} - 第${lecNum}讲 教师视角 (MP4).mp4`
-              const destPath = videosDir ? join(videosDir, fileName) : ''
-              const taskId = `canvas_legacy_vid_${courseId}_${s.videoId}_0`
-              if (!overwrite && destPath && existsSync(destPath) && statSync(destPath).size > 0) {
-                emitToRenderer('download:progress', {
-                  taskId, state: 'skipped', received: 0, total: 0, filePath: destPath, message: '已存在，跳过'
-                })
-              } else {
-                specs.push({
-                  taskId,
-                  url: streamUrls.teacherUrl,
-                  courseName: cleanCourse,
-                  term,
-                  category: '课堂视频',
-                  platform: 'Canvas课程',
-                  fileName,
-                  source: 'canvas-video',
-                  canvasCourseId: courseId,
-                  canvasVideoId: s.videoId,
-                  canvasStreamIdx: 0,
-                  isHls: false
-                })
-              }
+            const teacherFile = `${cleanCourse} - 第${lecNum}讲 教师视角 (MP4).mp4`
+            const pptFile = `${cleanCourse} - 第${lecNum}讲 PPT投影视角 (MP4).mp4`
+            const teacherDest = videosDir ? join(videosDir, teacherFile) : ''
+            const pptDest = videosDir ? join(videosDir, pptFile) : ''
+            const teacherExists = !overwrite && !!teacherDest && existsSync(teacherDest) && statSync(teacherDest).size > 0
+            const pptExists = !overwrite && !!pptDest && existsSync(pptDest) && statSync(pptDest).size > 0
+            if (teacherExists) {
+              emitToRenderer('download:progress', {
+                taskId: `canvas_legacy_vid_${courseId}_${s.videoId}_0`, state: 'skipped', received: 0, total: 0, filePath: teacherDest, message: '已存在，跳过'
+              })
             }
-            if (streamUrls.pptUrl) {
-              const fileName = `${cleanCourse} - 第${lecNum}讲 PPT投影视角 (MP4).mp4`
-              const destPath = videosDir ? join(videosDir, fileName) : ''
-              const taskId = `canvas_legacy_vid_${courseId}_${s.videoId}_1`
-              if (!overwrite && destPath && existsSync(destPath) && statSync(destPath).size > 0) {
-                emitToRenderer('download:progress', {
-                  taskId, state: 'skipped', received: 0, total: 0, filePath: destPath, message: '已存在，跳过'
-                })
-              } else {
-                specs.push({
-                  taskId,
-                  url: streamUrls.pptUrl,
-                  courseName: cleanCourse,
-                  term,
-                  category: '课堂视频',
-                  platform: 'Canvas课程',
-                  fileName,
-                  source: 'canvas-video',
-                  canvasCourseId: courseId,
-                  canvasVideoId: s.videoId,
-                  canvasStreamIdx: 1,
-                  isHls: false
-                })
-              }
+            if (pptExists) {
+              emitToRenderer('download:progress', {
+                taskId: `canvas_legacy_vid_${courseId}_${s.videoId}_1`, state: 'skipped', received: 0, total: 0, filePath: pptDest, message: '已存在，跳过'
+              })
+            }
+            if (!teacherExists || !pptExists) {
+              legacyTargets.push({ s, idx, lecNum, needTeacher: !teacherExists, needPpt: !pptExists, teacherFile, pptFile })
             }
           } else {
             for (let chIdx = 0; chIdx < 2; chIdx++) {
@@ -366,7 +379,56 @@ export function registerCanvasHandlers(): void {
           }
         }
 
-        return { ok: true, specs }
+        const warnings: string[] = []
+        if (legacyTargets.length > 0) {
+          const settled = await runWithConcurrency(legacyTargets, 5, async target => ({
+            target,
+            streamUrls: await fetchLegacyVodStreamUrls(session, target.s.videoId)
+          }))
+          for (let i = 0; i < settled.length; i++) {
+            const res = settled[i]
+            const target = legacyTargets[i]
+            if (res.status !== 'fulfilled') {
+              warnings.push(`第${target.lecNum}讲地址获取失败: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`)
+              continue
+            }
+            const { streamUrls } = res.value
+            if (target.needTeacher && streamUrls.teacherUrl) {
+              specs.push({
+                taskId: `canvas_legacy_vid_${courseId}_${target.s.videoId}_0`,
+                url: streamUrls.teacherUrl,
+                courseName: cleanCourse,
+                term,
+                category: '课堂视频',
+                platform: 'Canvas课程',
+                fileName: target.teacherFile,
+                source: 'canvas-video',
+                canvasCourseId: courseId,
+                canvasVideoId: target.s.videoId,
+                canvasStreamIdx: 0,
+                isHls: false
+              })
+            }
+            if (target.needPpt && streamUrls.pptUrl) {
+              specs.push({
+                taskId: `canvas_legacy_vid_${courseId}_${target.s.videoId}_1`,
+                url: streamUrls.pptUrl,
+                courseName: cleanCourse,
+                term,
+                category: '课堂视频',
+                platform: 'Canvas课程',
+                fileName: target.pptFile,
+                source: 'canvas-video',
+                canvasCourseId: courseId,
+                canvasVideoId: target.s.videoId,
+                canvasStreamIdx: 1,
+                isHls: false
+              })
+            }
+          }
+        }
+
+        return { ok: true, specs, warning: warnings.length > 0 ? warnings.join('；') : undefined }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
@@ -402,64 +464,32 @@ export function registerCanvasHandlers(): void {
         const videosDir = destRoot ? join(destRoot, ...folderSegs) : ''
         if (videosDir) mkdirSync(videosDir, { recursive: true })
         const specs: CanvasDownloadTaskSpec[] = []
+        const legacyTargets: Array<{ item: CanvasLectureDownloadItem; session: CanvasVideoSession; needTeacher: boolean; needPpt: boolean; teacherFile: string; pptFile: string }> = []
         for (const item of lectureItems) {
           const session = item.teacher ?? item.ppt
           if (!session) continue
           const isLegacy = isLegacyCanvasVideo(session)
 
           if (isLegacy) {
-            const streamUrls = await fetchLegacyVodStreamUrls(getSession(), session.videoId)
-            if (item.teacher && streamUrls.teacherUrl) {
-              const rawFileName = `${cleanCourse} - 第${item.lectureNum}讲 教师视角 (MP4).mp4`
-              const fileName = isAudioOnly ? rawFileName.replace(/\.mp4$/, '.m4a') : rawFileName
-              const destPath = videosDir ? join(videosDir, fileName) : ''
-              const taskId = `canvas_lecture_${courseId}_${item.lectureNum}_teacher`
-              if (!overwrite && destPath && existsSync(destPath) && statSync(destPath).size > 0) {
-                emitToRenderer('download:progress', {
-                  taskId, state: 'skipped', received: 0, total: 0, filePath: destPath, message: '已存在，跳过'
-                })
-              } else {
-                specs.push({
-                  taskId,
-                  url: streamUrls.teacherUrl,
-                  courseName: cleanCourse,
-                  term,
-                  category: videoCategory,
-                  platform: 'Canvas课程',
-                  fileName,
-                  source: 'canvas-video',
-                  canvasCourseId: courseId,
-                  canvasVideoId: session.videoId,
-                  canvasStreamIdx: 0,
-                  isHls: false,
-                  extractAudio: isAudioOnly
-                })
-              }
+            const rawTeacherFile = `${cleanCourse} - 第${item.lectureNum}讲 教师视角 (MP4).mp4`
+            const teacherFile = isAudioOnly ? rawTeacherFile.replace(/\.mp4$/, '.m4a') : rawTeacherFile
+            const pptFile = `${cleanCourse} - 第${item.lectureNum}讲 PPT投影视角 (MP4).mp4`
+            const teacherDest = videosDir ? join(videosDir, teacherFile) : ''
+            const pptDest = videosDir ? join(videosDir, pptFile) : ''
+            const needTeacher = Boolean(item.teacher) && !(!overwrite && teacherDest && existsSync(teacherDest) && statSync(teacherDest).size > 0)
+            const needPpt = Boolean(item.ppt && !isAudioOnly) && !(!overwrite && pptDest && existsSync(pptDest) && statSync(pptDest).size > 0)
+            if (item.teacher && !needTeacher) {
+              emitToRenderer('download:progress', {
+                taskId: `canvas_lecture_${courseId}_${item.lectureNum}_teacher`, state: 'skipped', received: 0, total: 0, filePath: teacherDest, message: '已存在，跳过'
+              })
             }
-            if (item.ppt && !isAudioOnly && streamUrls.pptUrl) {
-              const fileName = `${cleanCourse} - 第${item.lectureNum}讲 PPT投影视角 (MP4).mp4`
-              const destPath = videosDir ? join(videosDir, fileName) : ''
-              const taskId = `canvas_lecture_${courseId}_${item.lectureNum}_ppt`
-              if (!overwrite && destPath && existsSync(destPath) && statSync(destPath).size > 0) {
-                emitToRenderer('download:progress', {
-                  taskId, state: 'skipped', received: 0, total: 0, filePath: destPath, message: '已存在，跳过'
-                })
-              } else {
-                specs.push({
-                  taskId,
-                  url: streamUrls.pptUrl,
-                  courseName: cleanCourse,
-                  term,
-                  category: videoCategory,
-                  platform: 'Canvas课程',
-                  fileName,
-                  source: 'canvas-video',
-                  canvasCourseId: courseId,
-                  canvasVideoId: session.videoId,
-                  canvasStreamIdx: 1,
-                  isHls: false
-                })
-              }
+            if (item.ppt && !isAudioOnly && !needPpt) {
+              emitToRenderer('download:progress', {
+                taskId: `canvas_lecture_${courseId}_${item.lectureNum}_ppt`, state: 'skipped', received: 0, total: 0, filePath: pptDest, message: '已存在，跳过'
+              })
+            }
+            if (needTeacher || needPpt) {
+              legacyTargets.push({ item, session, needTeacher, needPpt, teacherFile, pptFile })
             }
           } else {
             const roles: Array<{ role: 'teacher' | 'ppt'; idx: number }> = []
@@ -496,7 +526,57 @@ export function registerCanvasHandlers(): void {
           }
         }
 
-        return { ok: true, specs }
+        const warnings: string[] = []
+        if (legacyTargets.length > 0) {
+          const settled = await runWithConcurrency(legacyTargets, 5, async target => ({
+            target,
+            streamUrls: await fetchLegacyVodStreamUrls(getSession(), target.session.videoId)
+          }))
+          for (let i = 0; i < settled.length; i++) {
+            const res = settled[i]
+            const target = legacyTargets[i]
+            if (res.status !== 'fulfilled') {
+              warnings.push(`第${target.item.lectureNum}讲地址获取失败: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`)
+              continue
+            }
+            const { streamUrls } = res.value
+            if (target.needTeacher && streamUrls.teacherUrl) {
+              specs.push({
+                taskId: `canvas_lecture_${courseId}_${target.item.lectureNum}_teacher`,
+                url: streamUrls.teacherUrl,
+                courseName: cleanCourse,
+                term,
+                category: videoCategory,
+                platform: 'Canvas课程',
+                fileName: target.teacherFile,
+                source: 'canvas-video',
+                canvasCourseId: courseId,
+                canvasVideoId: target.session.videoId,
+                canvasStreamIdx: 0,
+                isHls: false,
+                extractAudio: isAudioOnly
+              })
+            }
+            if (target.needPpt && streamUrls.pptUrl) {
+              specs.push({
+                taskId: `canvas_lecture_${courseId}_${target.item.lectureNum}_ppt`,
+                url: streamUrls.pptUrl,
+                courseName: cleanCourse,
+                term,
+                category: videoCategory,
+                platform: 'Canvas课程',
+                fileName: target.pptFile,
+                source: 'canvas-video',
+                canvasCourseId: courseId,
+                canvasVideoId: target.session.videoId,
+                canvasStreamIdx: 1,
+                isHls: false
+              })
+            }
+          }
+        }
+
+        return { ok: true, specs, warning: warnings.length > 0 ? warnings.join('；') : undefined }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
@@ -577,7 +657,7 @@ export function registerCanvasHandlers(): void {
     }
   })
 
-  // ─── 模块视频下载（直接 MP4，走 download:start） ───
+  // ─── 模块视频下载（直接 MP4 / 纯音频 .m4a，走 download:start） ───
   handle(
     'canvas:module-video-download',
     async (
@@ -589,10 +669,13 @@ export function registerCanvasHandlers(): void {
       destRoot: string,
       conflictStrategy?: 'skip' | 'overwrite',
       term?: string,
-      namingTemplate?: string
+      namingTemplate?: string,
+      qualityOption?: number | string
     ) => {
       try {
         const cleanCourse = sanitizeFsName(courseName)
+        const isAudioOnly = qualityOption === 'audio_only'
+        const targetExt = isAudioOnly ? '.m4a' : '.mp4'
         const folderSegs = resolveArchiveFolderSegments(namingTemplate, {
           term,
           course: courseName,
@@ -609,9 +692,10 @@ export function registerCanvasHandlers(): void {
         for (const t of extTools) {
           const taskId = `canvas_exttool_${courseId}_${t.fileId}`
           const baseName = sanitizeFsName(`${courseName}-${t.title}`)
-          const mp4Path = videosDir ? join(videosDir, `${baseName}.mp4`) : ''
-          if (!overwrite && mp4Path && existsSync(mp4Path) && statSync(mp4Path).size > 0) {
-            emitToRenderer('download:progress', { taskId, state: 'skipped', received: 0, total: 0, filePath: mp4Path, message: '已存在，跳过' })
+          const fileName = `${baseName}${targetExt}`
+          const destPath = videosDir ? join(videosDir, fileName) : ''
+          if (!overwrite && destPath && existsSync(destPath) && statSync(destPath).size > 0) {
+            emitToRenderer('download:progress', { taskId, state: 'skipped', received: 0, total: 0, filePath: destPath, message: '已存在，跳过' })
             continue
           }
           specs.push({
@@ -622,20 +706,22 @@ export function registerCanvasHandlers(): void {
             category: '课堂视频',
             subDir: '单元视频',
             platform: 'Canvas课程',
-            fileName: `${baseName}.mp4`,
+            fileName,
             source: 'canvas-exttool-video',
             canvasCourseId: courseId,
             canvasModuleItemId: t.moduleItemId,
-            canvasFileId: t.fileId
+            canvasFileId: t.fileId,
+            ...(isAudioOnly ? { extractAudio: true } : {})
           })
         }
 
         for (const u of extUrls) {
           const taskId = `canvas_exturl_${courseId}_${u.uuid}`
           const baseName = sanitizeFsName(`${courseName}-${u.title}`)
-          const mp4Path = videosDir ? join(videosDir, `${baseName}.mp4`) : ''
-          if (!overwrite && mp4Path && existsSync(mp4Path) && statSync(mp4Path).size > 0) {
-            emitToRenderer('download:progress', { taskId, state: 'skipped', received: 0, total: 0, filePath: mp4Path, message: '已存在，跳过' })
+          const fileName = `${baseName}${targetExt}`
+          const destPath = videosDir ? join(videosDir, fileName) : ''
+          if (!overwrite && destPath && existsSync(destPath) && statSync(destPath).size > 0) {
+            emitToRenderer('download:progress', { taskId, state: 'skipped', received: 0, total: 0, filePath: destPath, message: '已存在，跳过' })
             continue
           }
           specs.push({
@@ -646,10 +732,11 @@ export function registerCanvasHandlers(): void {
             category: '课堂视频',
             subDir: '单元视频',
             platform: 'Canvas课程',
-            fileName: `${baseName}.mp4`,
+            fileName,
             source: 'canvas-exturl-video',
             canvasCourseId: courseId,
-            canvasVshareUuid: u.uuid
+            canvasVshareUuid: u.uuid,
+            ...(isAudioOnly ? { extractAudio: true } : {})
           })
         }
 
@@ -677,13 +764,26 @@ export function registerCanvasHandlers(): void {
       cloudDestRoot?: string,
       namingTemplate?: string
     ) => {
+      if (destRoot && !isAbsolute(destRoot)) {
+        return { ok: false, error: '保存目录必须是绝对路径' }
+      }
+      if (taskId && activeHlsControllers.has(taskId)) {
+        return { ok: false, error: '相同任务正在下载中' }
+      }
       const abortController = new AbortController()
       if (taskId) {
         activeHlsControllers.set(taskId, abortController)
       }
+      let tempRoot: string | undefined
       try {
         const session = getSession()
-        const localDest = destRoot || (process.platform === 'win32' ? 'C:/tmp' : '/tmp')
+        if (!destRoot) {
+          tempRoot = mkdtempSync(join(tmpdir(), 'sjtu-hls-'))
+        }
+        const localDest = destRoot || tempRoot!
+        const safeBaseName = sanitizeFsName(baseName)
+        const isAudioOnly = qualityOption === 'audio_only'
+        const targetExt = isAudioOnly ? 'm4a' : 'mp4'
         const folderSegs = resolveArchiveFolderSegments(namingTemplate, {
           term,
           course: courseName,
@@ -697,22 +797,24 @@ export function registerCanvasHandlers(): void {
         const strategy = conflictStrategy ?? 'skip'
         const remotePathBase = buildCloudRemoteSegments(
           cloudDestRoot,
-          [...folderSegs, sanitizeFsName(baseName)],
+          [...folderSegs, safeBaseName],
           'SJTU Canvas课程'
         ).join('/')
-        const localMp4 = join(videosDir, `${baseName}.mp4`)
-        const localTs = join(videosDir, `${baseName}.ts`)
+        const localMp4 = join(videosDir, `${safeBaseName}.mp4`)
+        const localTs = join(videosDir, `${safeBaseName}.ts`)
+        const localM4a = join(videosDir, `${safeBaseName}.m4a`)
 
         if (cloudUserToken && !destRoot && strategy === 'skip') {
-          if (await cloudFileExists(cloudUserToken, `${remotePathBase}.mp4`)) {
-            console.log(`[hls] 云盘已存在，跳过: ${remotePathBase}.mp4`)
-            return { ok: true, skipped: true, cloudPath: `${remotePathBase}.mp4` }
+          if (await cloudFileExists(cloudUserToken, `${remotePathBase}.${targetExt}`)) {
+            console.log(`[hls] 云盘已存在，跳过: ${remotePathBase}.${targetExt}`)
+            return { ok: true, skipped: true, cloudPath: `${remotePathBase}.${targetExt}` }
           }
         }
 
         if (strategy === 'overwrite') {
           try { if (existsSync(localMp4)) unlinkSync(localMp4) } catch { /* ignore */ }
           try { if (existsSync(localTs)) unlinkSync(localTs) } catch { /* ignore */ }
+          try { if (existsSync(localM4a)) unlinkSync(localM4a) } catch { /* ignore */ }
         }
 
         if (taskId) {
@@ -721,7 +823,7 @@ export function registerCanvasHandlers(): void {
             state: 'downloading',
             received: 0,
             total: 0,
-            fileName: `${baseName}.mp4`,
+            fileName: `${safeBaseName}.${targetExt}`,
             courseName,
             transferKind: 'course-download',
             canPause: false,
@@ -729,18 +831,18 @@ export function registerCanvasHandlers(): void {
           })
         }
 
-        await waitForConcurrencySlot(abortController.signal)
-
-        _hlsActiveReporter?.(1)
-        const isAudioOnly = qualityOption === 'audio_only'
-
+        const releaseSlot = await waitForConcurrencySlot(abortController.signal)
+        let activeReported = false
         let result
         try {
+          _hlsActiveReporter?.(1)
+          activeReported = true
+          releaseSlot()
           result = await downloadModuleVideo(
             session,
             iframeUrl,
             videosDir,
-            baseName,
+            safeBaseName,
             p => {
               if (abortController.signal.aborted) return
               if (taskId) {
@@ -755,7 +857,7 @@ export function registerCanvasHandlers(): void {
               }
               emitToRenderer('canvas:hls-progress', {
                 taskId,
-                baseName,
+                baseName: safeBaseName,
                 ...p
               })
             },
@@ -775,7 +877,8 @@ export function registerCanvasHandlers(): void {
           }
           throw hlsErr
         } finally {
-          _hlsActiveReporter?.(-1)
+          releaseSlot()
+          if (activeReported) _hlsActiveReporter?.(-1)
           notifyConcurrencySlotAvailable()
           triggerRescheduleAll()
         }
@@ -904,7 +1007,12 @@ export function registerCanvasHandlers(): void {
         }
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       } finally {
-        if (taskId) activeHlsControllers.delete(taskId)
+        if (tempRoot) {
+          try { rmSync(tempRoot, { recursive: true, force: true }) } catch { /* ignore */ }
+        }
+        if (taskId && activeHlsControllers.get(taskId) === abortController) {
+          activeHlsControllers.delete(taskId)
+        }
       }
     }
   )
@@ -949,16 +1057,15 @@ export function registerCanvasHandlers(): void {
         emitToRenderer('canvas:assignment-progress', { taskId, current: 0, total, phase: '开始归档课程作业…' })
       }
 
-      for (let i = 0; i < opts.assignments.length; i++) {
-        const assignment = opts.assignments[i]
+      let assignDone = 0
+      const settledAssign = await runWithConcurrency(opts.assignments, 3, async (assignment, i) => {
         if (taskId) {
           emitToRenderer('canvas:assignment-progress', {
-            taskId, current: i, total,
+            taskId, current: assignDone, total,
             phase: `正在归档 ${assignment.name}…`,
             assignmentName: assignment.name
           })
         }
-
         const res = await downloadAssignmentArchive(
           session,
           {
@@ -978,35 +1085,44 @@ export function registerCanvasHandlers(): void {
             emitCanvasTaskSnapshot({
               taskId,
               state: 'downloading',
-              received: i,
+              received: assignDone,
               total,
               unit: 'count',
               message: `${assignment.name} · ${phase}`
             })
             emitToRenderer('canvas:assignment-progress', {
-              taskId, current: i, total,
+              taskId, current: assignDone, total,
               phase,
               assignmentName: assignment.name
             })
           }
         )
-
-        results.push({ assignmentName: assignment.name, ok: res.ok, path: res.path, cloudPath: res.cloudPath, error: res.error })
-
+        results[i] = { assignmentName: assignment.name, ok: res.ok, path: res.path, cloudPath: res.cloudPath, error: res.error }
+        assignDone++
         if (taskId) {
           emitCanvasTaskSnapshot({
             taskId,
             state: 'downloading',
-            received: i + 1,
+            received: assignDone,
             total,
             unit: 'count',
             message: res.ok ? `${assignment.name} 归档完成` : `${assignment.name} 归档失败`
           })
           emitToRenderer('canvas:assignment-progress', {
-            taskId, current: i + 1, total,
+            taskId, current: assignDone, total,
             phase: res.ok ? `${assignment.name} 归档完成` : `${assignment.name} 归档失败`,
             assignmentName: assignment.name
           })
+        }
+      })
+      for (let i = 0; i < settledAssign.length; i++) {
+        if (settledAssign[i].status === 'rejected') {
+          const reason = (settledAssign[i] as PromiseRejectedResult).reason
+          results[i] = {
+            assignmentName: opts.assignments[i].name,
+            ok: false,
+            error: reason instanceof Error ? reason.message : String(reason)
+          }
         }
       }
 
@@ -1200,10 +1316,8 @@ export function registerCanvasHandlers(): void {
       const tryFetchBuf = async (
         fn: (input: string, init?: RequestInit) => Promise<Response>
       ): Promise<{ buf: Buffer; mime: string } | null> => {
-        const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(), 15_000)
         try {
-          const resp = await fn(trimmed, { method: 'GET', headers, signal: controller.signal })
+          const resp = await fn(trimmed, { method: 'GET', headers })
           if (!resp.ok) return null
           const ab = await resp.arrayBuffer()
           if (ab.byteLength === 0 || ab.byteLength > 12 * 1024 * 1024) return null
@@ -1212,18 +1326,16 @@ export function registerCanvasHandlers(): void {
           return { buf: Buffer.from(ab), mime }
         } catch {
           return null
-        } finally {
-          clearTimeout(timer)
         }
       }
 
       const ses = getSession()
       let fetched =
         ses && typeof ses.fetch === 'function'
-          ? await tryFetchBuf(ses.fetch.bind(ses))
+          ? await tryFetchBuf((input, init) => safeFetch(ses, input, init, 0, 15_000))
           : null
       if (!fetched) {
-        fetched = await tryFetchBuf(fetch)
+        fetched = await tryFetchBuf((input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(15_000) }))
       }
       if (!fetched) {
         return { ok: false, error: '幻灯片图片加载失败' }
@@ -1372,20 +1484,20 @@ export function registerCanvasHandlers(): void {
         emitToRenderer('canvas:transcript-progress', { taskId: opts.taskId, current: 0, total, phase: '开始导出语音逐字稿…' })
       }
 
-      for (let i = 0; i < total; i++) {
-        const lec = opts.lectures[i]
+      let transcriptDone = 0
+      const settledTrans = await runWithConcurrency(opts.lectures, 3, async (lec, i) => {
         if (opts.taskId) {
           emitCanvasTaskSnapshot({
             taskId: opts.taskId,
             state: 'downloading',
-            received: i,
+            received: transcriptDone,
             total,
             unit: 'count',
             message: `正在处理 ${lec.lectureName}…`
           })
           emitToRenderer('canvas:transcript-progress', {
             taskId: opts.taskId,
-            current: i,
+            current: transcriptDone,
             total,
             phase: `正在处理 ${lec.lectureName}…`
           })
@@ -1412,8 +1524,9 @@ export function registerCanvasHandlers(): void {
         } else {
           const lecToken = (lec.courseId ? getCachedToken(lec.courseId) : null) || fallbackToken
           if (!lecToken || !lec.courseId) {
-            results.push({ lectureName: lec.lectureName, ok: false, error: '缺少该课程的视频访问凭据，请先重新扫描课程' })
-            continue
+            results[i] = { lectureName: lec.lectureName, ok: false, error: '缺少该课程的视频访问凭据，请先重新扫描课程' }
+            transcriptDone++
+            return
           }
           r = await downloadLectureTranscript(session, {
             courseName: opts.courseName,
@@ -1431,23 +1544,34 @@ export function registerCanvasHandlers(): void {
           })
         }
 
-        results.push({ lectureName: lec.lectureName, ...r })
+        results[i] = { lectureName: lec.lectureName, ...r }
+        transcriptDone++
 
         if (opts.taskId) {
           emitCanvasTaskSnapshot({
             taskId: opts.taskId,
             state: 'downloading',
-            received: i + 1,
+            received: transcriptDone,
             total,
             unit: 'count',
             message: r.ok ? `${lec.lectureName} 字幕已导出` : `${lec.lectureName} 导出失败`
           })
           emitToRenderer('canvas:transcript-progress', {
             taskId: opts.taskId,
-            current: i + 1,
+            current: transcriptDone,
             total,
             phase: r.ok ? `${lec.lectureName} 字幕已导出` : `${lec.lectureName} 导出失败`
           })
+        }
+      })
+      for (let i = 0; i < settledTrans.length; i++) {
+        if (settledTrans[i].status === 'rejected') {
+          const reason = (settledTrans[i] as PromiseRejectedResult).reason
+          results[i] = {
+            lectureName: opts.lectures[i].lectureName,
+            ok: false,
+            error: reason instanceof Error ? reason.message : String(reason)
+          }
         }
       }
 
@@ -1467,6 +1591,102 @@ export function registerCanvasHandlers(): void {
       return { ok: true, results }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  // ─── Canvas 学业扩展只读接口（公告 / 成绩 / 讨论 / 测验 / 课程页面 / 站内信） ───
+  handle(
+    'canvas:list-announcements',
+    async (_e, courseIds: number[], opts?: { startDate?: string; endDate?: string; forceRefresh?: boolean }) => {
+      try {
+        const items = await fetchCanvasAnnouncements(getSession(), Array.isArray(courseIds) ? courseIds : [], opts)
+        return { ok: true, items }
+      } catch (err) {
+        return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  )
+
+  handle('canvas:get-grades', async (_e, courseId?: number, opts?: { forceRefresh?: boolean }) => {
+    try {
+      const grades = await fetchCanvasGrades(getSession(), courseId, opts)
+      return { ok: true, grades }
+    } catch (err) {
+      return { ok: false, grades: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  handle('canvas:list-discussions', async (_e, courseId: number, opts?: { forceRefresh?: boolean }) => {
+    try {
+      const items = await fetchCanvasDiscussions(getSession(), Number(courseId), opts)
+      return { ok: true, items }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  handle('canvas:list-quizzes', async (_e, courseId: number, opts?: { forceRefresh?: boolean }) => {
+    try {
+      const items = await fetchCanvasQuizzes(getSession(), Number(courseId), opts)
+      return { ok: true, items }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  handle('canvas:list-pages', async (_e, courseId: number, opts?: { forceRefresh?: boolean }) => {
+    try {
+      const items = await fetchCanvasPages(getSession(), Number(courseId), opts)
+      return { ok: true, items }
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  handle('canvas:get-page', async (_e, courseId: number, pageUrl: string, opts?: { forceRefresh?: boolean }) => {
+    try {
+      const page = await fetchCanvasPageDetail(getSession(), Number(courseId), String(pageUrl || ''), opts)
+      return page ? { ok: true, page } : { ok: false, error: '未找到该课程页面' }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  handle(
+    'canvas:list-inbox',
+    async (
+      _e,
+      opts?: { scope?: 'inbox' | 'unread' | 'starred' | 'sent' | 'archived'; limit?: number; forceRefresh?: boolean }
+    ) => {
+      try {
+        const res = await fetchCanvasInbox(getSession(), opts)
+        return { ok: true, ...res }
+      } catch (err) {
+        return {
+          ok: false,
+          conversations: [],
+          unreadCount: 0,
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    }
+  )
+
+  handle('canvas:get-conversation', async (_e, conversationId: number, opts?: { forceRefresh?: boolean }) => {
+    try {
+      const conversation = await fetchCanvasConversationDetail(getSession(), Number(conversationId), opts)
+      return conversation ? { ok: true, conversation } : { ok: false, error: '未找到该课程消息' }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  handle('canvas:get-syllabus', async (_e, courseId: number, opts?: { forceRefresh?: boolean }) => {
+    try {
+      const syllabus = await fetchCanvasSyllabus(getSession(), Number(courseId), opts)
+      return { ok: true, ...syllabus }
+    } catch (err) {
+      return { ok: false, text: '', htmlUrl: '', error: err instanceof Error ? err.message : String(err) }
     }
   })
 }

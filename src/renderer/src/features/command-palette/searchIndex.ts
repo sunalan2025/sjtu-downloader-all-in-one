@@ -328,44 +328,6 @@ export function buildCurrentPageSearchItems(input: GlobalSearchBuildInput): Glob
     return items
   }
 
-  for (const entry of input.journalEntries || []) {
-    if (!hasJournalContent(entry)) continue
-    const moodMeta = entry.mood ? JOURNAL_MOOD_META[entry.mood] : undefined
-    items.push({
-      id: `journal_${entry.dateKey}`,
-      category: 'todo',
-      title: `${entry.dateKey} 每日日记${moodMeta ? ` · ${moodMeta.emoji} ${moodMeta.label}` : ''}`,
-      subtitle: buildJournalExcerpt(entry.content, 60) || (entry.tags.length > 0 ? entry.tags.map(t => `#${t}`).join(' ') : '学习日记'),
-      badge: '日记',
-      keywords: `${entry.dateKey} ${buildDateSearchAliases(entry.dateKey)} ${moodMeta?.label || ''} ${entry.tags.join(' ')} ${entry.content} 日记 感想`,
-      target: { tab: 'schedule', scheduleViewMode: 'journal', selectedDate: entry.dateKey }
-    })
-  }
-
-  // 全站随时可搜：资源库订阅课程 & 传输队列历史（不再限于停留在对应 Tab 时）
-  for (const lib of input.librarySearchEntries || []) {
-    items.push({
-      id: `lib_${lib.key}`,
-      category: 'resource',
-      title: lib.courseName,
-      subtitle: `资源库 · ${lib.platform} · ${lib.itemCount} 项${lib.hasUpdates ? ' · 有更新' : ''}`,
-      badge: '资源库',
-      keywords: `${lib.courseName} ${lib.platform} 资源库 订阅 ${(lib.fileNames || []).join(' ')}`,
-      target: { tab: 'library', query: lib.courseName }
-    })
-  }
-  for (const tr of (input.transferItems || []).slice(0, 80)) {
-    items.push({
-      id: `transfer_${tr.taskId}`,
-      category: 'resource',
-      title: tr.fileName,
-      subtitle: [tr.courseName, tr.statusLabel || '传输记录'].filter(Boolean).join(' · '),
-      badge: '传输',
-      keywords: `${tr.fileName} ${tr.courseName || ''} 传输 下载`,
-      target: { tab: 'transfer', query: tr.fileName }
-    })
-  }
-
   return items
 }
 

@@ -8,6 +8,7 @@ import type {
 import { formatMindmapOutlineMarkdown, formatTimelineMs } from '../../shared/utils'
 import { AI_CONTEXT_DEFAULTS } from '../../shared/config/defaults'
 import {
+  isLoopbackHostname,
   isValidAiEndpointUrl,
   normalizeMarkdownLatex,
   normalizeOpenAiCompletionsUrl
@@ -483,7 +484,13 @@ async function callOpenAiStreamStep(opts: {
     return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '接口地址无效' }
   }
   const trimmedKey = opts.apiKey.trim()
-  if (!trimmedKey && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(targetUrl)) {
+  let isLoopbackTarget = false
+  try {
+    isLoopbackTarget = isLoopbackHostname(new URL(targetUrl).hostname)
+  } catch {
+    isLoopbackTarget = false
+  }
+  if (!trimmedKey && !isLoopbackTarget) {
     return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '请先配置并保存访问密钥' }
   }
 
@@ -626,28 +633,41 @@ async function callOpenAiStreamStep(opts: {
       return false
     }
 
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      resetTimer()
-      lineBuffer += decoder.decode(value, { stream: true })
-      let nl = lineBuffer.indexOf('\n')
-      while (nl >= 0) {
-        const line = lineBuffer.slice(0, nl)
-        lineBuffer = lineBuffer.slice(nl + 1)
-        if (processLine(line)) {
-          await reader.cancel().catch(() => undefined)
-          lineBuffer = ''
+    let streamEnded = false
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) {
+          streamEnded = true
           break
         }
-        nl = lineBuffer.indexOf('\n')
+        resetTimer()
+        lineBuffer += decoder.decode(value, { stream: true })
+        let nl = lineBuffer.indexOf('\n')
+        while (nl >= 0) {
+          const line = lineBuffer.slice(0, nl)
+          lineBuffer = lineBuffer.slice(nl + 1)
+          if (processLine(line)) {
+            streamEnded = true
+            await reader.cancel().catch(() => undefined)
+            lineBuffer = ''
+            break
+          }
+          nl = lineBuffer.indexOf('\n')
+        }
+        if (streamEnded) break
       }
-    }
-    lineBuffer += decoder.decode()
-    if (lineBuffer.trim()) {
-      for (const rem of lineBuffer.split(/\r?\n/)) {
-        if (processLine(rem)) break
+      lineBuffer += decoder.decode()
+      if (lineBuffer.trim()) {
+        for (const rem of lineBuffer.split(/\r?\n/)) {
+          if (processLine(rem)) break
+        }
       }
+    } finally {
+      if (!streamEnded) {
+        await reader.cancel().catch(() => undefined)
+      }
+      reader.releaseLock()
     }
 
     const toolCalls: OpenAiToolCall[] = Array.from(toolMap.entries())

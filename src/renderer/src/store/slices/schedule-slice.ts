@@ -4,6 +4,7 @@ import type {
   JournalMood,
   PersonalPlannerSnapshot,
   ScheduleEvent,
+  ScheduleSnapshot,
   ScheduleViewMode,
   TodoItem
 } from '@shared/types'
@@ -16,6 +17,7 @@ export interface ScheduleSlice {
   scheduleLayerFilter: { course: boolean; activity: boolean; ddl: boolean; exam: boolean }
   scheduleExpandNoonSlot: boolean
   scheduleEventsCache: ScheduleEvent[]
+  scheduleSnapshot: ScheduleSnapshot | null
   selectedScheduleDate: string | null
   todoCompletedIds: Record<string, boolean>
   manualTodos: TodoItem[]
@@ -39,6 +41,7 @@ export interface ScheduleSlice {
   ) => void
   setScheduleExpandNoonSlot: (expand: boolean) => void
   setScheduleEventsCache: (events: ScheduleEvent[]) => void
+  setScheduleSnapshot: (snapshot: ScheduleSnapshot | null) => void
   setSelectedScheduleDate: (dateKey: string | null) => void
   applyPlannerSnapshot: (snapshot: PersonalPlannerSnapshot) => void
   upsertJournalEntry: (input: {
@@ -72,6 +75,7 @@ export const createScheduleSlice: StateCreator<AppState, [], [], ScheduleSlice> 
   scheduleLayerFilter: { course: true, activity: true, ddl: true, exam: true },
   scheduleExpandNoonSlot: false,
   scheduleEventsCache: [],
+  scheduleSnapshot: null,
   selectedScheduleDate: null,
   todoCompletedIds: {},
   manualTodos: [],
@@ -99,6 +103,15 @@ export const createScheduleSlice: StateCreator<AppState, [], [], ScheduleSlice> 
     })),
   setScheduleExpandNoonSlot: scheduleExpandNoonSlot => set({ scheduleExpandNoonSlot }),
   setScheduleEventsCache: scheduleEventsCache => set({ scheduleEventsCache }),
+  setScheduleSnapshot: scheduleSnapshot =>
+    set({
+      scheduleSnapshot: scheduleSnapshot
+        ? {
+            ...scheduleSnapshot,
+            events: scheduleSnapshot.events.slice(0, 1500)
+          }
+        : null
+    }),
   setSelectedScheduleDate: selectedScheduleDate => set({ selectedScheduleDate }),
   applyPlannerSnapshot: snapshot =>
     set({

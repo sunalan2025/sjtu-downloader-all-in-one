@@ -141,13 +141,14 @@ export function AccountSection({
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-text-3">交大云盘已用空间</span>
                         <span className="font-mono text-text-2 font-medium">
-                          {formatBytes(Number(cloudSpaceInfo.size) || 0)} / {formatBytes(Number(cloudSpaceInfo.capacity) || 0)} · {cloudPercent}%
+                          {formatBytes(Number(cloudSpaceInfo.size) || 0)} / {formatBytes(Number(cloudSpaceInfo.capacity) || 0)}
+                          {cloudPercent !== null ? ` · ${cloudPercent}%` : ''}
                         </span>
                       </div>
                       <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
                         <div
                           className="h-full rounded-full bg-accent transition-all duration-500"
-                          style={{ width: `${cloudPercent}%` }}
+                          style={{ width: `${cloudPercent !== null ? cloudPercent : 0}%` }}
                         />
                       </div>
                     </div>

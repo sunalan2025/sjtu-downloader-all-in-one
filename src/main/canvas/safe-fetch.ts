@@ -186,9 +186,16 @@ export async function sessionRequest(
       response.on('data', chunk => {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
       })
+      response.on('aborted', () => {
+        settleReject(new Error(`响应流提前中断: ${sanitizeForLog(url)}`))
+      })
       response.on('end', () => {
         const buf = Buffer.concat(chunks)
-        const textVal = buf.toString('utf8')
+        let cachedText: string | undefined
+        const readText = (): string => {
+          if (cachedText === undefined) cachedText = buf.toString('utf8')
+          return cachedText
+        }
         const resolvedUrl =
           typeof (response as unknown as { url?: unknown }).url === 'string' &&
           (response as unknown as { url: string }).url
@@ -201,8 +208,8 @@ export async function sessionRequest(
           url: resolvedUrl,
           redirected: resolvedUrl !== url,
           headers,
-          text: async () => textVal,
-          json: async () => JSON.parse(textVal) as unknown,
+          text: async () => readText(),
+          json: async () => JSON.parse(readText()) as unknown,
           arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
         } as unknown as Response
         settleResolve(resObj)
@@ -265,28 +272,27 @@ export async function safeFetch(
   let attempt = 0
   for (;;) {
     let resp: Response
-    const controller = new AbortController()
-
     let removeCallerAbortListener: (() => void) | undefined
-    if (init?.signal) {
-      if (init.signal.aborted) {
-        controller.abort(init.signal.reason)
-      } else {
-        const onCallerAbort = (): void => {
-          controller.abort(init.signal?.reason)
-        }
-        init.signal.addEventListener('abort', onCallerAbort, { once: true })
-        removeCallerAbortListener = (): void => {
-          init.signal?.removeEventListener('abort', onCallerAbort)
-        }
-      }
-    }
 
     try {
       // 真实 Electron 会话一律走原生 net.request，彻底规避 Electron net.fetch 在 AbortController/重定向上抛 status=0 RangeError
       if (isRealElectronSession(ses)) {
         resp = await sessionRequest(ses, url, init, timeoutMs)
       } else {
+        const controller = new AbortController()
+        if (init?.signal) {
+          if (init.signal.aborted) {
+            controller.abort(init.signal.reason)
+          } else {
+            const onCallerAbort = (): void => {
+              controller.abort(init.signal?.reason)
+            }
+            init.signal.addEventListener('abort', onCallerAbort, { once: true })
+            removeCallerAbortListener = (): void => {
+              init.signal?.removeEventListener('abort', onCallerAbort)
+            }
+          }
+        }
         let fetchPromise: Promise<Response>
         try {
           fetchPromise = ses.fetch(url, { ...init, signal: controller.signal })

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useAppStore } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
 import {
@@ -56,12 +56,22 @@ export function NetworkSection() {
   const [importText, setImportText] = useState('')
   const [importError, setImportError] = useState('')
 
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   const flashNotice = (msg: string): void => {
     setActionNotice(msg)
-    setTimeout(() => {
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null
       setActionNotice(prev => (prev === msg ? '' : prev))
     }, 3000)
   }
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
+    }
+  }, [])
 
   useEffect(() => {
     let mounted = true
@@ -105,8 +115,9 @@ export function NetworkSection() {
         .then(info => {
           if (!mounted || !info) return
           setDevWorkerInfo(info)
-          if (info.isDev && info.devWorkerUrl && !privateWorkerConfig.tunnel?.enabled) {
-            if (!privateWorkerConfig.endpointUrl || privateWorkerConfig.endpointUrl === 'http://127.0.0.1:6880') {
+          const curCfg = useAppStore.getState().privateWorkerConfig
+          if (info.isDev && info.devWorkerUrl && !curCfg?.tunnel?.enabled) {
+            if (!curCfg?.endpointUrl || curCfg.endpointUrl === 'http://127.0.0.1:6880') {
               setPrivateWorkerConfig({ endpointUrl: info.devWorkerUrl })
             }
           }
@@ -116,7 +127,7 @@ export function NetworkSection() {
     return () => {
       mounted = false
     }
-  }, [privateWorkerConfig.endpointUrl, privateWorkerConfig.tunnel?.enabled, setPrivateWorkerConfig])
+  }, [setPrivateWorkerConfig])
 
   const handleTestWorker = async () => {
     if (!window?.api?.testPrivateWorker) return
@@ -175,7 +186,12 @@ export function NetworkSection() {
   const handleStopTunnel = async () => {
     if (!window?.api?.stopSshTunnel) return
     try {
-      await window.api.stopSshTunnel()
+      const res = await window.api.stopSshTunnel()
+      if (res && !res.success) {
+        flashNotice(res.error || '断开安全通道失败，请重试')
+      }
+    } catch (err) {
+      flashNotice(err instanceof Error ? err.message : '断开安全通道失败，请重试')
     } finally {
       window.api?.getSshTunnelStatus?.().then(setTunnelStatus).catch(() => undefined)
     }
@@ -183,8 +199,12 @@ export function NetworkSection() {
 
   const copyText = (text: string, label: string): void => {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text)
-      flashNotice(`已复制${label}`)
+      void navigator.clipboard.writeText(text).then(
+        () => flashNotice(`已复制${label}`),
+        () => flashNotice('复制失败，请手动复制')
+      )
+    } else {
+      flashNotice('复制失败，请手动复制')
     }
   }
 
@@ -252,6 +272,15 @@ export function NetworkSection() {
   const [customSpeedMBText, setCustomSpeedMBText] = useState(
     maxDownloadSpeedKBps > 0 ? (maxDownloadSpeedKBps / 1024).toFixed(1).replace(/\.0$/, '') : '10'
   )
+
+  useEffect(() => {
+    const preset = SPEED_PRESETS.includes(maxDownloadSpeedKBps)
+    setIsCustomSpeed(!preset && maxDownloadSpeedKBps > 0)
+    if (maxDownloadSpeedKBps > 0) {
+      setCustomSpeedMBText((maxDownloadSpeedKBps / 1024).toFixed(1).replace(/\.0$/, ''))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [maxDownloadSpeedKBps])
 
   return (
     <section className="space-y-6">

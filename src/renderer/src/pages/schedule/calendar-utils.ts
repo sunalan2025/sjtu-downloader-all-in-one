@@ -1,6 +1,6 @@
-import type { ScheduleEvent, ScheduleWeek, TodoItem } from '@shared/types'
+import type { ScheduleEvent, SchedulePartialSource, ScheduleWeek, TodoItem } from '@shared/types'
 import { cleanParenthesesInTitle } from '@shared/utils'
-import { isUrgentOrOverdueTodo, parseTodoDueMs } from './todo-utils'
+import { formatScheduleCardDisplay, isUrgentOrOverdueTodo, parseTodoDueMs } from './todo-utils'
 
 export const CALENDAR_WEEKDAYS_MON_FIRST = ['一', '二', '三', '四', '五', '六', '日'] as const
 
@@ -34,6 +34,17 @@ export interface MonthGridCell {
   day: number
   /** 0 = 周一 .. 6 = 周日 */
   weekdayIndex: number
+  /** 是否为首行上月或末行下月的跨月占位日期 */
+  isOutsideMonth?: boolean
+}
+
+export type CalendarEventChipKind = 'exam' | 'assignment' | 'manual' | 'activity' | 'course'
+
+export interface CalendarEventChip {
+  id: string
+  label: string
+  kind: CalendarEventChipKind
+  completed?: boolean
 }
 
 export interface DayScheduleBucket {
@@ -172,15 +183,31 @@ export function getMondayWeekdayIndex(year: number, month: number, day: number):
 export function buildMonthGridCells(
   year: number,
   month: number,
-  fixedSixRows = true
+  fixedSixRows = true,
+  includeOverflowDays = false
 ): Array<MonthGridCell | null> {
   const daysCount = getDaysInMonth(year, month)
   const leadingBlanks = getMondayWeekdayIndex(year, month, 1)
   const cells: Array<MonthGridCell | null> = []
 
-  for (let i = 0; i < leadingBlanks; i++) {
-    cells.push(null)
+  if (includeOverflowDays && leadingBlanks > 0) {
+    const prev = shiftMonth(year, month, -1)
+    const prevDays = getDaysInMonth(prev.year, prev.month)
+    for (let i = leadingBlanks - 1; i >= 0; i--) {
+      const day = prevDays - i
+      cells.push({
+        dateKey: toLocalDateKey(prev.year, prev.month, day),
+        day,
+        weekdayIndex: cells.length % 7,
+        isOutsideMonth: true
+      })
+    }
+  } else {
+    for (let i = 0; i < leadingBlanks; i++) {
+      cells.push(null)
+    }
   }
+
   for (let day = 1; day <= daysCount; day++) {
     cells.push({
       dateKey: toLocalDateKey(year, month, day),
@@ -190,8 +217,22 @@ export function buildMonthGridCells(
   }
 
   const targetTotal = fixedSixRows ? 42 : Math.ceil(cells.length / 7) * 7
-  while (cells.length < targetTotal) {
-    cells.push(null)
+  if (includeOverflowDays) {
+    const next = shiftMonth(year, month, 1)
+    let nextDay = 1
+    while (cells.length < targetTotal) {
+      cells.push({
+        dateKey: toLocalDateKey(next.year, next.month, nextDay),
+        day: nextDay,
+        weekdayIndex: cells.length % 7,
+        isOutsideMonth: true
+      })
+      nextDay += 1
+    }
+  } else {
+    while (cells.length < targetTotal) {
+      cells.push(null)
+    }
   }
   return cells
 }
@@ -535,6 +576,95 @@ export function getUnifiedDaySummary(
   return { dots, preview, totalCount }
 }
 
+/**
+ * 为桌面端月日历格子生成高优先级事件标签条（Event Chips）：
+ * 优先级：考试 > 未提交作业 > 未完成个人待办 > 讲座活动 > 排课 > 已完成事项；
+ * 最多展示 maxChips（默认 2）条，剩余数量通过 overflowCount 展示为 +N。
+ */
+export function getDayEventChips(
+  bucket: DayScheduleBucket | undefined,
+  dayTodos: TodoItem[] | undefined,
+  completedMap: Record<string, boolean> = {},
+  maxChips = 2
+): { chips: CalendarEventChip[]; overflowCount: number; totalCount: number } {
+  const manualList = (dayTodos || []).filter(t => t.source === 'manual')
+  const isEventDone = (ev: ScheduleEvent): boolean => {
+    const tid = `${ev.type}_${ev.id}`
+    if (tid in completedMap) return Boolean(completedMap[tid])
+    if (ev.type === 'assignment_ddl') {
+      return ev.submissionStatus === 'submitted' || ev.submissionStatus === 'graded'
+    }
+    return false
+  }
+
+  const ordered: CalendarEventChip[] = []
+  const completedTail: CalendarEventChip[] = []
+
+  if (bucket) {
+    for (const ex of bucket.exams) {
+      const display = formatScheduleCardDisplay({
+        title: ex.title,
+        courseName: ex.courseName,
+        source: 'exam',
+        examType: ex.examType
+      })
+      ordered.push({ id: `chip-exam-${ex.id}`, label: display.primaryTitle, kind: 'exam' })
+    }
+    for (const a of bucket.assignments) {
+      const done = isEventDone(a)
+      const display = formatScheduleCardDisplay({
+        title: a.title,
+        courseName: a.courseName,
+        source: 'canvas'
+      })
+      const chip: CalendarEventChip = {
+        id: `chip-hw-${a.id}`,
+        label: display.primaryTitle,
+        kind: 'assignment',
+        completed: done
+      }
+      if (done) completedTail.push(chip)
+      else ordered.push(chip)
+    }
+  }
+
+  for (const m of manualList) {
+    const chip: CalendarEventChip = {
+      id: `chip-manual-${m.id}`,
+      label: m.title.trim() || '个人待办',
+      kind: 'manual',
+      completed: m.completed
+    }
+    if (m.completed) completedTail.push(chip)
+    else ordered.push(chip)
+  }
+
+  if (bucket) {
+    for (const act of bucket.activities) {
+      ordered.push({
+        id: `chip-act-${act.id}`,
+        label: cleanParenthesesInTitle(act.title).trim() || act.title,
+        kind: 'activity'
+      })
+    }
+    for (const c of bucket.courses) {
+      ordered.push({
+        id: `chip-course-${c.id}-${c.startTime}`,
+        label: formatShortCourseTitle(c.courseName || c.title),
+        kind: 'course'
+      })
+    }
+  }
+
+  const all = [...ordered, ...completedTail]
+  const safeMax = Math.max(1, maxChips)
+  return {
+    chips: all.slice(0, safeMax),
+    overflowCount: Math.max(0, all.length - safeMax),
+    totalCount: all.length
+  }
+}
+
 /** 提取打开页面即应置顶高亮的重要未完成事项（含近14天考试、7天内到期/已逾期作业与紧急个人待办） */
 export function getImportantUpcomingItems(
   mergedTodos: TodoItem[],
@@ -574,6 +704,67 @@ export function shouldSkipYearBackfillFetch(state?: YearFetchState): boolean {
   return state === 'done' || state === 'partial' || state === 'inflight'
 }
 
+/** 判断当前日历视图是否超出默认实时学期范围，需按需补全全年历史日程数据 */
+export function needsYearBackfillForView(
+  calendarScale: 'month' | 'year',
+  viewYear: number,
+  viewMonth: number,
+  todayYear: number,
+  todayMonth: number
+): boolean {
+  if (calendarScale === 'year') return true
+  if (todayMonth >= 9) {
+    return viewYear !== todayYear || viewMonth < 9
+  }
+  if (todayMonth === 1) {
+    if (viewYear === todayYear && viewMonth === 1) return false
+    if (viewYear === todayYear - 1 && viewMonth >= 9) return false
+    return true
+  }
+  if (todayMonth >= 2 && todayMonth <= 6) {
+    return viewYear !== todayYear || viewMonth < 2 || viewMonth > 6
+  }
+  return viewYear !== todayYear || viewMonth < 7 || viewMonth > 8
+}
+
+/** 规范化单条日程跨源去重键（避免同一考试/讲座在不同接口下 ID 前缀不同导致重复渲染） */
+export function buildCrossSourceEventKey(ev: ScheduleEvent): string {
+  const startKey = (ev.startTime || '').trim().slice(0, 16)
+  if (ev.type === 'exam') {
+    const courseKey = (ev.courseName || ev.title || '').trim().toLowerCase().replace(/\s+/g, '')
+    return `exam::${courseKey}::${startKey}`
+  }
+  if (ev.type === 'activity') {
+    const titleKey = (ev.title || '').trim().toLowerCase().replace(/\s+/g, '')
+    return `activity::${titleKey}::${startKey}`
+  }
+  return `${ev.id}_${ev.startTime}`
+}
+
+/** 合并当前学期实时事件与按年缓存的历史事件，跨源去重同时保留当前学期条目优先 */
+export function mergeCalendarEvents(
+  currentEvents: ScheduleEvent[],
+  extraEvents?: ScheduleEvent[]
+): ScheduleEvent[] {
+  if (!extraEvents || extraEvents.length === 0) return currentEvents
+  const seenExact = new Set<string>()
+  const seenSemantic = new Set<string>()
+  const merged = [...currentEvents]
+  for (const e of currentEvents) {
+    seenExact.add(`${e.id}_${e.startTime}`)
+    seenSemantic.add(buildCrossSourceEventKey(e))
+  }
+  for (const ev of extraEvents) {
+    const exactKey = `${ev.id}_${ev.startTime}`
+    const semanticKey = buildCrossSourceEventKey(ev)
+    if (seenExact.has(exactKey) || seenSemantic.has(semanticKey)) continue
+    seenExact.add(exactKey)
+    seenSemantic.add(semanticKey)
+    merged.push(ev)
+  }
+  return merged
+}
+
 /** 清理年份加载缓存状态：仅清除 partial（登录恢复）或清空全部（手动刷新），返回是否有变更 */
 export function clearYearFetchStates(
   map: Map<number, YearFetchState>,
@@ -592,4 +783,39 @@ export function clearYearFetchStates(
     }
   }
   return cleared
+}
+
+const PARTIAL_SOURCE_LABELS: Record<SchedulePartialSource, string> = {
+  calendar: '往期课表',
+  courses: '往期课表',
+  exams: '往期考试',
+  assignments: '往期作业',
+  activities: '已报名讲座'
+}
+
+/** 按真实未同步数据源生成精准中文提示，避免仅讲座/作业超时时误报成「课表未同步（需先完成交大登录）」 */
+export function formatYearPartialSyncHint(
+  sources?: SchedulePartialSource[],
+  loggedIn = true
+): string {
+  if (!loggedIn) {
+    return '部分往期日程暂未同步（需先完成交大登录）'
+  }
+  if (!sources || sources.length === 0) {
+    return '部分往期日程暂未同步，可点击右上角重新同步'
+  }
+  const labels: string[] = []
+  for (const s of sources) {
+    const label = PARTIAL_SOURCE_LABELS[s]
+    if (label && !labels.includes(label)) labels.push(label)
+  }
+  if (labels.length === 0) {
+    return '部分往期日程暂未同步，可点击右上角重新同步'
+  }
+  const hasCoreCourseOrExamIssue =
+    sources.includes('calendar') || sources.includes('courses') || sources.includes('exams')
+  if (!hasCoreCourseOrExamIssue) {
+    return `${labels.join('、')}暂未同步（课表与考试已就绪）`
+  }
+  return `部分${labels.join('、')}暂未同步`
 }

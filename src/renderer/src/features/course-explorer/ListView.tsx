@@ -1,6 +1,7 @@
 import { Fragment } from 'react'
 import { TriCheckbox, ItemCheckbox, MacOSFolderIcon, MacOSDocumentIcon, formatBytes } from '../../components/DownloadUI'
 import type { DownloadMode } from '@shared/types'
+import { formatDate } from '@shared/utils'
 import { type VideoPerspective } from '../../components/FloatingCommandIsland'
 import { NetdiskCourseItem, NetdiskNavState, NetdiskCategoryItem, NetdiskFileItem } from './model'
 import { useCategoryViewLogic, getTermTriState, toggleTermCourses } from './shared'
@@ -37,11 +38,18 @@ export function CourseRow({ course, onNavigate }: { course: NetdiskCourseItem; o
     >
       <span
         role="checkbox"
-        aria-checked={c.state === 'all'}
+        aria-checked={c.state === 'some' ? 'mixed' : c.state === 'all'}
         tabIndex={0}
         onClick={e => {
           e.stopPropagation()
           c.onToggle()
+        }}
+        onKeyDown={e => {
+          if (e.key === ' ' || e.key === 'Enter') {
+            e.preventDefault()
+            e.stopPropagation()
+            c.onToggle()
+          }
         }}
         className="shrink-0 cursor-pointer"
       >
@@ -121,7 +129,7 @@ export function ListView({
   // 根目录列表（对齐云盘无表头 drive-row 紧凑布局）
   if (navState.level === 'root' || !currentCourse) {
     return (
-      <CourseSelectionSurface key={courses.map(course => course.id).join(',')} label="课程列表" items={selectableCourses(termGroups ? termGroups.flatMap(group => group.items) : courses)}
+      <CourseSelectionSurface key={JSON.stringify(courses.map(course => String(course.id)))} label="课程列表" items={selectableCourses(termGroups ? termGroups.flatMap(group => group.items) : courses)}
         onOpen={id => { const course = courses.find(c => String(c.id) === id); if (course) { course.onEnter?.(); onNavigate({ level: 'course', courseId: course.id }) } }}
         className={`h-full overflow-y-auto rounded-xl bg-surface-1 ${isSelected ? 'pb-28' : ''}`}>
         <div>
@@ -134,11 +142,18 @@ export function ListView({
                       <div className="flex items-center gap-2.5">
                         <span
                           role="checkbox"
-                          aria-checked={termState === 'all'}
+                          aria-checked={termState === 'some' ? 'mixed' : termState === 'all'}
                           tabIndex={0}
                           onClick={e => {
                             e.stopPropagation()
                             toggleTermCourses(group.items, termState)
+                          }}
+                          onKeyDown={e => {
+                            if (e.key === ' ' || e.key === 'Enter') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              toggleTermCourses(group.items, termState)
+                            }
                           }}
                           className="cursor-pointer shrink-0"
                           title={termState === 'all' ? '取消本学期全选' : '全选本学期课程'}
@@ -175,7 +190,11 @@ export function ListView({
   if (navState.level === 'course' || !currentCategory) {
     return (
       <CourseSelectionSurface label="课程分类列表" items={selectableCategories(currentCourse.categories)}
-        onOpen={id => onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: id })}
+        onOpen={id => {
+          const cat = currentCourse.categories.find(c => c.id === id)
+          cat?.onEnter?.()
+          onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: id })
+        }}
         className={`h-full overflow-y-auto rounded-xl bg-surface-1 ${isSelected ? 'pb-28' : ''}`}>
         {currentCourse.categories.length === 0 ? (
           <div className="py-12 text-center text-xs text-text-3 flex items-center justify-center gap-2">
@@ -200,7 +219,14 @@ export function ListView({
                   aria-selected={isCatSelected}
                   data-selection-id={cat.id}
                   tabIndex={-1}
-                  onClick={() => cat.onToggle()}
+                  onClick={() => {
+                    if (cat.readOnly) {
+                      cat.onEnter?.()
+                      onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: cat.id })
+                      return
+                    }
+                    cat.onToggle()
+                  }}
                   onDoubleClick={e => {
                     e.stopPropagation()
                     cat.onEnter?.()
@@ -209,20 +235,31 @@ export function ListView({
                   className={`drive-row cursor-pointer outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent ${
                     isCatSelected ? 'bg-accent/10 ring-1 ring-inset ring-accent/30' : ''
                   }`}
-                  title={`${cat.name} · 单击勾选 · 双击进入`}
+                  title={cat.readOnly ? `${cat.name} · 点击查看内容` : `${cat.name} · 单击勾选 · 双击进入`}
                 >
-                  <span
-                    role="checkbox"
-                    aria-checked={cat.state === 'all'}
-                    tabIndex={0}
-                    onClick={e => {
-                      e.stopPropagation()
-                      cat.onToggle()
-                    }}
-                    className="shrink-0 cursor-pointer"
-                  >
-                    <TriCheckbox state={cat.state} size="sm" />
-                  </span>
+                  {cat.readOnly ? (
+                    <span className="inline-block w-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <span
+                      role="checkbox"
+                      aria-checked={cat.state === 'some' ? 'mixed' : cat.state === 'all'}
+                      tabIndex={0}
+                      onClick={e => {
+                        e.stopPropagation()
+                        cat.onToggle()
+                      }}
+                      onKeyDown={e => {
+                        if (e.key === ' ' || e.key === 'Enter') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          cat.onToggle()
+                        }
+                      }}
+                      className="shrink-0 cursor-pointer"
+                    >
+                      <TriCheckbox state={cat.state} size="sm" />
+                    </span>
+                  )}
                   <MacOSFolderIcon size={32} />
                   <span className={`min-w-0 flex-1 truncate text-sm font-medium ${isCatSelected ? 'text-accent font-semibold' : 'text-text-1'}`}>
                     {cat.name}
@@ -242,7 +279,12 @@ export function ListView({
   // 具体资源列表（对齐云盘无表头 drive-row，保留悬浮极速下载图标）
   return (
     <CourseSelectionSurface label="课件列表" items={selectableFiles(displayedItems)}
-      onOpen={id => { const item = displayedItems.find(item => item.id === id); if (item) onInspectFile?.(item) }}
+      onOpen={id => {
+        const item = displayedItems.find(item => item.id === id)
+        if (!item || item.disabled) return
+        if (item.lecturePreview && onPreviewLecture) onPreviewLecture(item)
+        else onInspectFile?.(item)
+      }}
       className={`h-full overflow-y-auto rounded-xl bg-surface-1 ${isSelected ? 'pb-28' : 'pb-4'}`}>
       {displayedItems.length === 0 ? (
         <div className="py-12 text-center text-xs text-text-3 flex items-center justify-center gap-2">
@@ -266,6 +308,10 @@ export function ListView({
               tabIndex={-1}
               onClick={() => {
                 if (item.disabled) return
+                if (item.academicDetail) {
+                  onInspectFile?.(item)
+                  return
+                }
                 item.onToggle()
               }}
               onDoubleClick={() => {
@@ -279,17 +325,27 @@ export function ListView({
               className={`group drive-row outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent ${
                 item.selected ? 'bg-accent/10 ring-1 ring-inset ring-accent/30' : ''
               } ${item.disabled ? 'opacity-60 cursor-not-allowed hover:bg-transparent' : 'cursor-pointer'}`}
-              title={item.disabled ? item.disabledReason : `${item.name} · 单击勾选 · 双击查看详情`}
+              title={
+                item.disabled
+                  ? item.disabledReason
+                  : item.academicDetail
+                    ? `${item.name} · 点击查看内容`
+                    : `${item.name} · 单击勾选 · 双击查看详情`
+              }
             >
               <span className="shrink-0" onClick={e => e.stopPropagation()}>
-                <ItemCheckbox
-                  checked={item.selected}
-                  disabled={item.disabled}
-                  onChange={() => {
-                    if (item.disabled) return
-                    item.onToggle()
-                  }}
-                />
+                {item.academicDetail ? (
+                  <span className="inline-block w-4" aria-hidden="true" />
+                ) : (
+                  <ItemCheckbox
+                    checked={item.selected}
+                    disabled={item.disabled}
+                    onChange={() => {
+                      if (item.disabled) return
+                      item.onToggle()
+                    }}
+                  />
+                )}
               </span>
               <MacOSDocumentIcon filename={item.name} type={item.type} size={32} />
               <div className="min-w-0 flex-1 flex items-center gap-2">
@@ -319,9 +375,9 @@ export function ListView({
                     ? `${item.assignmentMeta.submissionFileCount}原件 · ${item.assignmentMeta.teacherAttachmentCount}附件`
                     : (item.size ? formatBytes(item.size) : (item.type || '文件'))}
                 </span>
-                <span className="hidden w-28 text-right xl:block tabular-nums">
+                <span className="hidden w-36 text-right xl:block tabular-nums">
                   {item.assignmentMeta?.dueAt
-                    ? `截止 ${item.assignmentMeta.dueAt.slice(5, 16).replace('T', ' ')}`
+                    ? `截止 ${formatDate(item.assignmentMeta.dueAt)}`
                     : (item.assignmentMeta ? '无截止时间' : (item.date || '—'))}
                 </span>
                 {item.renderExtra && <div className="min-w-[96px]">{item.renderExtra}</div>}
@@ -339,7 +395,19 @@ export function ListView({
                     <span>AI 总结 / 预览</span>
                   </button>
                 )}
-                {!item.disabled && (onDownloadSingle || item.onDownloadSingle || item.onDownload) && (
+                {item.academicDetail && (
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation()
+                      onInspectFile?.(item)
+                    }}
+                    className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-bd bg-surface-2 px-2 text-xs font-medium text-text-2 transition-all hover:border-accent/40 hover:bg-accent/10 hover:text-accent cursor-pointer"
+                  >
+                    <span>查看内容 ›</span>
+                  </button>
+                )}
+                {!item.disabled && !item.academicDetail && (onDownloadSingle || item.onDownloadSingle || item.onDownload) && (
                   <button
                     type="button"
                     data-testid="single-download-btn"

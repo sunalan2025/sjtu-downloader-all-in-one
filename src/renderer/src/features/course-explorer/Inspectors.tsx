@@ -1,11 +1,14 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useToast } from '../../hooks/useToast'
 import { Toast } from '../../components/Toast'
+import { Spinner } from '../../components/Spinner'
 import { FileTypeBadge, formatBytes } from '../../components/DownloadUI'
 import { useAppStore, useEffectiveProgress } from '../../store/app'
 import type { DownloadMode } from '@shared/types'
-import { getDownloadActionLabels } from '@shared/utils'
+import { formatDate, getDownloadActionLabels } from '@shared/utils'
+import { getFileExtension, isAudioFile, isVideoFile } from '../file-manager/files'
 import { NetdiskCourseItem, NetdiskCategoryItem, NetdiskFileItem } from './model'
+import { dispatchSingleDownload } from './shared'
 import { LecturePreviewModal } from './LecturePreviewModal'
 
 export interface FileDetailInspectorProps {
@@ -49,27 +52,148 @@ export function FileDetailInspector({
   const actionLabels = getDownloadActionLabels(activeDownloadMode)
 
   const handleDownloadSingle = () => {
-    if (item.disabled) return
-    // [Bug Fix] 同 Grid/ListView：无真实直下回调时禁止假"已开始下载"toast
-    if (onDownloadSingle) {
-      onDownloadSingle(item, course, category)
-    } else if (item.onDownload) {
-      item.onDownload()
-    } else if (item.onDownloadSingle) {
-      item.onDownloadSingle()
-    } else {
-      if (!item.selected) {
-        item.onToggle()
-      }
-      showToast(actionLabels.toastPromptMessage(item.name), 'info')
-      return
-    }
-    showToast(actionLabels.toastMessage(item.name), 'success')
+    dispatchSingleDownload({
+      item,
+      course,
+      category,
+      onDownloadSingle,
+      actionLabels,
+      showToast
+    })
   }
 
-  const ext = item.name.split('.').pop()?.toLowerCase() || ''
-  const isVideo = ['mp4', 'mkv', 'mov', 'flv', 'ts', 'webm'].includes(ext) || item.type === 'MP4'
-  const isAudio = ['mp3', 'm4a', 'wav', 'aac', 'flac'].includes(ext) || item.type === 'M4A'
+  const ext = getFileExtension(item.name, item.type)
+  const isVideo = isVideoFile(item)
+  const isAudio = isAudioFile(item)
+  const academic = item.academicDetail
+  const [loadedPageBody, setLoadedPageBody] = useState<string | null>(null)
+  const [loadingPageBody, setLoadingPageBody] = useState(false)
+
+  useEffect(() => {
+    setLoadedPageBody(null)
+    if (!academic || academic.kind !== 'page' || academic.bodyText || !academic.courseId || !academic.pageUrl) {
+      setLoadingPageBody(false)
+      return
+    }
+    if (!window.api?.canvas?.getPage) return
+    let active = true
+    setLoadingPageBody(true)
+    void window.api.canvas
+      .getPage(academic.courseId, academic.pageUrl)
+      .then(res => {
+        if (!active) return
+        if (res.ok && res.page) {
+          setLoadedPageBody(res.page.bodyText || '（页面正文为空）')
+        } else {
+          setLoadedPageBody(res.error || '未能读取页面正文')
+        }
+      })
+      .catch(err => {
+        if (!active) return
+        setLoadedPageBody(err instanceof Error ? err.message : '读取页面正文失败')
+      })
+      .finally(() => {
+        if (active) setLoadingPageBody(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [academic])
+
+  if (academic) {
+    const kindLabelMap: Record<typeof academic.kind, string> = {
+      announcement: '课程公告',
+      grade: '成绩概览',
+      discussion: '讨论区',
+      quiz: '在线测验',
+      page: '课程页面'
+    }
+    const displayBody = academic.bodyText || loadedPageBody
+    const openAcademicExternal = async (): Promise<void> => {
+      if (!academic.htmlUrl) return
+      try {
+        const res = await window.api.openExternal(academic.htmlUrl)
+        if (res && !res.ok) {
+          showToast(res.error || '无法打开网页链接', 'error')
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '无法打开网页链接', 'error')
+      }
+    }
+
+    return (
+      <div
+        data-testid="file-detail-inspector"
+        className={
+          inDialog
+            ? 'flex w-full flex-col bg-surface-1 select-none relative'
+            : `flex w-80 md:w-96 shrink-0 flex-col bg-surface-1 p-5 overflow-y-auto border-l border-bd select-none h-full relative animate-fadeIn ${hasSelection ? 'pb-24' : ''}`
+        }
+      >
+        {!inDialog && (
+          <div className="flex items-center justify-between pb-3 border-b border-bd shrink-0">
+            <span className="text-xs font-bold text-text-2">{kindLabelMap[academic.kind]}</span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-text-4 hover:text-text-1 text-xs p-1 rounded-md hover:bg-surface-3 transition-colors cursor-pointer"
+              title="关闭详情面板"
+              aria-label="关闭详情面板"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        <div className="mt-3 mb-2 flex items-center gap-2 shrink-0">
+          <span className="rounded-md border border-accent/25 bg-accent/10 px-2 py-0.5 text-2xs font-semibold text-accent">
+            {kindLabelMap[academic.kind]}
+          </span>
+          {academic.subtitle && <span className="text-2xs text-text-3 truncate">{academic.subtitle}</span>}
+        </div>
+
+        <h3 className="text-sm font-bold text-text-1 break-words select-text leading-snug mb-3 shrink-0">
+          {academic.title}
+        </h3>
+
+        {academic.metaRows && academic.metaRows.length > 0 && (
+          <div className="w-full rounded-xl border border-bd bg-surface-2/60 p-3 text-left text-xs divide-y divide-bd space-y-1.5 mb-3 shrink-0">
+            {academic.metaRows.map(row => (
+              <div key={row.label} className="flex justify-between gap-2 pt-1 first:pt-0">
+                <span className="text-text-3 shrink-0">{row.label}</span>
+                <span className="font-medium text-text-1 text-2xs text-right break-words">{row.value}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex-1 min-h-[120px] max-h-[340px] overflow-y-auto rounded-xl border border-bd bg-surface-2/40 p-3 text-xs leading-relaxed text-text-2 whitespace-pre-wrap break-words select-text mb-3">
+          {loadingPageBody ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-text-3">
+              <Spinner size={16} />
+              <span>正在加载页面内容…</span>
+            </div>
+          ) : (
+            displayBody || '（暂无补充正文说明）'
+          )}
+        </div>
+
+        <Toast toast={toast} onClose={hideToast} position={inDialog ? 'bottom-wide' : 'bottom-center'} />
+
+        {academic.htmlUrl && (
+          <div className="pt-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => void openAcademicExternal()}
+              className="w-full flex items-center justify-center gap-2 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-glow-sm hover:bg-accent-light transition-all cursor-pointer"
+            >
+              <span>在 Canvas 中打开</span>
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
 
   return (
     <div
@@ -167,7 +291,7 @@ export function FileDetailInspector({
             {item.assignmentMeta.dueAt && (
               <div className="flex justify-between py-1">
                 <span className="text-text-3">截止时间</span>
-                <span className="font-mono text-text-2 text-2xs">{item.assignmentMeta.dueAt.slice(0, 16).replace('T', ' ')}</span>
+                <span className="font-mono text-text-2 text-2xs">{formatDate(item.assignmentMeta.dueAt)}</span>
               </div>
             )}
           </>
@@ -199,7 +323,7 @@ export function FileDetailInspector({
       )}
 
       {/* Toast 提示浮条 */}
-      <Toast toast={toast} onClose={hideToast} position="bottom-wide" />
+      <Toast toast={toast} onClose={hideToast} position={inDialog ? 'bottom-wide' : 'bottom-center'} />
 
       {/* 底部操作区 */}
       <div className="flex flex-col gap-2 mt-auto shrink-0 pt-2">
@@ -251,14 +375,16 @@ export function FileDetailInspector({
         </button>
       </div>
 
-      <LecturePreviewModal
-        open={previewOpen}
-        onClose={() => setPreviewOpen(false)}
-        title={item.name}
-        preview={item.lecturePreview}
-        isAudio={isAudio}
-        onTriggerDownload={item.disabled ? undefined : handleDownloadSingle}
-      />
+      {!inDialog && (
+        <LecturePreviewModal
+          open={previewOpen}
+          onClose={() => setPreviewOpen(false)}
+          title={item.name}
+          preview={item.lecturePreview}
+          isAudio={isAudio}
+          onTriggerDownload={item.disabled ? undefined : handleDownloadSingle}
+        />
+      )}
     </div>
   )
 }

@@ -55,9 +55,19 @@ export async function runBatchAiSummaries(
   const snap = useAppStore.getState()
   const mode = snap.downloadMode
   const needsLocal = mode === 'local' || mode === 'both'
-  const localDestRoot = needsLocal
-    ? await resolveLocalDestination(mode, snap.localDestRoot)
-    : ''
+  let localDestRoot = ''
+  if (needsLocal) {
+    try {
+      localDestRoot = await resolveLocalDestination(mode, snap.localDestRoot)
+    } catch (err) {
+      return {
+        total: targets.length,
+        done: 0,
+        failed: targets.length,
+        firstError: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
   const cloudUserToken =
     mode === 'cloud' || mode === 'both' ? snap.cloudUserToken ?? undefined : undefined
 
@@ -182,14 +192,6 @@ export async function runBatchAiSummaries(
             filePath: r.filePath,
             cloudPath: r.cloudPath,
             message: r.cloudPath ? 'AI 总结已生成并上传云盘' : 'AI 总结已生成'
-          })
-          useAppStore.getState().addDownloadHistory({
-            taskId,
-            fileName,
-            courseName: target.preview.courseName,
-            filePath: r.filePath,
-            cloudPath: r.cloudPath,
-            completedAt: Date.now()
           })
         } else {
           failed++

@@ -23,6 +23,11 @@ export { getAutofillScript } from './login/autofill-script'
 export function Login() {
   const webviewRef = useRef<WebviewElement | null>(null)
   const isFinishingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const completionGenRef = useRef(0)
+  const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+  const captchaTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([])
+  const lastInjectedThemeRef = useRef<boolean | null>(null)
   const setStage = useAppStore(s => s.setStage)
   const setAuth = useAppStore(s => s.setAuth)
   const theme = useAppStore(s => s.theme)
@@ -52,9 +57,44 @@ export function Login() {
   const [customLabel, setCustomLabel] = useState('')
   const [isSavingCred, setIsSavingCred] = useState(false)
 
+  const clearCaptchaTimers = useCallback((): void => {
+    for (const t of captchaTimersRef.current) {
+      clearTimeout(t)
+      timersRef.current.delete(t)
+    }
+    captchaTimersRef.current = []
+  }, [])
+
+  const clearAllTimers = useCallback((): void => {
+    for (const t of timersRef.current) {
+      clearTimeout(t)
+    }
+    timersRef.current.clear()
+    captchaTimersRef.current = []
+  }, [])
+
+  const scheduleManagedTimer = useCallback((fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = setTimeout(() => {
+      timersRef.current.delete(id)
+      if (mountedRef.current) fn()
+    }, ms)
+    timersRef.current.add(id)
+    return id
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      completionGenRef.current += 1
+      clearAllTimers()
+    }
+  }, [clearAllTimers])
+
   const handleCancelAutoLogin = useCallback(async (): Promise<void> => {
     isAutoLoginCancelledRef.current = true
     isAutoLoginActiveRef.current = false
+    clearCaptchaTimers()
     setIsAutoLoginActive(false)
     setAutoLoginStep(1)
     setStatusMsg('已取消自动登录，请手动登录或扫码')
@@ -74,7 +114,7 @@ export function Login() {
         /* ignore */
       }
     }
-  }, [])
+  }, [clearCaptchaTimers])
 
   const navigateToBrowser = useCallback(() => {
     const currentVersion = window.api?.version || pkg.version
@@ -96,7 +136,9 @@ export function Login() {
     // 自动登录场景：所用账号密码本就来自已保存凭据，绝不二次弹窗打扰用户，平滑延时展示动画后直接进入主页
     if (isAutoLoginActiveRef.current) {
       capturedCredRef.current = null
-      setTimeout(() => {
+      const gen = completionGenRef.current
+      scheduleManagedTimer(() => {
+        if (!mountedRef.current || completionGenRef.current !== gen) return
         navigateToBrowser()
       }, 500)
       return
@@ -134,7 +176,7 @@ export function Login() {
     // 未捕获新凭据（如扫码登录），直接进入主页
     capturedCredRef.current = null
     navigateToBrowser()
-  }, [navigateToBrowser])
+  }, [navigateToBrowser, scheduleManagedTimer])
 
   const handleConfirmSaveCred = useCallback(async (): Promise<void> => {
     if (!pendingSaveCred) return
@@ -183,12 +225,18 @@ export function Login() {
   }, [])
 
   const handleDeleteAccountFromWebview = useCallback(async (id: string): Promise<void> => {
+    const wv = webviewRef.current
+    if (!wv || !isTrustedJAccountOrigin(wv.getURL())) {
+      console.warn('[Login] 拒绝来自非 jAccount 官方页面的凭据删除请求:', wv?.getURL())
+      return
+    }
     try {
       await window.api.credentials.delete(id)
       const updated = await window.api.credentials.list()
-      const wv = webviewRef.current
-      if (wv) {
-        await wv.executeJavaScript(`
+      if (!mountedRef.current) return
+      const curWv = webviewRef.current
+      if (curWv && isTrustedJAccountOrigin(curWv.getURL())) {
+        await curWv.executeJavaScript(`
           if (typeof window.__sjtuUpdateAccounts === 'function') {
             window.__sjtuUpdateAccounts(${JSON.stringify(updated)});
           }
@@ -201,7 +249,7 @@ export function Login() {
 
   const handleSolveCaptcha = useCallback(async (dataUrl: string): Promise<void> => {
     const wv = webviewRef.current
-    if (!wv || !dataUrl || dataUrl.length < 100) return
+    if (!wv || !isTrustedJAccountOrigin(wv.getURL()) || !dataUrl || dataUrl.length < 100) return
     if (isAutoLoginCancelledRef.current) return
     if (isSolvingCaptchaRef.current || lastSolvedDataUrlRef.current === dataUrl) return
     isSolvingCaptchaRef.current = true
@@ -213,15 +261,17 @@ export function Login() {
     try {
       console.log('[Login] 收到验证码图片，正在调用极客验证码接口识别...')
       const res = await window.api.auth.solveCaptcha(dataUrl)
+      if (!mountedRef.current || isAutoLoginCancelledRef.current) return
+      const curWv = webviewRef.current
+      if (!curWv || !isTrustedJAccountOrigin(curWv.getURL())) return
       if (res.ok && res.code) {
         console.log('[Login] 验证码自动识别结果:', res.code)
-        if (!isAutoLoginCancelledRef.current) {
-          setAutoLoginStep(2)
-          setStatusMsg(`验证码识别成功 (${res.code})，正在填入并准备登录…`)
-        }
-        const execRes = await wv.executeJavaScript(`
+        setAutoLoginStep(2)
+        setStatusMsg(`验证码识别成功 (${res.code})，正在填入并准备登录…`)
+        const execRes = await curWv.executeJavaScript(`
           (() => {
             try {
+              if (window.__sjtuAutoLoginCancelled) return { ok: false, error: 'cancelled' };
               if (typeof window.__sjtuFillCaptchaAndSubmit === 'function') {
                 window.__sjtuFillCaptchaAndSubmit(${JSON.stringify(res.code)});
                 return { ok: true, via: '__sjtuFillCaptchaAndSubmit' };
@@ -250,11 +300,15 @@ export function Login() {
         console.log('[Login] 验证码填入与提交执行结果:', execRes)
       } else {
         console.warn('[Login] 验证码自动识别未获取到结果:', res.error)
-        setStatusMsg('验证码识别未成功，请点击图片刷新或手动输入')
+        if (mountedRef.current && !isAutoLoginCancelledRef.current) {
+          setStatusMsg('验证码识别未成功，请点击图片刷新或手动输入')
+        }
       }
     } catch (err) {
       console.warn('[Login] 验证码自动识别异常:', err)
-      setStatusMsg('验证码识别未成功，请点击图片刷新或手动输入')
+      if (mountedRef.current && !isAutoLoginCancelledRef.current) {
+        setStatusMsg('验证码识别未成功，请点击图片刷新或手动输入')
+      }
     } finally {
       isSolvingCaptchaRef.current = false
     }
@@ -308,6 +362,8 @@ export function Login() {
 
   const onConsoleMsg = useCallback(
     (e: any): void => {
+      const currentUrl = webviewRef.current?.getURL() || ''
+      if (!isTrustedJAccountOrigin(currentUrl)) return
       const msg = (e && typeof e.message === 'string' ? e.message : '') as string
       if (msg === '__SJTU_CRED_CLEAR__' || msg.startsWith('__SJTU_CRED_CLEAR__')) {
         capturedCredRef.current = null
@@ -350,7 +406,7 @@ export function Login() {
         setAutoLoginStep(1)
         setStatusMsg('已取消自动登录，请手动登录或扫码')
       } else if (msg.startsWith('__SJTU_LOGIN_ERROR__:')) {
-        const errText = msg.slice(22)
+        const errText = msg.slice(21)
         console.warn('[Login] jAccount 页面返回错误提示:', errText)
         if (errText.includes('验证码') || errText.toLowerCase().includes('captcha')) {
           setStatusMsg(`验证码校验未通过 (${errText})，正在自动刷新并重新识别…`)
@@ -375,9 +431,11 @@ export function Login() {
     }
     try {
       const accounts = await window.api.credentials.list()
+      if (!mountedRef.current || !isTrustedJAccountOrigin(wv.getURL())) return
       let defaultFill: { username?: string; password?: string } | null = null
       if (!isAutoLoginCancelledRef.current && accounts.length > 0) {
         const fillRes = await window.api.credentials.getFillData(accounts[0].id)
+        if (!mountedRef.current || !isTrustedJAccountOrigin(wv.getURL())) return
         if (fillRes.ok && fillRes.username && fillRes.password) {
           defaultFill = { username: fillRes.username, password: fillRes.password }
         }
@@ -395,13 +453,17 @@ export function Login() {
       }
       const script = getAutofillScript(accounts, isDarkRef.current, defaultFill)
       await wv.executeJavaScript(script)
+      lastInjectedThemeRef.current = isDarkRef.current
 
-      setTimeout(() => void triggerActiveCaptchaCheck(), 600)
-      setTimeout(() => void triggerActiveCaptchaCheck(), 1500)
+      clearCaptchaTimers()
+      captchaTimersRef.current = [
+        scheduleManagedTimer(() => void triggerActiveCaptchaCheck(), 600),
+        scheduleManagedTimer(() => void triggerActiveCaptchaCheck(), 1500)
+      ]
     } catch (err) {
       console.error('[Login] failed to inject autofill script:', err)
     }
-  }, [triggerActiveCaptchaCheck])
+  }, [clearCaptchaTimers, scheduleManagedTimer, triggerActiveCaptchaCheck])
 
   const checkAuth = useCallback(async (force = false): Promise<boolean> => {
     try {
@@ -451,19 +513,32 @@ export function Login() {
   }, [])
 
   const handleLoginCompletion = useCallback(async (): Promise<void> => {
+    const myGen = ++completionGenRef.current
+    const isStale = () => !mountedRef.current || completionGenRef.current !== myGen
+    const syncCloudToken = async (): Promise<void> => {
+      try {
+        const cloudToken = await window.api.cloudpan.getCachedToken()
+        if (cloudToken && !isStale()) {
+          useAppStore.getState().setCloudUserToken(cloudToken)
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
     // 0. 优先从 webview 当前 URL 拦截 OAuth2 Code，直接调 SSO 接口换取 JWT（耗时 <100ms）
     const initialUrl = webviewRef.current?.getURL() || ''
-    const initialCode = initialUrl.match(/[?&#]code=([a-zA-Z0-9_-]+)/)?.[1]
+    const initialCode = isLoginSuccessUrl(initialUrl) ? initialUrl.match(/[?&#]code=([a-zA-Z0-9_-]+)/)?.[1] : undefined
     if (initialCode) {
       try {
         const res = await window.api.auth.exchangeCode(initialCode)
+        if (isStale()) return
         if (res.success) {
           const a = await window.api.auth.status(false)
+          if (isStale()) return
           setAuth(a)
-          try {
-            const cloudToken = await window.api.cloudpan.getCachedToken()
-            if (cloudToken) useAppStore.getState().setCloudUserToken(cloudToken)
-          } catch {}
+          await syncCloudToken()
+          if (isStale()) return
           await proceedAfterLogin()
           return
         }
@@ -473,15 +548,20 @@ export function Login() {
     let attempts = 0
     const maxAttempts = 40 // 40 * 250ms = 10s
     while (attempts++ < maxAttempts) {
+      if (isStale()) return
       // 1. 若 URL 随后才变化出 code，也第一时间直换
       const currentUrl = webviewRef.current?.getURL() || ''
-      const code = currentUrl.match(/[?&#]code=([a-zA-Z0-9_-]+)/)?.[1]
+      const code = isLoginSuccessUrl(currentUrl) ? currentUrl.match(/[?&#]code=([a-zA-Z0-9_-]+)/)?.[1] : undefined
       if (code) {
         try {
           const res = await window.api.auth.exchangeCode(code)
+          if (isStale()) return
           if (res.success) {
             const a = await window.api.auth.status(false)
+            if (isStale()) return
             setAuth(a)
+            await syncCloudToken()
+            if (isStale()) return
             await proceedAfterLogin()
             return
           }
@@ -490,18 +570,14 @@ export function Login() {
 
       // 2. 尝试从 webview 抽取 JWT（本地存储兜底）
       const token = await pullJwt()
+      if (isStale()) return
       if (token) {
         // 成功提取 JWT，由于主进程已将其置为已登录，立即获取状态并秒进主页！
         const a = await window.api.auth.status(false)
+        if (isStale()) return
         setAuth(a)
-        try {
-          const cloudToken = await window.api.cloudpan.getCachedToken()
-          if (cloudToken) {
-            useAppStore.getState().setCloudUserToken(cloudToken)
-          }
-        } catch {
-          /* ignore */
-        }
+        await syncCloudToken()
+        if (isStale()) return
         await proceedAfterLogin()
         return
       }
@@ -509,16 +585,11 @@ export function Login() {
       // 2. 检查主进程缓存状态（若已由后台恢复或单点登录就绪）
       try {
         const cached = await window.api.auth.status(false)
+        if (isStale()) return
         if (cached.loggedIn) {
           setAuth(cached)
-          try {
-            const cloudToken = await window.api.cloudpan.getCachedToken()
-            if (cloudToken) {
-              useAppStore.getState().setCloudUserToken(cloudToken)
-            }
-          } catch {
-            /* ignore */
-          }
+          await syncCloudToken()
+          if (isStale()) return
           await proceedAfterLogin()
           return
         }
@@ -526,11 +597,19 @@ export function Login() {
         /* ignore */
       }
 
-      await new Promise(r => setTimeout(r, 250))
+      await new Promise<void>(resolve => {
+        const t = setTimeout(() => {
+          timersRef.current.delete(t)
+          resolve()
+        }, 250)
+        timersRef.current.add(t)
+      })
     }
 
+    if (isStale()) return
     // 兜底进入（部分业务页面 cookie 已就绪但 JWT 写入慢）
     const a = await checkAuth(false)
+    if (isStale()) return
     if (a) {
       await proceedAfterLogin()
       return
@@ -546,17 +625,19 @@ export function Login() {
   // 初始挂载时预检：若已有登录态直接切入主界面
   useEffect(() => {
     void (async () => {
-      if (await checkAuth()) navigateToBrowser()
+      if ((await checkAuth()) && mountedRef.current) navigateToBrowser()
     })()
   }, [checkAuth, navigateToBrowser])
 
-  // 主题动态响应：在深浅主题切换时实时更新 webview 样式变量与自动填充组件
+  // 主题动态响应：仅在深浅主题实际切换时更新 webview 样式变量与自动填充组件（避免 dom-ready 后重复注入）
   useEffect(() => {
     const wv = webviewRef.current
     if (!wv || !ready) return
+    if (lastInjectedThemeRef.current === null || lastInjectedThemeRef.current === isDark) return
     try {
       const url = wv.getURL?.() ?? ''
       if (isTrustedJAccountOrigin(url)) {
+        lastInjectedThemeRef.current = isDark
         void wv.insertCSS(getJAccountEmbedCss(isDark)).catch(() => undefined)
         void injectAutofill()
       }
@@ -569,12 +650,13 @@ export function Login() {
   useEffect(() => {
     const id = setInterval(() => {
       void (async () => {
-        if (isFinishingRef.current) return
+        if (!mountedRef.current || isFinishingRef.current) return
         const wv = webviewRef.current
+        let currentUrl = ''
         if (wv) {
           try {
-            const url = wv.getURL()
-            if (isLoginSuccessUrl(url)) {
+            currentUrl = wv.getURL()
+            if (isLoginSuccessUrl(currentUrl)) {
               isFinishingRef.current = true
               setIsLoginSuccessOverlay(true)
               setReady(false)
@@ -583,7 +665,7 @@ export function Login() {
               return
             }
 
-            if (isTrustedJAccountOrigin(url)) {
+            if (isTrustedJAccountOrigin(currentUrl)) {
               const is2FA = await wv
                 .executeJavaScript(`
                 (() => {
@@ -596,9 +678,10 @@ export function Login() {
                 })()
               `)
                 .catch(() => false)
-              if (is2FA) {
+              if (mountedRef.current && is2FA) {
                 setStatusMsg('请完成二次验证（支持交我办扫码、动态码或短信）')
               }
+              return
             }
           } catch {
             /* ignore */
@@ -606,9 +689,10 @@ export function Login() {
         }
 
         const token = await pullJwt()
+        if (!mountedRef.current || isFinishingRef.current) return
         if (token) {
           const a = await checkAuth(false)
-          if (a) {
+          if (mountedRef.current && !isFinishingRef.current && a) {
             isFinishingRef.current = true
             setIsLoginSuccessOverlay(true)
             await proceedAfterLogin()
@@ -661,6 +745,7 @@ export function Login() {
       }
 
       if (isTrustedJAccountOrigin(url)) {
+        lastInjectedThemeRef.current = isDarkRef.current
         void wv.insertCSS(getJAccountEmbedCss(isDarkRef.current)).catch(() => undefined)
         setReady(true)
         setError(null)
@@ -669,7 +754,7 @@ export function Login() {
       }
     }
 
-    const onNav = (): void => {
+    const handleNav = (isInPage: boolean): void => {
       const url = wv.getURL()
       if (!isAllowedNavDomain(url)) {
         console.warn('[Login] blocked navigation to unexpected domain:', url)
@@ -693,7 +778,10 @@ export function Login() {
       if (isTrustedJAccountOrigin(url)) {
         setError(null)
         void updateAuthStatus()
-        void injectAutofill()
+        // did-navigate 后必然触发 dom-ready，由 onDomReady 统一注入，避免重复注入
+        if (isInPage) {
+          void injectAutofill()
+        }
         return
       }
 
@@ -706,6 +794,9 @@ export function Login() {
       }
     }
 
+    const onNav = (): void => handleNav(false)
+    const onNavInPage = (): void => handleNav(true)
+
     const onFail = (e: any): void => {
       if (e?.errorCode === -3) return
       setError(`认证页面加载失败 (${e?.errorDescription || '网络异常'})，请检查是否已连接交大校园网或 VPN`)
@@ -715,26 +806,29 @@ export function Login() {
 
     wv.addEventListener('dom-ready', onDomReady)
     wv.addEventListener('did-navigate', onNav)
-    wv.addEventListener('did-navigate-in-page', onNav)
+    wv.addEventListener('did-navigate-in-page', onNavInPage)
     wv.addEventListener('did-fail-load', onFail)
     wv.addEventListener('console-message', onConsoleMsg as (e: Event) => void)
 
     return () => {
       wv.removeEventListener('dom-ready', onDomReady)
       wv.removeEventListener('did-navigate', onNav)
-      wv.removeEventListener('did-navigate-in-page', onNav)
+      wv.removeEventListener('did-navigate-in-page', onNavInPage)
       wv.removeEventListener('did-fail-load', onFail)
       wv.removeEventListener('console-message', onConsoleMsg as (e: Event) => void)
     }
   }, [handleLoginCompletion, injectAutofill, onConsoleMsg])
 
   const onReload = useCallback((): void => {
+    completionGenRef.current += 1
+    clearAllTimers()
     isFinishingRef.current = false
     capturedCredRef.current = null
     lastSolvedDataUrlRef.current = null
     isSolvingCaptchaRef.current = false
     isAutoLoginCancelledRef.current = false
     isAutoLoginActiveRef.current = false
+    lastInjectedThemeRef.current = null
     setIsAutoLoginActive(false)
     setAutoLoginStep(1)
     setIsLoginSuccessOverlay(false)
@@ -743,13 +837,16 @@ export function Login() {
     setError(null)
     setStatusMsg('正在加载登录界面…')
     webviewRef.current?.loadURL(JACCOUNT_AUTH_URL).catch(() => undefined)
-  }, [])
+  }, [clearAllTimers])
 
   return (
     <div className="relative flex h-full w-full items-center justify-center px-6 py-8">
       <button
         type="button"
         onClick={() => {
+          completionGenRef.current += 1
+          clearAllTimers()
+          isFinishingRef.current = false
           capturedCredRef.current = null
           setPendingSaveCred(null)
           setStage('welcome')

@@ -9,13 +9,28 @@ import { APP_DEFAULTS } from '@shared/config/defaults'
 import { sanitizeLocalDestRootPreference } from '@shared/utils'
 import type { AppState } from '../app'
 
-// applyProgress 的批处理缓冲（模块级，便于 resetProgress 同步清零）
+// applyProgress 的批处理缓冲（模块级，便于 resetProgress / remove 同步清零）
 let progressPending: Map<string, DownloadProgress> | null = null
-let progressScheduled = false
+let progressMicrotaskScheduled = false
 
 export function resetProgressPendingBuffer(): void {
   progressPending = null
-  progressScheduled = false
+  progressMicrotaskScheduled = false
+}
+
+function purgePendingByBaseId(baseId: string): void {
+  if (!progressPending) return
+  progressPending.delete(baseId)
+  progressPending.delete(baseId + '_cloud')
+}
+
+function purgeFinishedPending(): void {
+  if (!progressPending) return
+  for (const [tid, p] of progressPending.entries()) {
+    if (p.state === 'done' || p.state === 'skipped' || p.state === 'cancelled') {
+      progressPending.delete(tid)
+    }
+  }
 }
 
 const clampConcurrency = (n: number): number =>
@@ -84,14 +99,12 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
     })),
 
   resetProgress: () => {
-    progressPending = null
-    progressScheduled = false
+    resetProgressPendingBuffer()
     set({ progress: {}, batchTaskIds: [] })
   },
 
   clearCompletedProgress: () => {
-    progressPending = null
-    progressScheduled = false
+    resetProgressPendingBuffer()
     set(state => {
       const nextProg: Record<string, DownloadProgress> = {}
       for (const [id, p] of Object.entries(state.progress)) {
@@ -155,121 +168,125 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
   applyProgress: (p: DownloadProgress) => {
     if (!progressPending) progressPending = new Map()
     progressPending.set(p.taskId, p)
-    if (!progressScheduled) {
-      progressScheduled = true
-      queueMicrotask(() => {
-        const batch = progressPending
-        progressPending = null
-        progressScheduled = false
-        if (!batch || batch.size === 0) return
-        set(state => {
-          const next = { ...state.progress }
-          let historyUpdated = false
-          let nextHistory = state.downloadHistory
-          for (const [tid, prog] of batch) {
-            const prev = next[tid]
-            // 防御性终态保护：若先前任务已处于终态 (done / skipped / error / cancelled)，
-            // 且新到的进度事件是普通非终态 (downloading / pending)，严禁回退状态，防止异步乱序覆盖！
-            const isPrevSuccess = prev?.state === 'done' || prev?.state === 'skipped'
-            const isPrevAborted = prev?.state === 'error' || prev?.state === 'cancelled'
-            const isNewTerminal = prog.state === 'done' || prog.state === 'skipped' || prog.state === 'error' || prog.state === 'cancelled'
-            // done/skipped 不被普通进度回退；error/cancelled 允许通过 pending 重新入队重试，但不被迟到 downloading 包覆盖
-            const blockStale =
-              (isPrevSuccess && !isNewTerminal && prog.state !== 'pending') ||
-              (isPrevAborted && prog.state === 'downloading')
-            const targetState = blockStale ? prev.state : (prog.state || prev?.state)
 
-            next[tid] = {
-              ...prev,
-              ...prog,
-              state: targetState,
-              fileName: prog.fileName || prev?.fileName,
-              courseName: prog.courseName || prev?.courseName,
-              filePath: prog.filePath || prev?.filePath,
-              cloudPath: prog.cloudPath || prev?.cloudPath,
-              storageMode: prog.storageMode || prev?.storageMode
-            }
-            const isFinished = targetState === 'done' || targetState === 'skipped'
-            if (isFinished && !tid.includes('_scan_')) {
-              const baseId = tid.replace(/_cloud$/, '')
-              const mergedFilePath = prog.filePath || prev?.filePath
-              const mergedCloudPath = prog.cloudPath || prev?.cloudPath
-              const mergedFileName = prog.fileName || prev?.fileName
-              const mergedCourseName = prog.courseName || prev?.courseName
-              const mergedStorageMode = prog.storageMode || prev?.storageMode
+    const flush = (): void => {
+      const batch = progressPending
+      progressPending = null
+      progressMicrotaskScheduled = false
+      if (!batch || batch.size === 0) return
+      set(state => {
+        const next = { ...state.progress }
+        let historyUpdated = false
+        let nextHistory = state.downloadHistory
+        for (const [tid, prog] of batch) {
+          const prev = next[tid]
+          // 防御性终态保护：若先前任务已处于终态 (done / skipped / error / cancelled)，
+          // 且新到的进度事件是普通非终态 (downloading / pending)，严禁回退状态，防止异步乱序覆盖！
+          const isPrevSuccess = prev?.state === 'done' || prev?.state === 'skipped'
+          const isPrevAborted = prev?.state === 'error' || prev?.state === 'cancelled'
+          const isNewTerminal = prog.state === 'done' || prog.state === 'skipped' || prog.state === 'error' || prog.state === 'cancelled'
+          // done/skipped 不被普通进度回退；error/cancelled 允许通过 pending 重新入队重试，但不被迟到 downloading 包覆盖
+          const blockStale =
+            (isPrevSuccess && !isNewTerminal && prog.state !== 'pending') ||
+            (isPrevAborted && prog.state === 'downloading')
+          const targetState = blockStale ? prev.state : (prog.state || prev?.state)
 
-              const existingIndex = nextHistory.findIndex(h => {
-                const hBaseId = h.taskId.replace(/_cloud$/, '')
-                if (hBaseId === baseId) return true
-                const localMatch = !!(mergedFilePath && h.filePath === mergedFilePath)
-                const cloudMatch = !!(mergedCloudPath && h.cloudPath === mergedCloudPath)
-                return localMatch || cloudMatch
-              })
-              if (existingIndex >= 0) {
-                if (!historyUpdated) {
-                  nextHistory = [...nextHistory]
-                  historyUpdated = true
-                }
-                const existing = nextHistory[existingIndex]
-                nextHistory[existingIndex] = {
-                  ...existing,
-                  filePath: mergedFilePath || existing.filePath,
-                  cloudPath: mergedCloudPath || existing.cloudPath,
-                  fileName: mergedFileName || existing.fileName,
-                  courseName: mergedCourseName || existing.courseName,
-                  storageMode: mergedStorageMode || existing.storageMode,
-                  fileSize:
-                    prog.total && prog.total > 0
-                      ? prog.total
-                      : prog.received && prog.received > 0
-                        ? prog.received
-                        : prev?.total && prev.total > 0
-                          ? prev.total
-                          : existing.fileSize
-                }
-              } else {
-                if (!historyUpdated) {
-                  nextHistory = [...nextHistory]
-                  historyUpdated = true
-                }
-                const displayPath = mergedFilePath || mergedCloudPath || tid
-                let fileName = mergedFileName || displayPath.split(/[/\\]/).pop() || tid
-                if (!fileName || /^\d+$/.test(fileName) || fileName === tid) {
-                  if (tid.includes('_ppt_')) {
-                    fileName = mergedCourseName ? `${mergedCourseName} · 课堂讲义 (PPT/PDF)` : '课堂讲义 (PPT/PDF)'
-                  } else if (tid.includes('_assign_') || tid.includes('_assignment_')) {
-                    fileName = mergedCourseName ? `${mergedCourseName} · 课程作业归档` : '课程作业归档'
-                  } else if (tid.includes('_transcript_')) {
-                    fileName = mergedCourseName ? `${mergedCourseName} · 课堂逐字稿与字幕` : '课堂逐字稿与字幕'
-                  } else {
-                    fileName = tid.split('_').pop() || tid
-                  }
-                }
-                const fileSize =
+          next[tid] = {
+            ...prev,
+            ...prog,
+            state: targetState,
+            fileName: prog.fileName || prev?.fileName,
+            courseName: prog.courseName || prev?.courseName,
+            filePath: prog.filePath || prev?.filePath,
+            cloudPath: prog.cloudPath || prev?.cloudPath,
+            storageMode: prog.storageMode || prev?.storageMode
+          }
+          const isFinished = targetState === 'done' || targetState === 'skipped'
+          if (isFinished && !tid.includes('_scan_')) {
+            const baseId = tid.replace(/_cloud$/, '')
+            const mergedFilePath = prog.filePath || prev?.filePath
+            const mergedCloudPath = prog.cloudPath || prev?.cloudPath
+            const mergedFileName = prog.fileName || prev?.fileName
+            const mergedCourseName = prog.courseName || prev?.courseName
+            const mergedStorageMode = prog.storageMode || prev?.storageMode
+
+            const existingIndex = nextHistory.findIndex(h => {
+              const hBaseId = h.taskId.replace(/_cloud$/, '')
+              if (hBaseId === baseId) return true
+              const localMatch = !!(mergedFilePath && h.filePath === mergedFilePath)
+              const cloudMatch = !!(mergedCloudPath && h.cloudPath === mergedCloudPath)
+              return localMatch || cloudMatch
+            })
+            if (existingIndex >= 0) {
+              if (!historyUpdated) {
+                nextHistory = [...nextHistory]
+                historyUpdated = true
+              }
+              const existing = nextHistory[existingIndex]
+              nextHistory[existingIndex] = {
+                ...existing,
+                filePath: mergedFilePath || existing.filePath,
+                cloudPath: mergedCloudPath || existing.cloudPath,
+                fileName: mergedFileName || existing.fileName,
+                courseName: mergedCourseName || existing.courseName,
+                storageMode: mergedStorageMode || existing.storageMode,
+                fileSize:
                   prog.total && prog.total > 0
                     ? prog.total
                     : prog.received && prog.received > 0
                       ? prog.received
                       : prev?.total && prev.total > 0
                         ? prev.total
-                        : undefined
-                nextHistory.unshift({
-                  taskId: baseId,
-                  fileName,
-                  filePath: mergedFilePath,
-                  cloudPath: mergedCloudPath,
-                  courseName: mergedCourseName,
-                  storageMode: mergedStorageMode,
-                  fileSize,
-                  completedAt: Date.now()
-                })
+                        : existing.fileSize
               }
+            } else {
+              if (!historyUpdated) {
+                nextHistory = [...nextHistory]
+                historyUpdated = true
+              }
+              const displayPath = mergedFilePath || mergedCloudPath || tid
+              let fileName = mergedFileName || displayPath.split(/[/\\]/).pop() || tid
+              if (!fileName || /^\d+$/.test(fileName) || fileName === tid) {
+                if (tid.includes('_ppt_')) {
+                  fileName = mergedCourseName ? `${mergedCourseName} · 课堂讲义 (PPT/PDF)` : '课堂讲义 (PPT/PDF)'
+                } else if (tid.includes('_assign_') || tid.includes('_assignment_')) {
+                  fileName = mergedCourseName ? `${mergedCourseName} · 课程作业归档` : '课程作业归档'
+                } else if (tid.includes('_transcript_')) {
+                  fileName = mergedCourseName ? `${mergedCourseName} · 课堂逐字稿与字幕` : '课堂逐字稿与字幕'
+                } else {
+                  fileName = tid.split('_').pop() || tid
+                }
+              }
+              const fileSize =
+                prog.total && prog.total > 0
+                  ? prog.total
+                  : prog.received && prog.received > 0
+                    ? prog.received
+                    : prev?.total && prev.total > 0
+                      ? prev.total
+                      : undefined
+              nextHistory.unshift({
+                taskId: baseId,
+                fileName,
+                filePath: mergedFilePath,
+                cloudPath: mergedCloudPath,
+                courseName: mergedCourseName,
+                storageMode: mergedStorageMode,
+                fileSize,
+                completedAt: Date.now()
+              })
             }
           }
-          const cappedHistory = historyUpdated ? nextHistory.slice(0, 300) : nextHistory
-          return historyUpdated ? { progress: next, downloadHistory: cappedHistory } : { progress: next }
-        })
+        }
+        const cappedHistory = historyUpdated ? nextHistory.slice(0, 300) : nextHistory
+        return historyUpdated ? { progress: next, downloadHistory: cappedHistory } : { progress: next }
       })
+    }
+
+    // 同 tick 批处理合并（保留 microtask 冲刷契约，persist 层通过浅引用对比彻底跳过无变更的 JSON.stringify/写盘）
+    if (!progressMicrotaskScheduled) {
+      progressMicrotaskScheduled = true
+      queueMicrotask(flush)
     }
   },
 
@@ -293,9 +310,10 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
       return { downloadHistory: [{ ...item, taskId: baseId }, ...state.downloadHistory].slice(0, 300) }
     }),
 
-  removeDownloadHistoryItem: taskId =>
+  removeDownloadHistoryItem: taskId => {
+    const baseId = taskId.replace(/_cloud$/, '')
+    purgePendingByBaseId(baseId)
     set(state => {
-      const baseId = taskId.replace(/_cloud$/, '')
       const nextProg = { ...state.progress }
       for (const id of [baseId, baseId + '_cloud']) {
         const p = nextProg[id]
@@ -303,16 +321,18 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
           delete nextProg[id]
         }
       }
-      if (typeof window !== 'undefined' && window.api?.download?.deleteSnapshot) {
-        void window.api.download.deleteSnapshot(baseId).catch(() => {})
-      }
       return {
-        downloadHistory: state.downloadHistory.filter(h => h.taskId !== taskId),
+        downloadHistory: state.downloadHistory.filter(h => h.taskId.replace(/_cloud$/, '') !== baseId),
         progress: nextProg
       }
-    }),
+    })
+    if (typeof window !== 'undefined' && window.api?.download?.deleteSnapshot) {
+      void window.api.download.deleteSnapshot(baseId).catch(() => {})
+    }
+  },
 
   clearDownloadHistory: () => {
+    purgeFinishedPending()
     set(state => {
       const nextProg = { ...state.progress }
       for (const [tid, p] of Object.entries(nextProg)) {
@@ -327,9 +347,10 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
     }
   },
 
-  removeProgressItem: taskId =>
+  removeProgressItem: taskId => {
+    const baseId = taskId.replace(/_cloud$/, '')
+    purgePendingByBaseId(baseId)
     set(state => {
-      const baseId = taskId.replace(/_cloud$/, '')
       const nextProg = { ...state.progress }
       for (const id of [baseId, baseId + '_cloud']) {
         const p = nextProg[id]
@@ -337,11 +358,12 @@ export const createDownloadSlice: StateCreator<AppState, [], [], DownloadSlice> 
           delete nextProg[id]
         }
       }
-      if (typeof window !== 'undefined' && window.api?.download?.deleteSnapshot) {
-        void window.api.download.deleteSnapshot(baseId).catch(() => {})
-      }
       return { progress: nextProg }
-    }),
+    })
+    if (typeof window !== 'undefined' && window.api?.download?.deleteSnapshot) {
+      void window.api.download.deleteSnapshot(baseId).catch(() => {})
+    }
+  },
 
   setConcurrency: n => {
     const val = n === 0 ? 0 : clampConcurrency(n)

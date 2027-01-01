@@ -28,6 +28,10 @@ export function getJAccountEmbedCss(isDark: boolean): string {
       --theme-accent-shadow: rgba(10, 132, 255, 0.2);
       --theme-warn-bg: #2E2316;
       --theme-warn-text: #FF9F0A;
+      --theme-icon-opacity: 0.7;
+      --theme-tooltip-bg: rgba(34, 197, 94, 0.15);
+      --theme-tooltip-border: rgba(34, 197, 94, 0.5);
+      --theme-tooltip-text: #4ade80;
     `
     : `
       --theme-bg: #FFFFFF;
@@ -47,6 +51,10 @@ export function getJAccountEmbedCss(isDark: boolean): string {
       --theme-accent-shadow: rgba(0, 113, 227, 0.15);
       --theme-warn-bg: #FFF7E6;
       --theme-warn-text: #D46B08;
+      --theme-icon-opacity: 0.85;
+      --theme-tooltip-bg: #f0f9eb;
+      --theme-tooltip-border: #67c23a;
+      --theme-tooltip-text: #67c23a;
     `
 
   return `

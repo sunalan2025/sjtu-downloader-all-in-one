@@ -2,8 +2,9 @@ import { request as httpsRequest } from 'node:https'
 import { open } from 'node:fs/promises'
 import type { ClientRequest } from 'node:http'
 import type { CloudPanSpaceCred, CloudPanStartUploadResult, CloudPanConfirmResult } from '../../shared/types'
-import { PAN_BASE, api, ensureCred, enc, ses } from './client'
-import { wrapDnsError } from '../canvas/safe-fetch'
+import { PAN_BASE, api, ensureCred, enc, ses, redactUrlSecrets } from './client'
+import { sessionRequest, wrapDnsError } from '../canvas/safe-fetch'
+import { validateCloudPath } from '../../shared/cloud-drive'
 import { ensureFolderPath } from './files'
 const MAX_PARTS_PER_REQ = 50
 export class FileExistsError extends Error {
@@ -116,9 +117,9 @@ export interface ChunkedUploader {
 /** 检查云盘文件是否已存在（HEAD 请求，不创建上传会话） */
 async function checkFileExists(cred: CloudPanSpaceCred, remotePath: string): Promise<boolean> {
   const path = enc(remotePath.split('/'))
-  const url = `${PAN_BASE}/api/v1/file/${cred.libraryId}/${cred.spaceId}/${path}?access_token=${cred.accessToken}`
+  const url = `${PAN_BASE}/api/v1/file/${cred.libraryId}/${cred.spaceId}/${path}?access_token=${encodeURIComponent(cred.accessToken)}`
   try {
-    const resp = await ses().fetch(url, { method: 'HEAD' })
+    const resp = await sessionRequest(ses(), url, { method: 'HEAD' }, 30_000)
     // 2xx 视为已存在；其余（含 404 / 鉴权失败 / 网络错误）一律视为不存在。
     // 调用方 startChunkedUpload 依赖此宽松判定：HEAD 失败时退回创建流程，由 init 接口的 409 兜底。
     return resp.ok
@@ -140,19 +141,22 @@ export async function cloudFileExists(userToken: string, remotePath: string): Pr
  *  路径按段 URL 编码（参考 JboxTransfer TboxService.DeleteFile）。
  *  204/200 均视为成功；文件本就不存在（404）也视为成功（幂等，符合"替换"语义）。 */
 export async function deleteCloudFile(userToken: string, remotePath: string): Promise<void> {
+  const segments = remotePath.split('/')
+  validateCloudPath(segments)
   const cred = await ensureCred(userToken)
-  const path = enc(remotePath.split('/'))
-  const url = `${PAN_BASE}/api/v1/file/${cred.libraryId}/${cred.spaceId}/${path}?permanent=0&access_token=${cred.accessToken}`
+  const path = enc(segments)
+  const url = `${PAN_BASE}/api/v1/file/${cred.libraryId}/${cred.spaceId}/${path}?permanent=0&access_token=${encodeURIComponent(cred.accessToken)}`
   try {
-    const resp = await ses().fetch(url, { method: 'DELETE' })
+    const resp = await sessionRequest(ses(), url, { method: 'DELETE' }, 30_000)
     // 204 NoContent / 200 OK → 成功；404 → 本就不存在，幂等成功
     if (resp.status === 204 || resp.status === 200 || resp.status === 404) return
     const text = await resp.text()
-    throw new Error(`删除云盘文件失败：HTTP ${resp.status} ${text.slice(0, 120)}`)
+    throw new Error(`删除云盘文件失败：HTTP ${resp.status} ${redactUrlSecrets(url, text).slice(0, 120)}`)
   } catch (err) {
     // 404 属于预期内的"不存在"，不报错
     if (err instanceof Error && /HTTP 404/.test(err.message)) return
-    throw wrapDnsError(url, err) ?? err
+    const wrapped = wrapDnsError(url, err) ?? err
+    throw new Error(redactUrlSecrets(url, wrapped))
   }
 }
 
@@ -314,7 +318,14 @@ function buildUploader(
         await abortableSleep(3000)
         try {
           return await api<CloudPanStartUploadResult>(currentRenewUrl, { method: 'POST', body })
-        } catch {
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+          if (retryMsg.includes('HTTP 401') && userToken) {
+            activeCred = await ensureCred(userToken, true)
+            if (aborted) throw new Error('aborted')
+            const refreshedUrl = `${PAN_BASE}/api/v1/file/${activeCred.libraryId}/${activeCred.spaceId}/${confirmKey}?renew&access_token=${encodeURIComponent(activeCred.accessToken)}`
+            return await api<CloudPanStartUploadResult>(refreshedUrl, { method: 'POST', body })
+          }
           throw new Error('上传会话已过期（服务端返回 400），请取消后重新上传')
         }
       }
@@ -537,6 +548,7 @@ export async function uploadLocalFileToCloud(
 
     const startFreshSession = async (): Promise<ChunkedUploader> => {
       const segments = remotePath.split('/')
+      validateCloudPath(segments)
       const folderSegments = segments.slice(0, -1)
       if (folderSegments.length > 0) await ensureFolderPath(userToken, ...folderSegments)
       if (conflictStrategy === 'overwrite') await deleteForOverwrite()

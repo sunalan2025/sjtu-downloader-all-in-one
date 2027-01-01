@@ -6,6 +6,8 @@ import {
   useRelogin,
   usePendingCourseJump
 } from '../hooks/useSharedBrowserHooks'
+import { useToast } from '../hooks/useToast'
+import { Toast } from '../components/Toast'
 import { isAuthSessionError } from '@shared/utils'
 import { prefetchCnmoocCourses } from '../services/prefetch'
 import {
@@ -24,18 +26,15 @@ import {
 import { Spinner } from '../components/Spinner'
 import { submitDownloadBatch } from '../download/submit'
 import { cnmoocTaskId as makeTid } from '../download/taskIds'
-import { computeBatchStats } from '../download/progress'
 import type {
   CnmoocChapter,
   CnmoocCourse,
   CnmoocItem,
   CnmoocSelectedItem,
-  DownloadProgress,
   DownloadTaskSpec
 } from '@shared/types'
 
 const EMPTY_CHAPTERS: CnmoocChapter[] = []
-const EMPTY_PROGRESS: Record<string, DownloadProgress> = {}
 
 const CnmoocItemProgress = memo(function CnmoocItemProgress({
   tid,
@@ -147,8 +146,8 @@ export function classifyCnmoocItem(it: { title: string; itemType: string }, isAu
   return { isVideo, type, displayName }
 }
 
-export function CnmoocBrowser(props?: { isActive?: boolean }) {
-  const isActiveView = props?.isActive !== false
+export function CnmoocBrowser(_props?: { isActive?: boolean }) {
+  const { toast, showToast, hideToast } = useToast(3000)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const toggleSelect = useCallback((taskId: string) => {
     setSelected(prev => {
@@ -211,26 +210,66 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
     setActiveExplorerContext('cnmooc', { courseId: navState.courseId, categoryId: navState.categoryId })
   }, [navState.courseId, navState.categoryId, setActiveExplorerContext])
 
+  // 预计算每门课的过滤/分类章节数据与搜索索引，避免每次击键或勾选重复调用分类正则与字符串拼接
+  const classifiedCourseData = useMemo(() => {
+    const isAudioOnly = videoQualityOption === 'audio_only'
+    const map = new Map<string, {
+      searchHay: string
+      chapters: Array<{
+        chapter: string
+        items: Array<{ item: CnmoocItem; tid: string; isVideo: boolean; type: string; displayName: string }>
+      }>
+      allFilteredIds: string[]
+      videoIds: string[]
+      docIds: string[]
+    }>()
+    for (const c of courses) {
+      const chapters = courseData[c.courseId]?.chapters ?? EMPTY_CHAPTERS
+      const outChapters: Array<{
+        chapter: string
+        items: Array<{ item: CnmoocItem; tid: string; isVideo: boolean; type: string; displayName: string }>
+      }> = []
+      const allFilteredIds: string[] = []
+      const videoIds: string[] = []
+      const docIds: string[] = []
+      const hayParts: string[] = [c.name, c.courseId]
+      for (const ch of chapters) {
+        hayParts.push(ch.chapter)
+        const outItems: Array<{ item: CnmoocItem; tid: string; isVideo: boolean; type: string; displayName: string }> = []
+        for (const it of ch.items) {
+          hayParts.push(it.title)
+          if (isCnmoocQuizOrExercise(it.title, it.itemType)) continue
+          const meta = classifyCnmoocItem(it, isAudioOnly)
+          const tid = makeTid(c.courseId, it.itemId)
+          if (meta.isVideo) videoIds.push(tid)
+          else docIds.push(tid)
+          if (resourceFilter === 'video' && !meta.isVideo) continue
+          if (resourceFilter === 'document' && meta.isVideo) continue
+          allFilteredIds.push(tid)
+          outItems.push({ item: it, tid, isVideo: meta.isVideo, type: meta.type, displayName: meta.displayName })
+        }
+        outChapters.push({ chapter: ch.chapter, items: outItems })
+      }
+      map.set(c.courseId, {
+        searchHay: hayParts.join(' ').toLowerCase(),
+        chapters: outChapters,
+        allFilteredIds,
+        videoIds,
+        docIds
+      })
+    }
+    return map
+  }, [courses, courseData, resourceFilter, videoQualityOption])
+
   // 摊平所有条目的 taskId（用于全选 / 计数 / 统计）。
   const allTaskIds = useMemo(() => {
     const out: string[] = []
-    const isAudioOnly = videoQualityOption === 'audio_only'
     for (const c of courses) {
-      const chapters = courseData[c.courseId]?.chapters ?? EMPTY_CHAPTERS
-      for (const ch of chapters) {
-        for (const it of ch.items) {
-          if (isCnmoocQuizOrExercise(it.title, it.itemType)) continue
-          if (resourceFilter !== 'all') {
-            const meta = classifyCnmoocItem(it, isAudioOnly)
-            if (resourceFilter === 'video' && !meta.isVideo) continue
-            if (resourceFilter === 'document' && meta.isVideo) continue
-          }
-          out.push(makeTid(c.courseId, it.itemId))
-        }
-      }
+      const entry = classifiedCourseData.get(c.courseId)
+      if (entry) out.push(...entry.allFilteredIds)
     }
     return out
-  }, [courses, courseData, resourceFilter, videoQualityOption])
+  }, [courses, classifiedCourseData])
 
   const selectedTaskIds = useMemo(
     () => allTaskIds.filter(id => selected.has(id)),
@@ -274,13 +313,10 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
     if (!searchQuery.trim()) return courses
     const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
     return courses.filter(c => {
-      const chaptersText = (courseData[c.courseId]?.chapters ?? [])
-        .map(ch => `${ch.chapter} ${ch.items.map(it => it.title).join(' ')}`)
-        .join(' ')
-      const hay = `${c.name} ${c.courseId} ${chaptersText}`.toLowerCase()
+      const hay = classifiedCourseData.get(c.courseId)?.searchHay ?? `${c.name} ${c.courseId}`.toLowerCase()
       return terms.every(term => hay.includes(term))
     })
-  }, [courses, searchQuery, courseData])
+  }, [courses, searchQuery, classifiedCourseData])
 
   // 全部任务到终态时收尾（绑定 cnmooc 批次归属，避免 Keep-Alive 隐藏态干扰其他页签批次）
   useDownloadCompletion(trackedTaskIds, stats.active, true, stats.done, stats.failed, 'cnmooc')
@@ -296,19 +332,33 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
   }, [toggleSelectMany])
 
   // ─── 下载：收集选中条目 → build-specs（占位 url）→ download:start ───
+  const downloadStartLockRef = useRef(false)
+  const singleDownloadInFlightRef = useRef<Set<string>>(new Set())
+
+  const normalizeAudioSpec = useCallback((spec: DownloadTaskSpec, isAudioOnly: boolean, isVideoSpec: boolean) => {
+    if (!isAudioOnly || !isVideoSpec) return
+    spec.extractAudio = true
+    if (/\.(mp4|flv|webm|mkv|avi|mov|wmv|m4v|ts)$/i.test(spec.fileName)) {
+      spec.fileName = spec.fileName.replace(/\.(mp4|flv|webm|mkv|avi|mov|wmv|m4v|ts)$/i, '.m4a')
+    } else if (!spec.fileName.toLowerCase().endsWith('.m4a')) {
+      spec.fileName = `${spec.fileName}.m4a`
+    }
+  }, [])
+
   const onDownload = useCallback(async (overrideSelected?: Set<string>): Promise<void> => {
     const activeSelection = overrideSelected ?? selected
-    if (activeSelection.size === 0 || downloading) return
+    if (activeSelection.size === 0 || downloadStartLockRef.current || useAppStore.getState().downloading) return
 
     const curProgress = useAppStore.getState().progress
     const curDownloadMode = useAppStore.getState().downloadMode
     const curLinked = useAppStore.getState().cloudLinkedIds
 
     // 按课程分组选中条目
-    const byCourse = new Map<string, { course: CnmoocCourse; items: CnmoocSelectedItem[] }>()
+    const byCourse = new Map<string, { course: CnmoocCourse; items: CnmoocSelectedItem[]; videoItemMap: Map<string, boolean> }>()
     for (const c of courses) {
       const chapters = courseData[c.courseId]?.chapters ?? EMPTY_CHAPTERS
       const picked: CnmoocSelectedItem[] = []
+      const videoItemMap = new Map<string, boolean>()
       for (const ch of chapters) {
         for (const it of ch.items) {
           const tid = makeTid(c.courseId, it.itemId)
@@ -323,77 +373,113 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
             || curProgress[cloudId]?.state === 'skipped'
           if (localDone && cloudDone) continue
           picked.push({ itemId: it.itemId, itemType: it.itemType, title: it.title, chapter: ch.chapter })
+          videoItemMap.set(it.itemId, classifyCnmoocItem(it, true).isVideo)
         }
       }
-      if (picked.length > 0) byCourse.set(c.courseId, { course: c, items: picked })
+      if (picked.length > 0) byCourse.set(c.courseId, { course: c, items: picked, videoItemMap })
     }
 
     if (byCourse.size === 0) return
 
-    useAppStore.getState().resetBatchTaskIds()
-
-    const isAudioOnly = useAppStore.getState().videoQualityOption === 'audio_only'
-    const specs: DownloadTaskSpec[] = []
-    for (const { course, items } of byCourse.values()) {
-      const r = await window.api.cnmooc.buildSpecs(course.name, course.courseId, items, resourceFilter)
-      if (r.ok && r.specs) {
-        for (const spec of r.specs) {
-          if (isAudioOnly && (spec.fileName.endsWith('.mp4') || (spec as any).source === 'cnmooc-video')) {
-            spec.fileName = spec.fileName.replace(/\.mp4$/, '.m4a')
-            spec.extractAudio = true
+    downloadStartLockRef.current = true
+    try {
+      const isAudioOnly = useAppStore.getState().videoQualityOption === 'audio_only'
+      const buildResults = await Promise.all(
+        [...byCourse.values()].map(async ({ course, items, videoItemMap }) => {
+          const r = await window.api.cnmooc.buildSpecs(course.name, course.courseId, items, resourceFilter)
+          return { course, r, videoItemMap }
+        })
+      )
+      const specs: DownloadTaskSpec[] = []
+      let firstError = ''
+      for (const { r, videoItemMap } of buildResults) {
+        if (r.ok && r.specs) {
+          for (const spec of r.specs) {
+            const isVideoSpec = (spec.cnmoocItemId ? videoItemMap.get(spec.cnmoocItemId) : undefined)
+              ?? (spec.fileName.toLowerCase().endsWith('.mp4') || (spec as any).source === 'cnmooc-video')
+            normalizeAudioSpec(spec, isAudioOnly, isVideoSpec)
+            specs.push(spec)
           }
-          specs.push(spec)
+        } else if (!r.ok && !firstError) {
+          firstError = r.error || '构建下载任务失败'
         }
       }
-    }
-    if (specs.length === 0) return
+      if (specs.length === 0) {
+        if (firstError) showToast(firstError, 'error')
+        return
+      }
+      if (firstError) showToast(firstError, 'info')
 
-    setDownloading(true, 'cnmooc')
+      useAppStore.getState().resetBatchTaskIds()
+      setDownloading(true, 'cnmooc')
 
-    // [Phase 1] 提交编排收口到领域层 submitDownloadBatch：占位 pending、batchTaskIds、
-    // both 镜像、IPC 启动与失败回滚统一处理。
-    const result = await submitDownloadBatch(specs, {
-      isBothMode: downloadMode === 'both',
-      existingCloudLinkedIds: curLinked
-    })
-    if (!result.ok) {
+      // [Phase 1] 提交编排收口到领域层 submitDownloadBatch：占位 pending、batchTaskIds、
+      // both 镜像、IPC 启动与失败回滚统一处理。
+      const result = await submitDownloadBatch(specs, {
+        isBothMode: curDownloadMode === 'both',
+        existingCloudLinkedIds: useAppStore.getState().cloudLinkedIds
+      })
+      if (!result.ok) {
+        setDownloading(false)
+        showToast(result.error || '下载启动失败', 'error')
+      }
+    } catch (err) {
       setDownloading(false)
+      showToast(err instanceof Error ? err.message : '构建下载任务异常', 'error')
+    } finally {
+      downloadStartLockRef.current = false
     }
-  }, [downloading, courses, courseData, selected, resourceFilter, downloadMode, setDownloading])
+  }, [courses, courseData, selected, resourceFilter, setDownloading, normalizeAudioSpec, showToast])
 
   // 单条极速下载/上传通道
   const handleSingleDownloadItem = useCallback(
     async (course: CnmoocCourse, item: CnmoocItem, chapterTitle: string) => {
-      const isAudioOnly = useAppStore.getState().videoQualityOption === 'audio_only'
-      const picked: CnmoocSelectedItem = {
-        itemId: item.itemId,
-        itemType: item.itemType,
-        title: item.title,
-        chapter: chapterTitle
-      }
-      const r = await window.api.cnmooc.buildSpecs(course.name, course.courseId, [picked], resourceFilter)
-      if (!r.ok || !r.specs || r.specs.length === 0) return
-      const specs = r.specs
-      for (const spec of specs) {
-        if (isAudioOnly && (spec.fileName.endsWith('.mp4') || (spec as any).source === 'cnmooc-video')) {
-          spec.fileName = spec.fileName.replace(/\.mp4$/, '.m4a')
-          spec.extractAudio = true
+      const tid = makeTid(course.courseId, item.itemId)
+      if (singleDownloadInFlightRef.current.has(tid)) return
+      singleDownloadInFlightRef.current.add(tid)
+      try {
+        const isAudioOnly = useAppStore.getState().videoQualityOption === 'audio_only'
+        const isVideoItem = classifyCnmoocItem(item, true).isVideo
+        const picked: CnmoocSelectedItem = {
+          itemId: item.itemId,
+          itemType: item.itemType,
+          title: item.title,
+          chapter: chapterTitle
         }
-      }
-      const curLinked = useAppStore.getState().cloudLinkedIds
-      if (!useAppStore.getState().downloading) {
-        useAppStore.getState().resetBatchTaskIds()
-      }
-      setDownloading(true, 'cnmooc')
-      const result = await submitDownloadBatch(specs, {
-        isBothMode: downloadMode === 'both',
-        existingCloudLinkedIds: curLinked
-      })
-      if (!result.ok) {
-        setDownloading(false)
+        const r = await window.api.cnmooc.buildSpecs(course.name, course.courseId, [picked], resourceFilter)
+        if (!r.ok || !r.specs || r.specs.length === 0) {
+          const msg = r.error || '无法解析该条目的下载地址'
+          useAppStore.getState().applyProgress({ taskId: tid, state: 'error', received: 0, total: 0, message: msg })
+          showToast(msg, 'error')
+          return
+        }
+        const specs = r.specs
+        for (const spec of specs) {
+          normalizeAudioSpec(spec, isAudioOnly, isVideoItem)
+        }
+        const st = useAppStore.getState()
+        const curDownloadMode = st.downloadMode
+        if (!st.downloading) {
+          st.resetBatchTaskIds()
+        }
+        setDownloading(true, 'cnmooc')
+        const result = await submitDownloadBatch(specs, {
+          isBothMode: curDownloadMode === 'both',
+          existingCloudLinkedIds: st.cloudLinkedIds
+        })
+        if (!result.ok) {
+          setDownloading(false)
+          showToast(result.error || '下载启动失败', 'error')
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '下载启动失败'
+        useAppStore.getState().applyProgress({ taskId: tid, state: 'error', received: 0, total: 0, message: msg })
+        showToast(msg, 'error')
+      } finally {
+        singleDownloadInFlightRef.current.delete(tid)
       }
     },
-    [downloadMode, resourceFilter, setDownloading]
+    [resourceFilter, setDownloading, normalizeAudioSpec, showToast]
   )
 
   // 单任务 / 全局 控制
@@ -407,64 +493,45 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
     useAppStore.getState().markBatchPendingCancelled()
   }, [])
 
-  const progressMap = useAppStore(s => (isActiveView ? s.progress : EMPTY_PROGRESS))
-  const cloudLinkedIds = useAppStore(s => s.cloudLinkedIds)
-
   const netdiskCourses = useMemo<NetdiskCourseItem[]>(() => {
+    const isAudioOnly = videoQualityOption === 'audio_only'
     return filteredCourses.map(c => {
-      const isAudioOnly = videoQualityOption === 'audio_only'
-      const chapters = courseData[c.courseId]?.chapters ?? EMPTY_CHAPTERS
-      const allChapterItems = chapters.flatMap(ch => ch.items).filter(it => {
-        if (isCnmoocQuizOrExercise(it.title, it.itemType)) return false
-        if (resourceFilter === 'all') return true
-        const meta = classifyCnmoocItem(it, isAudioOnly)
-        return resourceFilter === 'video' ? meta.isVideo : !meta.isVideo
-      })
-      const ids: string[] = allChapterItems.map(it => makeTid(c.courseId, it.itemId))
+      const pre = classifiedCourseData.get(c.courseId)
+      const ids = pre?.allFilteredIds ?? []
       const selCount = ids.filter(id => selected.has(id)).length
       const triState = triStateFromCount(selCount, ids.length)
 
-      const categories: NetdiskCategoryItem[] = chapters.map(ch => {
-        const filteredChapterItems = ch.items.filter(it => {
-          if (isCnmoocQuizOrExercise(it.title, it.itemType)) return false
-          if (resourceFilter === 'all') return true
-          const meta = classifyCnmoocItem(it, isAudioOnly)
-          return resourceFilter === 'video' ? meta.isVideo : !meta.isVideo
-        })
-        const chIds = filteredChapterItems.map(it => makeTid(c.courseId, it.itemId))
+      const categories: NetdiskCategoryItem[] = (pre?.chapters ?? []).map(ch => {
+        const chIds = ch.items.map(x => x.tid)
         const chSelCount = chIds.filter(id => selected.has(id)).length
         const chTri = triStateFromCount(chSelCount, chIds.length)
 
-        const items: NetdiskFileItem[] = filteredChapterItems.map(it => {
-          const tid = makeTid(c.courseId, it.itemId)
-          const meta = classifyCnmoocItem(it, isAudioOnly)
-          return {
-            id: tid,
-            name: meta.displayName,
-            type: meta.type,
-            selected: selected.has(tid),
-            onToggle: () => onToggle(tid),
-            onDownloadSingle: () => { void handleSingleDownloadItem(c, it, ch.chapter) },
-            lecturePreview: meta.isVideo
-              ? {
-                  platform: 'cnmooc',
-                  courseName: c.name,
-                  categoryName: ch.chapter,
-                  taskId: tid,
-                  isAudio: isAudioOnly,
-                  candidateFileNames: [meta.displayName]
-                }
-              : undefined,
-            renderExtra: (
-              <CnmoocItemProgress
-                tid={tid}
-                onPauseTask={onPauseTask}
-                onCancelTask={onCancelTask}
-                onResumeTask={onResumeTask}
-              />
-            )
-          }
-        })
+        const items: NetdiskFileItem[] = ch.items.map(({ item: it, tid, isVideo, type, displayName }) => ({
+          id: tid,
+          name: displayName,
+          type,
+          selected: selected.has(tid),
+          onToggle: () => onToggle(tid),
+          onDownloadSingle: () => { void handleSingleDownloadItem(c, it, ch.chapter) },
+          lecturePreview: isVideo
+            ? {
+                platform: 'cnmooc',
+                courseName: c.name,
+                categoryName: ch.chapter,
+                taskId: tid,
+                isAudio: isAudioOnly,
+                candidateFileNames: [displayName]
+              }
+            : undefined,
+          renderExtra: (
+            <CnmoocItemProgress
+              tid={tid}
+              onPauseTask={onPauseTask}
+              onCancelTask={onCancelTask}
+              onResumeTask={onResumeTask}
+            />
+          )
+        }))
 
         return {
           id: ch.chapter,
@@ -484,16 +551,6 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
         }
       })
 
-      // 课程级聚合进度（[Phase 1] 收口到领域层 computeBatchStats，消除三份手抄；
-      //  与 Canvas/Audited 口径一致：无进度条目的任务静默不计）
-      let stats: ReturnType<typeof computeBatchStats> | undefined
-      if (ids.length > 0) {
-        stats = computeBatchStats(ids, progressMap, cloudLinkedIds, true)
-        const started = ids.some(id => progressMap[id] !== undefined
-          || (cloudLinkedIds[id] && progressMap[cloudLinkedIds[id]] !== undefined))
-        if (!started) stats = undefined
-      }
-
       return {
         id: c.courseId,
         name: c.name,
@@ -504,31 +561,16 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
           onToggleMany(ids, triState === 'none')
         },
         onToggleCategory: (catId, on) => {
-          const cd = courseData[c.courseId]
-          if (!cd) return
-          const matchedIds: string[] = []
-          for (const ch of cd.chapters) {
-            for (const it of ch.items) {
-              if (isCnmoocQuizOrExercise(it.title, it.itemType)) continue
-              const meta = classifyCnmoocItem(it, isAudioOnly)
-              if (catId === 'videos' && meta.isVideo) {
-                matchedIds.push(makeTid(c.courseId, it.itemId))
-              } else if (catId === 'files' && !meta.isVideo) {
-                matchedIds.push(makeTid(c.courseId, it.itemId))
-              }
-            }
-          }
+          if (!pre) return
+          const matchedIds = catId === 'videos' ? pre.videoIds : catId === 'files' ? pre.docIds : []
           if (matchedIds.length > 0) onToggleMany(matchedIds, on)
-        },
-        summary: stats && (stats.done > 0 || stats.active > 0 || stats.failed > 0)
-          ? { done: stats.done, downloading: stats.active, errors: stats.failed, inflight: stats.inflight, total: stats.total }
-          : undefined
+        }
       }
     })
   }, [
-    filteredCourses, courseData, selected, progressMap, cloudLinkedIds,
+    filteredCourses, classifiedCourseData, selected,
     onToggleMany, onToggle, onPauseTask, onCancelTask, onResumeTask,
-    videoQualityOption, resourceFilter, handleSingleDownloadItem
+    videoQualityOption, handleSingleDownloadItem
   ])
 
   // ── 导航与选择态解耦：进入子文件夹/分类时自动清空全选态，保持未选择状态 ──
@@ -660,6 +702,7 @@ export function CnmoocBrowser(props?: { isActive?: boolean }) {
           />
         )}
       </div>
+      <Toast toast={toast} position="bottom-raised" onClose={hideToast} />
     </div>
   )
 }

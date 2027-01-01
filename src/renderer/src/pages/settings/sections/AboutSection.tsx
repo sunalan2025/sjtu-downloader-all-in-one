@@ -24,6 +24,7 @@ export function AboutSection({
   const updateError = useAppStore(s => s.updateError)
   const setUpdateRuntime = useAppStore(s => s.setUpdateRuntime)
   const [logsActionError, setLogsActionError] = useState<string | null>(null)
+  const [updateActionError, setUpdateActionError] = useState<string | null>(null)
 
   const hasAvailableUpdate = Boolean(updateInfo?.hasUpdate && updateInfo?.latestVersion)
   const hasAsset = Boolean(updateInfo?.asset)
@@ -72,13 +73,28 @@ export function AboutSection({
                           更新下载失败：{updateError}
                         </div>
                       )}
+                      {updateActionError && (
+                        <div className="text-xs text-danger mt-1" role="alert">
+                          {updateActionError}
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       {hasAvailableUpdate ? (
                         updatePhase === 'ready' ? (
                           <button
                             type="button"
-                            onClick={() => { void window.api.installUpdate() }}
+                            onClick={async () => {
+                              setUpdateActionError(null)
+                              try {
+                                const res = await window.api.installUpdate()
+                                if (res && !res.ok) {
+                                  setUpdateActionError(res.error || '启动安装失败，请重试')
+                                }
+                              } catch (err) {
+                                setUpdateActionError(err instanceof Error ? err.message : '启动安装失败，请重试')
+                              }
+                            }}
                             className="rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-light transition-all cursor-pointer shadow-2xs"
                           >
                             安装并重启
@@ -86,9 +102,18 @@ export function AboutSection({
                         ) : updatePhase === 'downloading' ? (
                           <button
                             type="button"
-                            onClick={() => {
-                              void window.api.cancelUpdate()
-                              setUpdateRuntime({ updatePhase: 'idle', updateProgress: null })
+                            onClick={async () => {
+                              setUpdateActionError(null)
+                              try {
+                                const res = await window.api.cancelUpdate()
+                                if (res && !res.ok) {
+                                  setUpdateActionError('取消更新失败，请重试')
+                                  return
+                                }
+                                setUpdateRuntime({ updatePhase: 'idle', updateProgress: null })
+                              } catch (err) {
+                                setUpdateActionError(err instanceof Error ? err.message : '取消更新失败，请重试')
+                              }
                             }}
                             className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs"
                           >
@@ -105,7 +130,18 @@ export function AboutSection({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => { if (updateInfo?.releaseUrl) void window.api.openExternal(updateInfo.releaseUrl) }}
+                            onClick={async () => {
+                              if (!updateInfo?.releaseUrl) return
+                              setUpdateActionError(null)
+                              try {
+                                const res = await window.api.openExternal(updateInfo.releaseUrl)
+                                if (res && !res.ok) {
+                                  setUpdateActionError('无法打开发布页，请检查系统浏览器设置')
+                                }
+                              } catch (err) {
+                                setUpdateActionError(err instanceof Error ? err.message : '无法打开发布页，请重试')
+                              }
+                            }}
                             className="rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-light transition-all cursor-pointer shadow-2xs"
                           >
                             前往发布页
@@ -204,9 +240,13 @@ export function AboutSection({
                         type="button"
                         onClick={async () => {
                           setLogsActionError(null)
-                          const res = await window.api?.feedback?.openLogsDir?.()
-                          if (res && !res.ok) {
-                            setLogsActionError(res.error || '无法打开日志目录')
+                          try {
+                            const res = await window.api?.feedback?.openLogsDir?.()
+                            if (res && !res.ok) {
+                              setLogsActionError(res.error || '无法打开日志目录')
+                            }
+                          } catch (err) {
+                            setLogsActionError(err instanceof Error ? err.message : '无法打开日志目录')
                           }
                         }}
                         className="rounded-xl border border-bd bg-surface-2 px-3.5 py-1.5 text-xs font-medium text-text-2 hover:text-text-1 hover:bg-surface-3 transition-all cursor-pointer shadow-2xs"

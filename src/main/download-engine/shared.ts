@@ -160,6 +160,12 @@ export const CLOUD_MAX_FULL_RETRIES = 3
 
 // ─── 共用函数 ───
 
+/** 立即清理任务关联的会话 Cookie（用于 error 终态防凭据滞留，同时保留冲突策略/中转配置供用户点击重试） */
+export function clearTaskCookies(taskId: string): void {
+  canvasCookiesByTask.delete(taskId)
+  cnmoocCookiesByTask.delete(taskId)
+}
+
 /** 终态任务清理：立即释放内存。终态任务不会再被 pause/resume/cancel 触发，
  *  重试/恢复走 re-enqueue 新建 TaskRuntime，不依赖旧的。 */
 export function scheduleCleanupTask(taskId: string, isCloud: boolean): void {
@@ -420,19 +426,20 @@ export async function resolveDirectUrl(
   if (src === 'canvas-class-video') {
     const cs = t.spec as CanvasDownloadTaskSpec
     if (cs.canvasVideoId && cs.canvasVideoToken) {
-      if (t.state !== 'cancelled') {
+      if (!isHalted()) {
         t.state = 'downloading'
         emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: 0, total: 0, message: '解析视频流…' })
       }
       try {
         const channels = await getVodChannelsCached(sjtuSession(), cs.canvasVideoToken, cs.canvasVideoId)
+        if (isHalted()) return false
         const role = cs.canvasStreamIdx === 1 ? 'PPT' : '教师'
         const ch = channels.find(channel => channel.label === role)
         if (!ch?.url) throw new Error(`未找到该路视频流（streamIdx=${cs.canvasStreamIdx ?? 0}）`)
         t.spec.url = ch.url
         t.spec.isHls = ch.url.includes('.m3u8')
       } catch (err) {
-        if (t.state === 'cancelled') return false
+        if (isHalted()) return false
         t.state = 'error'
         const msg = err instanceof Error ? err.message : String(err)
         emitProgress({ taskId: t.spec.taskId, state: 'error', received: 0, total: 0, message: msg.slice(0, 240) })
@@ -447,30 +454,35 @@ export async function resolveDirectUrl(
   if (src === 'canvas-exttool-video' && !t.spec.url) {
     const cs = t.spec as CanvasDownloadTaskSpec
     if (cs.canvasFileId && cs.canvasCourseId && cs.canvasModuleItemId) {
-      if (t.state !== 'cancelled') {
+      if (!isHalted()) {
         t.state = 'downloading'
         emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: 0, total: 0, message: 'LTI 解析视频…' })
       }
       try {
         const token = await getExtToolToken(sjtuSession(), cs.canvasCourseId, cs.canvasModuleItemId)
+        if (isHalted()) return false
         const vod = await fetchExtToolVodUrl(sjtuSession(), cs.canvasCourseId, cs.canvasFileId, token)
+        if (isHalted()) return false
         if (!vod.url) throw new Error('未获取到视频直链')
         t.spec.url = vod.url
         if (vod.fileSize > 0) t.total = vod.fileSize
       } catch (err) {
-        if (t.state === 'cancelled') return false
+        if (isHalted()) return false
         const msg = err instanceof Error ? err.message : String(err)
         // token 失效：fetchExtToolVodUrl 已清缓存，重试一次（重新 LTI 跳转换新 token）
         if (/登录信息无效|未登录|过期|无效的token|token已失效/.test(msg)) {
           try {
             const token2 = await getExtToolToken(sjtuSession(), cs.canvasCourseId, cs.canvasModuleItemId)
+            if (isHalted()) return false
             const vod2 = await fetchExtToolVodUrl(sjtuSession(), cs.canvasCourseId, cs.canvasFileId, token2)
+            if (isHalted()) return false
             if (vod2.url) {
               t.spec.url = vod2.url
               if (vod2.fileSize > 0) t.total = vod2.fileSize
             } else { throw new Error('重试仍未获取到视频直链') }
           } catch { /* 重试也失败，走下面的 error 路径 */ }
         }
+        if (isHalted()) return false
         if (!t.spec.url) {
           t.state = 'error'
           emitProgress({ taskId: t.spec.taskId, state: 'error', received: 0, total: 0, message: msg.slice(0, 240) })
@@ -485,17 +497,18 @@ export async function resolveDirectUrl(
   if (src === 'canvas-exturl-video' && !t.spec.url) {
     const cs = t.spec as CanvasDownloadTaskSpec
     if (cs.canvasVshareUuid) {
-      if (t.state !== 'cancelled') {
+      if (!isHalted()) {
         t.state = 'downloading'
         emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: 0, total: 0, message: '解析 vshare 视频…' })
       }
       try {
         const vod = await fetchVsharePlayUrl(sjtuSession(), cs.canvasVshareUuid)
+        if (isHalted()) return false
         if (!vod.url) throw new Error('未获取到视频直链')
         t.spec.url = vod.url
         if (vod.fileSize > 0) t.total = vod.fileSize
       } catch (err) {
-        if (t.state === 'cancelled') return false
+        if (isHalted()) return false
         t.state = 'error'
         const msg = err instanceof Error ? err.message : String(err)
         emitProgress({ taskId: t.spec.taskId, state: 'error', received: 0, total: 0, message: msg.slice(0, 240) })
@@ -508,17 +521,18 @@ export async function resolveDirectUrl(
   if (src === 'canvas-video' && !t.spec.url) {
     const cs = t.spec as CanvasDownloadTaskSpec
     if (cs.canvasVideoId) {
-      if (t.state !== 'cancelled') {
+      if (!isHalted()) {
         t.state = 'downloading'
         emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: 0, total: 0, message: '解析旧版录播直链…' })
       }
       try {
         const streamUrls = await fetchLegacyVodStreamUrls(sjtuSession(), cs.canvasVideoId)
+        if (isHalted()) return false
         const targetUrl = cs.canvasStreamIdx === 1 ? streamUrls.pptUrl : streamUrls.teacherUrl
         if (!targetUrl) throw new Error('未获取到旧版录播视频直链')
         t.spec.url = targetUrl
       } catch (err) {
-        if (t.state === 'cancelled') return false
+        if (isHalted()) return false
         t.state = 'error'
         const msg = err instanceof Error ? err.message : String(err)
         emitProgress({ taskId: t.spec.taskId, state: 'error', received: 0, total: 0, message: msg.slice(0, 240) })
@@ -528,7 +542,7 @@ export async function resolveDirectUrl(
   }
 
   if (!t.spec.url && t.spec.refId != null) {
-    if (t.state !== 'cancelled') {
+    if (!isHalted()) {
       t.state = 'downloading'
       emitProgress({ taskId: t.spec.taskId, state: 'downloading', received: 0, total: 0, message: '解析直链…' })
     }
@@ -538,6 +552,7 @@ export async function resolveDirectUrl(
         t.spec.angle ?? 0,
         async (id) => vsjtuFetch(`${V_SJTU_API.vodInfoByCourseId}?courseId=${encodeURIComponent(id)}`)
       )
+      if (isHalted()) return false
       if (!res.success || !res.streamUrl) {
         if (res.availableAngles.length > 1) {
           const labels = res.availableAngles.map(a => (a === 1 ? 'PPT' : a === 0 ? '教师' : `视角${a}`)).join('、')
@@ -547,7 +562,7 @@ export async function resolveDirectUrl(
       }
       t.spec.url = res.streamUrl
     } catch (err) {
-      if (t.state === 'cancelled') return false
+      if (isHalted()) return false
       t.state = 'error'
       const msg = err instanceof Error ? err.message : String(err)
       emitProgress({ taskId: t.spec.taskId, state: 'error', received: 0, total: 0, message: msg.slice(0, 240) })

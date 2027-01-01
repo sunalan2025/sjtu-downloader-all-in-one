@@ -6,8 +6,8 @@
  * 支持 cloud/both 模式：生成 PDF 后由 orchestrator 上传云盘（destRoot 空时 PDF 仅作中间产物）。
  */
 import { nativeImage } from 'electron'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { copyFile, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PDFDocument, type PDFImage } from 'pdf-lib'
@@ -221,6 +221,9 @@ export async function fetchPptSliceList(
       Referer: VSJTU_REFERER
     }
   })
+  if (typeof resp.ok === 'boolean' && !resp.ok) {
+    throw new Error(`query-ppt-slice-es HTTP ${resp.status}`)
+  }
   const data = (await resp.json()) as { code: string | number; data?: PptSlice[]; message?: string }
   // code 可能是字符串 "0" 或数字 0，统一转字符串比较
   if (String(data.code) !== '0') {
@@ -279,21 +282,16 @@ async function downloadPptImage(
   if (privateWorker?.enabled && privateWorker.authToken?.trim()) {
     headers['Authorization'] = `Bearer ${privateWorker.authToken.trim()}`
   }
-  const fetchFn = (ses && typeof ses.fetch === 'function') ? ses.fetch.bind(ses) : fetch
   const MAX_ATTEMPTS = 3
   let lastErr: unknown
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 30_000)
     try {
-      const resp = await fetchFn(targetUrl, { headers, signal: controller.signal })
+      const resp = ses && typeof ses.fetch === 'function'
+        ? await safeFetch(ses, targetUrl, { headers }, 2, 30_000)
+        : await fetch(targetUrl, { headers, signal: AbortSignal.timeout(30_000) })
       if (!resp.ok) {
         const status = resp.status
-        const err = new Error(`下载 PPT 图片失败: HTTP ${status}`)
-        if (status >= 400 && status < 500 && status !== 429 && status !== 408) {
-          throw err
-        }
-        throw err
+        throw new Error(`下载 PPT 图片失败: HTTP ${status}`)
       }
       const ct = (typeof resp.headers?.get === 'function' ? resp.headers.get('content-type') || '' : '').toLowerCase()
       if (ct.includes('text/html')) {
@@ -317,8 +315,6 @@ async function downloadPptImage(
         if (/HTTP 4\d\d/.test(msg) && !/HTTP 429|HTTP 408/.test(msg)) break
         await new Promise(r => setTimeout(r, 400 * attempt))
       }
-    } finally {
-      clearTimeout(timer)
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || '下载 PPT 图片失败'))
@@ -427,9 +423,10 @@ export async function downloadPptAsPdf(
   token: string,
   opts: PptDownloadOpts,
   onProgress?: PptProgressCallback
-): Promise<{ ok: boolean; skipped?: boolean; path?: string; fileName?: string; imageFolder?: string; error?: string }> {
+): Promise<{ ok: boolean; skipped?: boolean; path?: string; fileName?: string; imageFolder?: string; tempRoot?: string; error?: string }> {
   const { ivsVideoId, courseName, lectureName, destRoot, term, videoSession, conflictStrategy, source = 'canvas', refId, namingTemplate } = opts
   let tmpDir: string | null = null
+  let outputTempRoot: string | undefined
 
   try {
     // 1. 获取 PPT 图片列表
@@ -445,8 +442,11 @@ export async function downloadPptAsPdf(
     console.log(`[ppt] 获取到 ${slices.length} 张 PPT 图片`)
 
     // 2. 算落盘路径；local/both（destRoot 非空）+ skip 模式下本地已存在则跳过下载图片
-    //    （与常规文件下载一致；cloud-only destRoot 空 → 不检查本地，PDF 仅作转存中间产物）
-    const outDir = pptOutputDir(destRoot, courseName, term, source, namingTemplate)
+    //    （与常规文件下载一致；cloud-only destRoot 空 → 分配隔离临时目录，防并发冲突与空目录残留）
+    if (!destRoot) {
+      outputTempRoot = mkdtempSync(join(tmpdir(), 'sjtu-ppt-out-'))
+    }
+    const outDir = pptOutputDir(destRoot || outputTempRoot!, courseName, term, source, namingTemplate)
     mkdirSync(outDir, { recursive: true })
     const fileName = buildPptFileNameForLecture(lectureName, videoSession)
     const outputPath = join(outDir, fileName)
@@ -486,6 +486,7 @@ export async function downloadPptAsPdf(
     await Promise.all(workers)
     const validPaths = imagePaths.filter((p): p is string => !!p)
     if (validPaths.length === 0) {
+      if (outputTempRoot) { try { rmSync(outputTempRoot, { recursive: true, force: true }) } catch { /* ignore */ } }
       return { ok: false, error: '所有PPT图片下载失败' }
     }
 
@@ -493,6 +494,7 @@ export async function downloadPptAsPdf(
     onProgress?.(slices.length, slices.length, '合并为PDF...')
     const embeddedCount = await mergeImagesToPdf(validPaths, outputPath, { allowBlankFallback: false })
     if (embeddedCount === 0) {
+      if (outputTempRoot) { try { rmSync(outputTempRoot, { recursive: true, force: true }) } catch { /* ignore */ } }
       return { ok: false, error: '所有 PPT 幻灯片图片损坏或无法解析，未生成空白 PDF' }
     }
     console.log(`[ppt] PDF 已保存 (${embeddedCount} 页): ${outputPath}`)
@@ -503,19 +505,22 @@ export async function downloadPptAsPdf(
       const sliceDirName = buildPptSliceDirName(lectureName)
       const sliceDir = join(outDir, sliceDirName)
       mkdirSync(sliceDir, { recursive: true })
+      const copyTasks: Promise<void>[] = []
       for (let i = 0; i < slices.length; i++) {
         const srcPath = imagePaths[i]
         if (srcPath && existsSync(srcPath)) {
           const destImgName = formatSliceFileName(i + 1, Number(slices[i].createSec || 0))
-          copyFileSync(srcPath, join(sliceDir, destImgName))
+          copyTasks.push(copyFile(srcPath, join(sliceDir, destImgName)))
         }
       }
+      await Promise.all(copyTasks)
       imageFolder = sliceDir
       console.log(`[ppt] 高清切片图片已保存至: ${sliceDir}`)
     }
 
-    return { ok: true, path: outputPath, fileName, imageFolder }
+    return { ok: true, path: outputPath, fileName, imageFolder, tempRoot: outputTempRoot }
   } catch (err) {
+    if (outputTempRoot) { try { rmSync(outputTempRoot, { recursive: true, force: true }) } catch { /* ignore */ } }
     const msg = err instanceof Error ? err.message : String(err)
     console.error('[ppt] 下载失败:', msg)
     return { ok: false, error: msg }

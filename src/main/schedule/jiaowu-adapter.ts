@@ -3,6 +3,13 @@ import type Electron from 'electron'
 import type { ScheduleEvent, JiaowuCourseItem, JiaowuScheduleResult } from '../../shared/types'
 import { safeFetch } from '../canvas/safe-fetch'
 import { updateAccountIdentity, snapshotSjtuSessionCookies } from '../auth'
+import {
+  SSO_LOAD_URL_TIMEOUT_MS,
+  SSO_PROBE_TIMEOUT_MS,
+  SSO_TOTAL_TIMEOUT_MS,
+  execJsBounded,
+  loadUrlBounded
+} from './sso-window-utils'
 
 export const JIAOWU_BASE = 'https://i.sjtu.edu.cn'
 const JIAOWU_LOGIN_URL = 'https://i.sjtu.edu.cn/jaccountlogin'
@@ -12,10 +19,13 @@ export const JIAOWU_EXAM_URL = 'https://i.sjtu.edu.cn/kwgl/kscx_cxXsksxxIndex.ht
 
 let _jiaowuLoginPromise: Promise<boolean> | null = null
 let _jiaowuSsoDone = false
+let _jiaowuValidatedAt = 0
+const JIAOWU_VALIDATION_TTL_MS = 60_000
 
 /** 清除教务系统 SSO 状态缓存 */
 export function invalidateJiaowuLogin(): void {
   _jiaowuSsoDone = false
+  _jiaowuValidatedAt = 0
   _jiaowuLoginPromise = null
 }
 
@@ -31,10 +41,16 @@ export async function isJiaowuSessionValid(ses: Electron.Session): Promise<boole
     const hasSession = cookies.some(c => c.name.toUpperCase() === 'JSESSIONID')
     if (!hasSession) return false
 
-    const resp = await safeFetch(ses, JIAOWU_REFERER, {
-      method: 'GET',
-      headers: { Referer: JIAOWU_BASE }
-    })
+    const resp = await safeFetch(
+      ses,
+      JIAOWU_REFERER,
+      {
+        method: 'GET',
+        headers: { Referer: JIAOWU_BASE }
+      },
+      1,
+      SSO_PROBE_TIMEOUT_MS
+    )
     if (resp.url && isLoginHtmlResponse(resp.url)) {
       return false
     }
@@ -70,12 +86,10 @@ async function completeJiaowuSso(ses: Electron.Session): Promise<boolean> {
   }
 
   try {
+    const deadline = Date.now() + SSO_TOTAL_TIMEOUT_MS
     console.log('[schedule] 加载教务系统入口（静默握手）:', JIAOWU_LOGIN_URL)
-    await win.loadURL(JIAOWU_LOGIN_URL).catch(err => {
-      console.warn('[schedule] Jiaowu SSO loadURL 异常:', err)
-    })
+    await loadUrlBounded(win, JIAOWU_LOGIN_URL, 'Jiaowu SSO', SSO_LOAD_URL_TIMEOUT_MS)
 
-    const deadline = Date.now() + 15_000
     while (Date.now() < deadline) {
       if (win.isDestroyed()) return false
       const currentUrl = win.webContents.getURL() || ''
@@ -95,35 +109,33 @@ async function completeJiaowuSso(ses: Electron.Session): Promise<boolean> {
 
       // OAuth2 授权确认页面自动提交
       if (currentUrl.includes('oauth2/authorize') || currentUrl.includes('oauth2/approval')) {
-        try {
-          await win.webContents.executeJavaScript(`
-            (() => {
-              const confirmBtn = document.querySelector('#btn_confirm, button[name="authorized"], input[type="submit"][name="authorized"], .btn-primary');
-              if (confirmBtn) {
-                confirmBtn.click();
-                return true;
-              }
-              return false;
-            })()
-          `).catch(() => {})
-        } catch { /* ignore */ }
+        await execJsBounded(
+          win,
+          `(() => {
+            const confirmBtn = document.querySelector('#btn_confirm, button[name="authorized"], input[type="submit"][name="authorized"], .btn-primary');
+            if (confirmBtn) { confirmBtn.click(); return true; }
+            return false;
+          })()`,
+          false
+        )
       }
 
       // 未登录检测
       if (!win.webContents.isLoading() && currentUrl.includes('jaccount.sjtu.edu.cn')) {
-        try {
-          const hasLoginForm = await win.webContents.executeJavaScript(`
-            Boolean(document.querySelector('input[name="user"], input[id="user"], #passwordForm, .login-box'))
-          `).catch(() => false)
-          if (hasLoginForm) {
-            console.log('[schedule] 教务系统检测到未登录 jAccount 会话')
-            return false
-          }
-        } catch { /* ignore */ }
+        const hasLoginForm = await execJsBounded(
+          win,
+          `Boolean(document.querySelector('input[name="user"], input[id="user"], #passwordForm, .login-box'))`,
+          false
+        )
+        if (hasLoginForm) {
+          console.log('[schedule] 教务系统检测到未登录 jAccount 会话')
+          return false
+        }
       }
 
       await new Promise(r => setTimeout(r, 300))
     }
+    console.warn('[schedule] 教务系统 SSO 握手超时')
     return false
   } catch (err) {
     console.warn('[schedule] Jiaowu SSO 流程异常:', err)
@@ -147,8 +159,13 @@ async function completeJiaowuSso(ses: Electron.Session): Promise<boolean> {
 /** 确保教务系统 SSO 登录完成 */
 export async function ensureJiaowuLoggedIn(ses: Electron.Session): Promise<boolean> {
   if (_jiaowuSsoDone) {
-    if (await isJiaowuSessionValid(ses)) return true
+    if (Date.now() - _jiaowuValidatedAt < JIAOWU_VALIDATION_TTL_MS) return true
+    if (await isJiaowuSessionValid(ses)) {
+      _jiaowuValidatedAt = Date.now()
+      return true
+    }
     _jiaowuSsoDone = false
+    _jiaowuValidatedAt = 0
   }
   if (_jiaowuLoginPromise) return _jiaowuLoginPromise
 
@@ -156,6 +173,7 @@ export async function ensureJiaowuLoggedIn(ses: Electron.Session): Promise<boole
     try {
       if (await isJiaowuSessionValid(ses)) {
         _jiaowuSsoDone = true
+        _jiaowuValidatedAt = Date.now()
         return true
       }
       if (ses?.cookies?.get) {
@@ -170,6 +188,7 @@ export async function ensureJiaowuLoggedIn(ses: Electron.Session): Promise<boole
       const ok = await completeJiaowuSso(ses)
       if (ok) {
         _jiaowuSsoDone = true
+        _jiaowuValidatedAt = Date.now()
         void snapshotSjtuSessionCookies(ses).catch(() => {})
         return true
       }
@@ -371,9 +390,9 @@ export function parseJiaowuExams(raw: unknown): ScheduleEvent[] {
     if (day) {
       try {
         const examDate = new Date(`${day}T00:00:00+08:00`)
-        const now = new Date()
-        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-        const diffMs = examDate.getTime() - today.getTime()
+        const cstNow = new Date(Date.now() + 8 * 3600 * 1000)
+        const todayCst = Date.UTC(cstNow.getUTCFullYear(), cstNow.getUTCMonth(), cstNow.getUTCDate()) - 8 * 3600 * 1000
+        const diffMs = examDate.getTime() - todayCst
         leftDay = Math.ceil(diffMs / (1000 * 60 * 60 * 24))
       } catch { /* ignore */ }
     }

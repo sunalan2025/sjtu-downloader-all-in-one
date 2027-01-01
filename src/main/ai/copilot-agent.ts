@@ -28,6 +28,7 @@ import {
 } from './lecture-agent'
 import { AI_CONTEXT_DEFAULTS } from '../../shared/config/defaults'
 import {
+  isLoopbackHostname,
   isValidAiEndpointUrl,
   normalizeMarkdownLatex,
   normalizeOpenAiCompletionsUrl
@@ -92,9 +93,11 @@ const STREAM_IDLE_TIMEOUT_MS = 45_000
 export function classifyToolTraceGroup(toolName: string): AiToolTraceGroup {
   switch (toolName) {
     case 'query_schedule':
+    case 'query_history_schedule':
     case 'query_todos':
     case 'query_journal':
     case 'fetch_jiaowu_schedule':
+    case 'discover_campus_activities':
       return 'schedule'
     case 'list_cloud_drive':
     case 'search_cloud_drive':
@@ -111,10 +114,15 @@ export function classifyToolTraceGroup(toolName: string): AiToolTraceGroup {
       return 'nav'
     case 'queue_download':
     case 'control_transfer':
+    case 'maintain_transfers':
     case 'export_markdown_note':
+    case 'export_lecture_transcript':
     case 'create_or_update_todo':
+    case 'remove_todo':
     case 'append_daily_journal':
+    case 'manage_journal':
     case 'download_cloud_entries':
+    case 'upload_local_to_cloud':
     case 'manage_cloud_drive':
     case 'manage_local_files':
     case 'manage_resource_subscription':
@@ -125,8 +133,14 @@ export function classifyToolTraceGroup(toolName: string): AiToolTraceGroup {
       return 'action'
     case 'list_courses':
     case 'get_course_items':
+    case 'read_course_document':
+    case 'check_daily_course_resources':
     case 'search_lecture_content':
     case 'get_canvas_assignment_detail':
+    case 'get_canvas_announcements':
+    case 'get_canvas_grades':
+    case 'get_canvas_inbox':
+    case 'get_canvas_course_extras':
     case 'query_resource_library':
     case 'list_local_downloads':
     case 'get_app_settings':
@@ -143,11 +157,24 @@ function extractToolTargetSummary(toolName: string, args: Record<string, unknown
       return pick('query') || pick('platform') || undefined
     case 'get_course_items':
     case 'get_canvas_assignment_detail':
-      return pick('query') || (args.course_id ? `课程 #${String(args.course_id)}` : undefined)
+    case 'get_canvas_announcements':
+    case 'get_canvas_grades':
+    case 'get_canvas_course_extras':
+      return pick('date') || pick('query') || (args.course_id ? `课程 #${String(args.course_id)}` : undefined)
+    case 'get_canvas_inbox':
+      return pick('query') || pick('scope') || undefined
+    case 'read_course_document':
+      return pick('rel_path') || pick('file_name') || pick('file_id') || undefined
+    case 'check_daily_course_resources':
+      return pick('date') || '今日'
     case 'search_lecture_content':
       return pick('query') || undefined
     case 'query_schedule':
       return pick('query') || pick('type') || undefined
+    case 'query_history_schedule':
+      return pick('start_date') ? `${pick('start_date')}~${pick('end_date')}` : pick('query') || undefined
+    case 'discover_campus_activities':
+      return pick('keyword') || pick('channel') || undefined
     case 'fetch_jiaowu_schedule':
       return pick('xnm') ? `${pick('xnm')}-${pick('xqm') || '全部'}` : undefined
     case 'query_todos':
@@ -158,8 +185,15 @@ function extractToolTargetSummary(toolName: string, args: Record<string, unknown
       return pick('query') || undefined
     case 'create_or_update_todo':
       return pick('title') || undefined
+    case 'remove_todo':
+      return pick('id') || undefined
     case 'append_daily_journal':
-      return pick('date_key') || undefined
+    case 'manage_journal':
+      return pick('date_key') || pick('action') || undefined
+    case 'upload_local_to_cloud':
+      return pick('cloud_dest_dir') || undefined
+    case 'maintain_transfers':
+      return pick('action') || undefined
     case 'list_cloud_drive':
     case 'open_cloud_web':
       return pick('path') || '/'
@@ -188,6 +222,8 @@ function extractToolTargetSummary(toolName: string, args: Record<string, unknown
       return pick('course_name') || undefined
     case 'export_markdown_note':
       return pick('file_name') || undefined
+    case 'export_lecture_transcript':
+      return pick('course_name') || pick('date') || undefined
     default:
       return undefined
   }
@@ -299,6 +335,9 @@ export function buildCopilotSystemPrompt(
     '- 当需求有多个候选对象或歧义（如多门同名课程、下载全部还是部分讲义、目录待定）时，优先调用 `ask_user_question` 弹出清晰选项卡片让用户点选，而不是盲猜。',
     '- 若用户拒绝或取消了某项审批，请尊重用户决定，不要反复再次触发同一操作。',
     '- 绝不索取、读取或输出密码、Cookie、JWT Token、API Key，也不得尝试执行终端或系统脚本命令；无法通过工具确认的事实请如实告知。',
+    '- 效率与查询策略：当用户询问「今天/某天的课视频和字幕有了吗、有没有下载/备份」时，优先只调用一次 `check_daily_course_resources`（一次并发核查线上、逐字稿/导图/PPT、本地、云盘、传输中心与资源库），不要再拆成十几次重复的 `get_course_items`、`search_cloud_drive` 或目录遍历。查询单门课资源时优先指定 `kind`（`video` / `file` / `assignment`）跳过无关扫描，不要用不同关键词反复调用 `get_course_items`（主进程已分路缓存 5 分钟；仅在用户明确要求刷新最新上线状态时传 `force_refresh: true`）。查询某讲次逐字稿时，`search_lecture_content` 默认只拉取逐字稿与概要并支持 `start_index`/`count` 翻页（仅当需要 PPT 文字时在 `sections` 中加入 `ppt`）。需要查看历史学期课表、往期考试或已结课作业时直接调用 `query_history_schedule`；阅读课件 PDF/Word/TXT 正文直接调用 `read_course_document`。',
+    '- 下载与导出规范：`queue_download` 已支持 Canvas 课件、课堂视频、单元视频、PPT 课件 PDF、作业归档、官方概要 Word、旁听视频/PPT 与好大学在线课程；如需导出完整 `.srt` 外挂字幕与完整 `.md` 逐字稿笔记，仍必须调用 `export_lecture_transcript`（严禁把 `search_lecture_content` 的节选塞进 `export_markdown_note`）。',
+    '- 回复格式规范：面向用户严禁输出 `vod_*`、`file_*`、`asg_*`、`ENOENT`、`404` 等内部标识或系统错误码。核查某天课程资源时，用「简明结论 + 表格（课程 / 时间 / 录播讲数与时段 / 逐字稿·导图·PPT 数量 / 本地与云盘状态）+ 当日截止作业提醒（明确标注已提交/未提交/已评分）+ 明确的下一步下载选项」回复，直接、干净、不啰嗦排障过程。',
     '- 所有数学与物理公式一律使用标准 Markdown LaTeX：行内 `$...$`，独立块 `$$...$$`；回答简洁、直接、结构清晰，严禁输出任何原始 XML/DSML 工具调用标记。'
   ].join('\n')
 
@@ -335,7 +374,13 @@ async function callCopilotStreamStep(opts: {
     return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '接口地址无效' }
   }
   const trimmedKey = opts.apiKey.trim()
-  if (!trimmedKey && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(targetUrl)) {
+  let isLoopbackTarget = false
+  try {
+    isLoopbackTarget = isLoopbackHostname(new URL(targetUrl).hostname)
+  } catch {
+    isLoopbackTarget = false
+  }
+  if (!trimmedKey && !isLoopbackTarget) {
     return { ok: false, content: '', thinking: '', toolCalls: [], finishReason: null, error: '请先配置并保存访问密钥' }
   }
 
@@ -490,28 +535,41 @@ async function callCopilotStreamStep(opts: {
       return false
     }
 
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      resetTimer()
-      lineBuffer += decoder.decode(value, { stream: true })
-      let nl = lineBuffer.indexOf('\n')
-      while (nl >= 0) {
-        const line = lineBuffer.slice(0, nl)
-        lineBuffer = lineBuffer.slice(nl + 1)
-        if (processLine(line)) {
-          await reader.cancel().catch(() => undefined)
-          lineBuffer = ''
+    let streamEnded = false
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) {
+          streamEnded = true
           break
         }
-        nl = lineBuffer.indexOf('\n')
+        resetTimer()
+        lineBuffer += decoder.decode(value, { stream: true })
+        let nl = lineBuffer.indexOf('\n')
+        while (nl >= 0) {
+          const line = lineBuffer.slice(0, nl)
+          lineBuffer = lineBuffer.slice(nl + 1)
+          if (processLine(line)) {
+            streamEnded = true
+            await reader.cancel().catch(() => undefined)
+            lineBuffer = ''
+            break
+          }
+          nl = lineBuffer.indexOf('\n')
+        }
+        if (streamEnded) break
       }
-    }
-    lineBuffer += decoder.decode()
-    if (lineBuffer.trim()) {
-      for (const rem of lineBuffer.split(/\r?\n/)) {
-        if (processLine(rem)) break
+      lineBuffer += decoder.decode()
+      if (lineBuffer.trim()) {
+        for (const rem of lineBuffer.split(/\r?\n/)) {
+          if (processLine(rem)) break
+        }
       }
+    } finally {
+      if (!streamEnded) {
+        await reader.cancel().catch(() => undefined)
+      }
+      reader.releaseLock()
     }
 
     const toolCalls: OpenAiToolCall[] = Array.from(toolMap.entries())
@@ -739,6 +797,16 @@ export async function runCopilotAgentTurn(opts: {
       })
 
       let stepHadFreshSuccess = false
+      const preparedCalls: Array<{
+        tc: OpenAiToolCall
+        parsedArgs: Record<string, unknown>
+        traceId: string
+        group: AiToolTraceGroup
+        target?: string
+        isParallelRead: boolean
+        dedupMessage?: string
+      }> = []
+
       for (const tc of stepRes.toolCalls) {
         let parsedArgs: Record<string, unknown> = {}
         try {
@@ -755,23 +823,27 @@ export async function runCopilotAgentTurn(opts: {
           seenToolInvocations.has(dedupKey) &&
           tc.function.name !== 'queue_download' &&
           tc.function.name !== 'control_transfer' &&
-          tc.function.name !== 'ask_user_question'
+          tc.function.name !== 'ask_user_question' &&
+          tc.function.name !== 'get_transfer_status'
         ) {
-          workingMessages.push({
-            role: 'tool',
-            tool_call_id: tc.id,
-            content: '本轮已使用完全相同的参数查询过该工具，请直接复用前文返回的数据，或直接调用 queue_download 发起审批 / 用自然语言回答用户。'
+          preparedCalls.push({
+            tc,
+            parsedArgs,
+            traceId: '',
+            group: 'course',
+            isParallelRead: false,
+            dedupMessage:
+              '本轮已使用完全相同的参数查询过该工具，请直接复用前文返回的数据，或直接调用 queue_download 发起审批 / 用自然语言回答用户。'
           })
           continue
         }
         seenToolInvocations.add(dedupKey)
 
-        const traceId = tc.id || `tool_${Date.now()}_${toolTraces.length}`
+        const traceId = tc.id || `tool_${Date.now()}_${toolTraces.length + preparedCalls.length}`
         const group = classifyToolTraceGroup(tc.function.name)
         const target = extractToolTargetSummary(tc.function.name, parsedArgs)
         const def = getAppToolDefinition(tc.function.name)
         const runningLabel = def ? def.label(parsedArgs) : `正在执行 ${tc.function.name}`
-        const toolStartAt = Date.now()
         opts.onToolTrace?.({
           id: traceId,
           name: tc.function.name,
@@ -782,9 +854,27 @@ export async function runCopilotAgentTurn(opts: {
           ...(target ? { target } : {})
         })
 
+        preparedCalls.push({
+          tc,
+          parsedArgs,
+          traceId,
+          group,
+          target,
+          isParallelRead: def?.tier === 'L0_READ'
+        })
+      }
+
+      const executeSinglePrepared = async (
+        entry: (typeof preparedCalls)[number]
+      ): Promise<{
+        entry: (typeof preparedCalls)[number]
+        exec: Awaited<ReturnType<typeof executeCopilotToolCall>>
+        durationMs: number
+      }> => {
+        const toolStartAt = Date.now()
         const exec = await executeCopilotToolCall({
-          name: tc.function.name,
-          args: parsedArgs,
+          name: entry.tc.function.name,
+          args: entry.parsedArgs,
           deps: opts.deps,
           approvalGate: opts.approvalGate,
           questionGate: opts.questionGate,
@@ -798,6 +888,42 @@ export async function runCopilotAgentTurn(opts: {
           onQuestionRequired: opts.onQuestionRequired,
           onQuestionResolved: opts.onQuestionResolved
         })
+        return { entry, exec, durationMs: Math.max(0, Date.now() - toolStartAt) }
+      }
+
+      // 并发执行同轮内彼此独立的 L0_READ 只读工具（上限 4），L0_NAV / L1_CONFIRM 保持顺序执行
+      const resultsByIndex = new Array<Awaited<ReturnType<typeof executeSinglePrepared>> | undefined>(
+        preparedCalls.length
+      )
+      const parallelIndices = preparedCalls
+        .map((entry, idx) => (!entry.dedupMessage && entry.isParallelRead ? idx : -1))
+        .filter(idx => idx >= 0)
+
+      if (parallelIndices.length > 0) {
+        const PARALLEL_READ_CONCURRENCY = 4
+        let cursor = 0
+        await Promise.all(
+          Array.from({ length: Math.min(PARALLEL_READ_CONCURRENCY, parallelIndices.length) }, async () => {
+            while (cursor < parallelIndices.length) {
+              const targetIdx = parallelIndices[cursor++]
+              resultsByIndex[targetIdx] = await executeSinglePrepared(preparedCalls[targetIdx])
+            }
+          })
+        )
+      }
+
+      for (let idx = 0; idx < preparedCalls.length; idx++) {
+        const entry = preparedCalls[idx]
+        if (entry.dedupMessage) {
+          workingMessages.push({
+            role: 'tool',
+            tool_call_id: entry.tc.id,
+            content: entry.dedupMessage
+          })
+          continue
+        }
+        const outcome = resultsByIndex[idx] ?? (await executeSinglePrepared(entry))
+        const { exec, durationMs } = outcome
 
         if (exec.ok) {
           stepHadFreshSuccess = true
@@ -811,26 +937,26 @@ export async function runCopilotAgentTurn(opts: {
 
         const outputPreview = buildToolOutputPreview(exec.output)
         const doneTrace: AiToolTrace = {
-          id: traceId,
-          name: tc.function.name,
+          id: entry.traceId,
+          name: entry.tc.function.name,
           label: exec.label,
           status: exec.ok ? 'done' : 'error',
           step: step + 1,
-          group,
-          ...(target ? { target } : {}),
+          group: entry.group,
+          ...(entry.target ? { target: entry.target } : {}),
           ...(outputPreview ? { outputPreview } : {}),
-          durationMs: Math.max(0, Date.now() - toolStartAt)
+          durationMs
         }
         toolTraces.push(doneTrace)
         opts.onToolTrace?.(doneTrace)
 
         console.log(
-          `[copilot] tool=${cleanLogValue(tc.function.name)} ok=${exec.ok} label="${cleanLogValue(exec.label)}"`
+          `[copilot] tool=${cleanLogValue(entry.tc.function.name)} ok=${exec.ok} dur=${durationMs}ms label="${cleanLogValue(exec.label)}"`
         )
 
         workingMessages.push({
           role: 'tool',
-          tool_call_id: tc.id,
+          tool_call_id: entry.tc.id,
           content: exec.output
         })
       }

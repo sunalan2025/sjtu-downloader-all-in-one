@@ -54,6 +54,11 @@ export function registerTaskMeta(taskId: string, meta: { fileName?: string; cour
   }
 }
 
+/** O(1) 查询单个任务的最新进度快照（避免热路径全量拷贝 Array） */
+export function getTaskSnapshot(taskId: string): DownloadProgress | undefined {
+  return taskSnapshotRegistry.get(taskId)
+}
+
 /** 获取主进程所有已知的最新下载进度快照（按入队顺序） */
 export function getDownloadSnapshot(): DownloadProgress[] {
   return Array.from(taskSnapshotRegistry.values())

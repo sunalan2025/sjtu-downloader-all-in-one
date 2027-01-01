@@ -4,7 +4,7 @@ import { ItemCheckbox, formatBytes } from '../components/DownloadUI'
 import { FloatingDock } from '../components/FloatingDock'
 import { formatDate, getParentDirDisplay, inferTransferCapabilities, sanitizeLocalDestRootPreference, simplifyCourseName, type TransferKind } from '../../../shared/utils'
 import { aggregateTaskState } from '../download/progress'
-import type { TransferSpeed } from '@shared/types'
+import type { CanvasCourse, DownloadHistoryItem, DownloadProgress, TransferSpeed } from '@shared/types'
 import { useLibrarySnapshot } from '../features/resource-library/useLibrarySnapshot'
 import { RecoverableTransfers } from '../features/transfers/RecoverableTransfers'
 import { IconCheckCircle, IconClipboard, IconInbox } from '../components/Icons'
@@ -12,6 +12,11 @@ import { useToast } from '../hooks/useToast'
 import { Toast } from '../components/Toast'
 
 type KindFilter = 'all' | 'download' | 'upload' | 'worker'
+
+const EMPTY_HISTORY: DownloadHistoryItem[] = []
+const EMPTY_PROGRESS: Record<string, DownloadProgress> = {}
+const EMPTY_CLOUD_LINKS: Record<string, string> = {}
+const EMPTY_COURSES: CanvasCourse[] = []
 
 function matchesTransferSearch(
   info: {
@@ -86,23 +91,23 @@ function resolveDestinationBadge(opts: {
 export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'history'; isActive?: boolean }) {
   const isActiveView = props?.isActive !== false
   const saved = useLibrarySnapshot('transfers')
-  const storeHistory = useAppStore(s => s.downloadHistory)
+  const storeHistory = useAppStore(s => (isActiveView ? s.downloadHistory : EMPTY_HISTORY))
   const removeHistoryItem = useAppStore(s => s.removeDownloadHistoryItem)
   const removeProgressItem = useAppStore(s => s.removeProgressItem)
   const clearHistory = useAppStore(s => s.clearDownloadHistory)
   const storeLocalDestRoot = useAppStore(s => s.localDestRoot)
-  const storeProgress = useAppStore(s => s.progress)
-  const storeCloudLinkedIds = useAppStore(s => s.cloudLinkedIds)
-  const storeCanvasCourses = useAppStore(s => s.canvasCourses)
-  const storeGlobalSearchQuery = useAppStore(s => s.globalSearchQuery)
+  const storeProgress = useAppStore(s => (isActiveView ? s.progress : EMPTY_PROGRESS))
+  const storeCloudLinkedIds = useAppStore(s => (isActiveView ? s.cloudLinkedIds : EMPTY_CLOUD_LINKS))
+  const storeCanvasCourses = useAppStore(s => (isActiveView ? s.canvasCourses : EMPTY_COURSES))
+  const storeGlobalSearchQuery = useAppStore(s => (isActiveView ? s.globalSearchQuery : ''))
 
   // 兼容服务端渲染(SSR / Vitest renderToStaticMarkup) 直接读取 Zustand 最新状态
-  const snapshot = typeof useAppStore.getState === 'function' ? useAppStore.getState() : null
-  const history = snapshot?.downloadHistory ?? storeHistory
+  const snapshot = isActiveView && typeof useAppStore.getState === 'function' ? useAppStore.getState() : null
+  const history = isActiveView ? (snapshot?.downloadHistory ?? storeHistory) : EMPTY_HISTORY
   const localDestRoot = snapshot?.localDestRoot ?? storeLocalDestRoot
-  const progress = snapshot?.progress ?? storeProgress
-  const cloudLinkedIds = snapshot?.cloudLinkedIds ?? storeCloudLinkedIds
-  const canvasCourses = snapshot?.canvasCourses ?? storeCanvasCourses
+  const progress = isActiveView ? (snapshot?.progress ?? storeProgress) : EMPTY_PROGRESS
+  const cloudLinkedIds = isActiveView ? (snapshot?.cloudLinkedIds ?? storeCloudLinkedIds) : EMPTY_CLOUD_LINKS
+  const canvasCourses = isActiveView ? (snapshot?.canvasCourses ?? storeCanvasCourses) : EMPTY_COURSES
   const searchQuery = isActiveView ? (snapshot?.globalSearchQuery ?? storeGlobalSearchQuery ?? '').trim().toLowerCase() : ''
 
   const syncedTaskIdsRef = useRef<Set<string>>(new Set())
@@ -274,12 +279,12 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTasks, kindFilter, searchQuery, courseNameById])
 
-  // 自动清理已离队或不再匹配筛选的选中 ID，保证计数精准
+  // 自动清理已离队或不再匹配筛选的选中 ID，保证计数精准（使用 Set 保持 O(1) 查询）
   const activeTaskIdSet = useMemo(() => new Set(filteredActiveEntries.map(t => t.taskId)), [filteredActiveEntries])
-  const selectedActiveIds = useMemo(() => {
-    const out: string[] = []
+  const selectedActiveIdSet = useMemo(() => {
+    const out = new Set<string>()
     for (const id of selectedIds) {
-      if (activeTaskIdSet.has(id)) out.push(id)
+      if (activeTaskIdSet.has(id)) out.add(id)
     }
     return out
   }, [selectedIds, activeTaskIdSet])
@@ -314,10 +319,11 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
 
   // 当「传输异常」清空时自动切回活跃或历史 Tab，避免停留在已消失的空视图
   useEffect(() => {
+    if (!isActiveView) return
     if (activeTab === 'failed' && failedTasks.length === 0) {
       setActiveTab(activeTasks.length > 0 ? 'active' : 'history')
     }
-  }, [activeTab, failedTasks.length, activeTasks.length])
+  }, [isActiveView, activeTab, failedTasks.length, activeTasks.length])
 
   const recoverable = saved.data.recoverableTasks.filter(task => !progress[task.spec.taskId] || task.recovered)
   const activePages = Math.max(1, Math.ceil(filteredActiveEntries.length / 50))
@@ -359,12 +365,17 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
     )
   }, [history, searchQuery])
   const [historyPage, setHistoryPage] = useState(0)
+  useEffect(() => {
+    setActivePage(0)
+    setHistoryPage(0)
+  }, [searchQuery])
   const historyPages = Math.max(1, Math.ceil(filteredHistory.length / 50))
   const currentHistoryPage = Math.min(historyPage, historyPages - 1)
 
   // 兜底补齐：若当前会话内存中已有完成/跳过任务，但 downloadHistory 中未记录（如旧版本遗留未落盘）
   // 自动将其合入 downloadHistory，保证看板与顶栏计数完全一致；已同步过的任务直接 O(1) 跳过
   useEffect(() => {
+    if (!isActiveView) return
     const finished = bucketedTasks.finishedEntries
     if (finished.length === 0) return
 
@@ -390,7 +401,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
       })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bucketedTasks.finishedEntries, courseNameById])
+  }, [isActiveView, bucketedTasks.finishedEntries, courseNameById])
 
   const safeLocalDestRoot =
     typeof sanitizeLocalDestRootPreference === 'function' ? sanitizeLocalDestRootPreference(localDestRoot) : localDestRoot
@@ -421,8 +432,29 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
   const handleCopyServerPath = (path: string) => {
     if (!path) return
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(path)
-      showToast('已复制路径', 'success', 2000)
+      void navigator.clipboard.writeText(path).then(
+        () => showToast('已复制路径', 'success', 2000),
+        () => showToast('复制失败，请手动复制路径', 'error', 3000)
+      )
+    } else {
+      showToast('复制失败，请手动复制路径', 'error', 3000)
+    }
+  }
+
+  const runControlAction = async (
+    action: () => Promise<{ ok: boolean; error?: string } | void>,
+    fallbackError: string
+  ): Promise<boolean> => {
+    try {
+      const res = await action()
+      if (res && typeof res === 'object' && 'ok' in res && !res.ok) {
+        showToast(res.error || fallbackError, 'error', 4000)
+        return false
+      }
+      return true
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : fallbackError, 'error', 4000)
+      return false
     }
   }
 
@@ -435,7 +467,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
     })
   }
 
-  const visibleSelectedCount = visibleActiveTasks.filter(t => selectedActiveIds.includes(t.taskId)).length
+  const visibleSelectedCount = visibleActiveTasks.filter(t => selectedActiveIdSet.has(t.taskId)).length
   const allVisibleSelected = visibleActiveTasks.length > 0 && visibleSelectedCount === visibleActiveTasks.length
 
   const toggleSelectVisiblePage = () => {
@@ -452,56 +484,77 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
 
   const handleCancelAllActive = async () => {
     if (filteredActiveEntries.length === 0) return
-    if (kindFilter === 'all') {
-      await window.api.download.cancelAll().catch(() => undefined)
+    if (kindFilter === 'all' && !searchQuery) {
+      const ok = await runControlAction(() => window.api.download.cancelAll(), '取消任务失败，请重试')
+      if (!ok) return
       useAppStore.getState().markBatchPendingCancelled()
       setSelectedIds(new Set())
       showToast(`已取消全部 ${activeTasks.length} 项传输任务`, 'info', 3000)
       return
     }
     const targetIds = filteredActiveEntries.map(t => t.taskId)
-    await Promise.all(targetIds.map(id => window.api.download.cancel(id).catch(() => undefined)))
+    const results = await Promise.all(targetIds.map(id => runControlAction(() => window.api.download.cancel(id), '取消部分任务失败')))
+    const okCount = results.filter(Boolean).length
     setSelectedIds(new Set())
-    showToast(`已取消 ${targetIds.length} 项任务`, 'info', 3000)
+    if (okCount > 0) {
+      showToast(`已取消 ${okCount} 项任务`, 'info', 3000)
+    }
   }
 
   const handleCancelSelected = async () => {
-    if (selectedActiveIds.length === 0) return
-    const ids = [...selectedActiveIds]
-    await Promise.all(ids.map(id => window.api.download.cancel(id).catch(() => undefined)))
+    if (selectedActiveIdSet.size === 0) return
+    const ids = [...selectedActiveIdSet]
+    const results = await Promise.all(ids.map(id => runControlAction(() => window.api.download.cancel(id), '取消任务失败')))
+    const okCount = results.filter(Boolean).length
     setSelectedIds(new Set())
-    showToast(`已取消所选 ${ids.length} 项任务`, 'info', 3000)
+    if (okCount > 0) {
+      showToast(`已取消所选 ${okCount} 项任务`, 'info', 3000)
+    }
   }
 
   const handlePauseSelected = async () => {
     const pausable = filteredActiveEntries
-      .filter(t => selectedActiveIds.includes(t.taskId) && t.capabilities.canPause && t.aggregate.state !== 'paused')
+      .filter(t => selectedActiveIdSet.has(t.taskId) && t.capabilities.canPause && t.aggregate.state !== 'paused')
       .map(t => t.taskId)
     if (pausable.length === 0) return
-    await Promise.all(pausable.map(id => window.api.download.pause(id).catch(() => undefined)))
-    showToast(`已暂停 ${pausable.length} 项任务`, 'info', 2500)
+    const results = await Promise.all(pausable.map(id => runControlAction(() => window.api.download.pause(id), '暂停任务失败')))
+    const okCount = results.filter(Boolean).length
+    if (okCount > 0) {
+      showToast(`已暂停 ${okCount} 项任务`, 'info', 2500)
+    }
   }
 
   const handleResumeSelected = async () => {
     const paused = filteredActiveEntries
-      .filter(t => selectedActiveIds.includes(t.taskId) && t.capabilities.canPause && t.aggregate.state === 'paused')
+      .filter(t => selectedActiveIdSet.has(t.taskId) && t.capabilities.canPause && t.aggregate.state === 'paused')
       .map(t => t.taskId)
     if (paused.length === 0) return
-    await Promise.all(paused.map(id => window.api.download.resume(id).catch(() => undefined)))
-    showToast(`已继续 ${paused.length} 项任务`, 'info', 2500)
-  }
-
-  const handleRetryAllFailed = () => {
-    for (const task of failedTasks) {
-      void window.api.download.resume(task.taskId)
+    const results = await Promise.all(paused.map(id => runControlAction(() => window.api.download.resume(id), '继续任务失败')))
+    const okCount = results.filter(Boolean).length
+    if (okCount > 0) {
+      showToast(`已继续 ${okCount} 项任务`, 'info', 2500)
     }
   }
 
-  const handleCancelAllFailed = () => {
-    for (const task of failedTasks) {
-      void window.api.download.cancel(task.taskId).catch(() => undefined)
-      removeProgressItem(task.taskId)
-    }
+  const handleRetryAllFailed = async () => {
+    await Promise.all(
+      failedTasks.map(task => runControlAction(() => window.api.download.resume(task.taskId), '重试任务失败'))
+    )
+  }
+
+  const handleCancelAllFailed = async () => {
+    const targets = [...failedTasks]
+    await Promise.all(
+      targets.map(async task => {
+        const ok = await runControlAction(() => window.api.download.cancel(task.taskId), '移除失败，请重试')
+        if (ok) removeProgressItem(task.taskId)
+      })
+    )
+  }
+
+  const handleRemoveFailedTask = async (taskId: string) => {
+    const ok = await runControlAction(() => window.api.download.cancel(taskId), '移除失败，请重试')
+    if (ok) removeProgressItem(taskId)
   }
 
   const formatProgressCount = (task: { taskId: string; fileName: string; aggregate: { received: number; total: number } }) => {
@@ -515,9 +568,6 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
     }
     if (task.taskId.includes('_transcript_')) {
       return total > 0 ? `${received}/${total} 讲 (${pct}%)` : '导出中'
-    }
-    if (total > 0 && total <= 500 && !task.fileName?.match(/\.(mp4|m4a|zip|rar|7z|tar|gz|iso|dmg|exe|mkv|mov|flv|avi)$/i)) {
-      return `${received}/${total} 项 (${pct}%)`
     }
     if (total <= 0) {
       return received > 0 ? formatBytes(received) : '准备中'
@@ -553,19 +603,19 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
   const pausableActiveExists = activeTasks.some(task => task.capabilities.canPause && task.aggregate.state !== 'paused')
   const resumablePausedExists = activeTasks.some(task => task.capabilities.canPause && task.aggregate.state === 'paused')
   const selectedPausableCount = filteredActiveEntries.filter(
-    t => selectedActiveIds.includes(t.taskId) && t.capabilities.canPause && t.aggregate.state !== 'paused'
+    t => selectedActiveIdSet.has(t.taskId) && t.capabilities.canPause && t.aggregate.state !== 'paused'
   ).length
   const selectedPausedCount = filteredActiveEntries.filter(
-    t => selectedActiveIds.includes(t.taskId) && t.capabilities.canPause && t.aggregate.state === 'paused'
+    t => selectedActiveIdSet.has(t.taskId) && t.capabilities.canPause && t.aggregate.state === 'paused'
   ).length
 
   return (
     <div className="ui-page">
-      {/* 顶部实时速率与操作看板（固定高度防位移） */}
-      <div className="ui-toolbar justify-between">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+      {/* 顶部实时速率与操作看板（固定单行高度防位移） */}
+      <div className="ui-toolbar justify-between h-[52px] !flex-nowrap overflow-x-auto">
+        <div className="flex min-w-0 shrink-0 flex-nowrap items-center gap-2.5 whitespace-nowrap">
           {/* 切换 Tab */}
-          <div className="flex items-center gap-1 rounded-xl bg-surface-3 p-1 shadow-2xs">
+          <div className="flex shrink-0 items-center gap-1 rounded-xl bg-surface-3 p-1 shadow-2xs">
             <button
               type="button"
               onClick={() => setActiveTab('active')}
@@ -609,14 +659,14 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
         </div>
 
         {/* 顶部右侧操作栏 */}
-        <div className="ui-actions">
+        <div className="ui-actions shrink-0 !flex-nowrap whitespace-nowrap">
           {activeTab === 'active' && (
             <>
               <button
                 type="button"
                 disabled={!pausableActiveExists}
                 title="暂停所有支持断点暂停的下载与转存任务"
-                onClick={() => void window.api.download.pauseAll()}
+                onClick={() => void runControlAction(() => window.api.download.pauseAll(), '暂停任务失败，请重试')}
                 className="ui-button border border-bd bg-surface-1 font-medium text-text-2 transition-all hover:bg-surface-3 hover:text-text-1 shadow-2xs cursor-pointer active:scale-[0.98]"
               >
                 全部暂停
@@ -624,7 +674,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
               <button
                 type="button"
                 disabled={!resumablePausedExists}
-                onClick={() => void window.api.download.resumeAll()}
+                onClick={() => void runControlAction(() => window.api.download.resumeAll(), '继续任务失败，请重试')}
                 className="ui-button bg-accent font-medium text-white shadow-2xs transition-all hover:bg-accent-light cursor-pointer active:scale-[0.98]"
               >
                 全部继续
@@ -644,7 +694,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
             <>
               <button
                 type="button"
-                onClick={handleCancelAllFailed}
+                onClick={() => void handleCancelAllFailed()}
                 className="ui-button border border-bd bg-surface-1 font-medium text-text-2 transition-all hover:bg-surface-3 hover:text-text-1 shadow-2xs cursor-pointer active:scale-[0.98]"
               >
                 全部移除
@@ -652,7 +702,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
               <button
                 type="button"
                 disabled={failedTasks.length === 0}
-                onClick={handleRetryAllFailed}
+                onClick={() => void handleRetryAllFailed()}
                 className="ui-button bg-accent font-medium text-white shadow-2xs transition-all hover:bg-accent-light cursor-pointer active:scale-[0.98]"
               >
                 全部重试
@@ -682,7 +732,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
       </div>
 
       {/* 主体任务列表区 */}
-      <div className={`ui-content ${selectedActiveIds.length > 0 && activeTab === 'active' ? 'pb-24' : ''}`}>
+      <div className={`ui-content ${selectedActiveIdSet.size > 0 && activeTab === 'active' ? 'pb-24' : ''}`}>
         {(saved.error || saved.data.storageError) && (
           <p className="mb-4 text-sm text-danger" role="alert">
             {saved.error || saved.data.storageError}
@@ -759,7 +809,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
               const agg = task.aggregate
               const pct = agg.total > 0 ? Math.min(100, Math.round((agg.received / agg.total) * 100)) : 0
               const isUploadingPhase = agg.phase === 'uploading' || task.manualUpload || task.capabilities.kind === 'cloud-stream'
-              const isChecked = selectedActiveIds.includes(task.taskId)
+              const isChecked = selectedActiveIdSet.has(task.taskId)
               const shortCourse = simplifyCourseName(task.courseName, task.fileName)
               const destBadge = resolveDestinationBadge({
                 storageMode: task.storageMode,
@@ -849,7 +899,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
                       agg.state === 'paused' ? (
                         <button
                           type="button"
-                          onClick={() => void window.api.download.resume(task.taskId)}
+                          onClick={() => void runControlAction(() => window.api.download.resume(task.taskId), '继续任务失败，请重试')}
                           className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-white shadow-2xs hover:bg-accent-light transition-all cursor-pointer active:scale-[0.98]"
                         >
                           继续
@@ -857,7 +907,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
                       ) : (
                         <button
                           type="button"
-                          onClick={() => void window.api.download.pause(task.taskId)}
+                          onClick={() => void runControlAction(() => window.api.download.pause(task.taskId), '暂停任务失败，请重试')}
                           className="rounded-lg border border-bd bg-surface-1 px-2.5 py-1 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs active:scale-[0.98]"
                         >
                           暂停
@@ -868,7 +918,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
                     )}
                     <button
                       type="button"
-                      onClick={() => void window.api.download.cancel(task.taskId)}
+                      onClick={() => void runControlAction(() => window.api.download.cancel(task.taskId), '取消任务失败，请重试')}
                       className="rounded-lg border border-rose/30 bg-rose/10 px-2.5 py-1 text-xs font-medium text-rose hover:bg-rose/20 transition-all cursor-pointer shadow-2xs active:scale-[0.98]"
                     >
                       取消
@@ -960,17 +1010,14 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => void window.api.download.resume(task.taskId)}
+                        onClick={() => void runControlAction(() => window.api.download.resume(task.taskId), '重试任务失败，请重试')}
                         className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-white shadow-2xs hover:bg-accent-light transition-all cursor-pointer active:scale-[0.98]"
                       >
                         重试
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          void window.api.download.cancel(task.taskId).catch(() => {})
-                          removeProgressItem(task.taskId)
-                        }}
+                        onClick={() => void handleRemoveFailedTask(task.taskId)}
                         className="rounded-lg border border-bd bg-surface-1 px-2.5 py-1 text-xs font-medium text-text-2 hover:bg-surface-3 hover:text-text-1 transition-all cursor-pointer shadow-2xs active:scale-[0.98]"
                       >
                         移除
@@ -1113,14 +1160,14 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
 
       {/* 底部悬浮批量操作条（脱离文档流，绝不顶动列表） */}
       <FloatingDock
-        open={activeTab === 'active' && selectedActiveIds.length > 0}
+        open={activeTab === 'active' && selectedActiveIdSet.size > 0}
         role="toolbar"
         ariaLabel="传输任务批量操作"
         testId="transfer-selection-bar"
       >
         <div className="flex flex-nowrap items-center gap-2 rounded-2xl border border-bd bg-surface-1/95 px-3.5 py-2 shadow-2xl backdrop-blur-xl whitespace-nowrap">
           <span className="text-xs font-semibold text-text-1 tabular-nums">
-            已选 {selectedActiveIds.length} 项
+            已选 {selectedActiveIdSet.size} 项
           </span>
           <button
             type="button"
@@ -1153,7 +1200,7 @@ export function TransferCenter(props?: { initialTab?: 'active' | 'failed' | 'his
             onClick={() => void handleCancelSelected()}
             className="rounded-xl bg-rose px-3 py-1.5 text-xs font-semibold text-white hover:brightness-110 transition-all cursor-pointer"
           >
-            取消所选 ({selectedActiveIds.length})
+            取消所选 ({selectedActiveIdSet.size})
           </button>
         </div>
       </FloatingDock>

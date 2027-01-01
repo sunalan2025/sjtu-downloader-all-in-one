@@ -249,6 +249,7 @@ export function FloatingCommandIsland({
         e.preventDefault()
         handleStartDownload()
       } else if (e.key === 'Escape') {
+        if (ctaMenuOpen) return
         if (onClearSelection) {
           e.preventDefault()
           onClearSelection()
@@ -258,7 +259,7 @@ export function FloatingCommandIsland({
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [handleStartDownload, onClearSelection, selectedSummary.totalItems, batchActive, storeDownloading, activeTab])
+  }, [handleStartDownload, onClearSelection, selectedSummary.totalItems, batchActive, storeDownloading, activeTab, ctaMenuOpen])
 
   // 当没有选中任何项目时平滑隐藏（带 180ms 退场过渡，期间冻结最后展示文案避免闪变）。
   // [Bug Fix] 下载进行中不隐藏：岛的进度环是批量进度的实时展示位，

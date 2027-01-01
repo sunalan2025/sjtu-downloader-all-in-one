@@ -7,12 +7,27 @@ export interface FileInfo {
   modified?: string
   type?: string
 }
+export function getFileExtension(name: string, explicitType?: string): string {
+  const normalizedType = typeof explicitType === 'string' ? explicitType.trim().replace(/^\./, '').toLowerCase() : ''
+  if (normalizedType) return normalizedType
+  const dot = name.lastIndexOf('.')
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : ''
+}
+export function isVideoFile(file: Pick<FileInfo, 'name' | 'type'>): boolean {
+  return /^(mp4|mkv|mov|webm|flv|ts|video)$/.test(getFileExtension(file.name, file.type))
+}
+export function isAudioFile(file: Pick<FileInfo, 'name' | 'type'>): boolean {
+  return /^(mp3|m4a|wav|flac|ogg|aac|audio)$/.test(getFileExtension(file.name, file.type))
+}
+export function isImageFile(file: Pick<FileInfo, 'name' | 'type'>): boolean {
+  return /^(png|jpg|jpeg|gif|webp|bmp|avif|svg)$/.test(getFileExtension(file.name, file.type))
+}
 export function fileKind(file: Pick<FileInfo, 'name' | 'directory' | 'type'>): Exclude<FileKind, 'all'> {
   if (file.directory) return 'folder'
-  const ext = (file.type || file.name.split('.').pop() || '').toLowerCase()
-  if (/^(mp4|mkv|mov|webm|flv|ts|video)$/.test(ext)) return 'video'
-  if (/^(mp3|m4a|wav|flac|ogg|audio)$/.test(ext)) return 'audio'
-  if (/^(png|jpg|jpeg|gif|webp|bmp|avif|svg)$/.test(ext)) return 'image'
+  const ext = getFileExtension(file.name, file.type)
+  if (isVideoFile(file)) return 'video'
+  if (isAudioFile(file)) return 'audio'
+  if (isImageFile(file)) return 'image'
   if (/^(pdf|docx?|xlsx?|pptx?|txt|md|csv|html?|rtf)$/.test(ext)) return 'document'
   if (/^(zip|rar|7z|tar|gz)$/.test(ext)) return 'archive'
   return 'other'

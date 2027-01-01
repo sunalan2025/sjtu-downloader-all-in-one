@@ -112,9 +112,19 @@ export function buildVEvent(
   const endFormatted = isValidIcsDateValue(event.endTime) ? formatIcsDateTime(event.endTime) : startFormatted
 
   if (event.allDay) {
-    // 全天事件使用 VALUE=DATE:YYYYMMDD
+    // RFC 5545 规定全天事件的 DTEND;VALUE=DATE 为排他结束日期，起止同日需 +1 天
     const startDateOnly = startFormatted.slice(0, 8)
-    const endDateOnly = endFormatted.slice(0, 8)
+    let endDateOnly = endFormatted.slice(0, 8)
+    if (endDateOnly <= startDateOnly) {
+      const y = parseInt(startDateOnly.slice(0, 4), 10)
+      const m = parseInt(startDateOnly.slice(4, 6), 10) - 1
+      const d = parseInt(startDateOnly.slice(6, 8), 10)
+      const nextDay = new Date(y, m, d + 1)
+      endDateOnly =
+        formatDigits(nextDay.getFullYear(), 4) +
+        formatDigits(nextDay.getMonth() + 1, 2) +
+        formatDigits(nextDay.getDate(), 2)
+    }
     lines.push(`DTSTART;VALUE=DATE:${startDateOnly}`)
     lines.push(`DTEND;VALUE=DATE:${endDateOnly}`)
   } else {

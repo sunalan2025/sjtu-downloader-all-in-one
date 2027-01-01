@@ -8,6 +8,7 @@
  */
 import type Electron from 'electron'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type {
@@ -364,11 +365,15 @@ export async function exportCanvasSummaryDocx(
     if (!resp.ok) {
       return { ok: false, error: `导出官方概要失败: HTTP ${resp.status}` }
     }
+    const ct = (typeof resp.headers?.get === 'function' ? resp.headers.get('content-type') || '' : '').toLowerCase()
+    if (ct.includes('text/html') || ct.includes('application/json')) {
+      return { ok: false, error: '当前讲次暂未生成官方概要文档（服务端返回非文档内容）' }
+    }
     const buf = Buffer.from(await resp.arrayBuffer())
     if (buf.length === 0) {
       return { ok: false, error: '当前讲次暂未生成官方概要文档' }
     }
-    writeFileSync(destPath, buf)
+    await writeFile(destPath, buf)
     return { ok: true, path: destPath }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }

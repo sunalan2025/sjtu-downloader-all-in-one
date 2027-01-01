@@ -1,10 +1,12 @@
 import { useState } from 'react'
 import type { BackupTask } from '@shared/backup'
 import { formatBytes, simplifyCourseName } from '@shared/utils'
+import { Toast } from '../../components/Toast'
+import { useToast } from '../../hooks/useToast'
 
 export function RecoverableTransfers({ tasks, onChanged }: { tasks: BackupTask[]; onChanged: () => Promise<void> }) {
   const [working, setWorking] = useState(false)
-  const [message, setMessage] = useState('')
+  const { toast, showToast, hideToast } = useToast(3500)
   const [page, setPage] = useState(0)
   const pages = Math.max(1, Math.ceil(tasks.length / 50))
   const current = Math.min(page, pages - 1)
@@ -12,10 +14,14 @@ export function RecoverableTransfers({ tasks, onChanged }: { tasks: BackupTask[]
     setWorking(true)
     try {
       const result = await (cancel ? window.api.backup.cancelRecovery(ids) : window.api.backup.recover(ids))
-      setMessage(result.ok ? `已${cancel ? '取消' : '恢复'} ${result.count ?? ids.length} 项任务` : result.error || '操作失败')
+      if (result.ok) {
+        showToast(`已${cancel ? '取消' : '恢复'} ${result.count ?? ids.length} 项任务`, 'success')
+      } else {
+        showToast(result.error || '操作失败', 'error')
+      }
       await onChanged()
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : '恢复失败')
+      showToast(error instanceof Error ? error.message : '恢复失败', 'error')
     } finally {
       setWorking(false)
     }
@@ -52,11 +58,7 @@ export function RecoverableTransfers({ tasks, onChanged }: { tasks: BackupTask[]
           </button>
         </div>
       </div>
-      {message && (
-        <p role="status" className="text-xs text-text-2 px-1">
-          {message}
-        </p>
-      )}
+      <Toast toast={toast} onClose={hideToast} />
       <div className="space-y-2">
         {tasks.slice(current * 50, current * 50 + 50).map(task => {
           const shortCourse = simplifyCourseName(task.spec.backupCourse?.name || task.spec.courseName, task.spec.fileName)

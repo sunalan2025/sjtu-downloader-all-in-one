@@ -1,10 +1,12 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { DropdownSelect, TriCheckbox } from '../../../components/widgets'
 import { usePresenceTransition } from '../../../components/FloatingDock'
 import type { JournalExportOptions } from '@shared/types'
+import { getTodayLocalDateKey } from '../calendar-utils'
 
 interface ScheduleExportModalProps {
   isOpen: boolean
+  mode?: 'ics' | 'journal'
   onClose: () => void
   includeCourses: boolean
   setIncludeCourses: (v: boolean) => void
@@ -40,6 +42,7 @@ interface ScheduleExportModalProps {
 
 export function ScheduleExportModal({
   isOpen,
+  mode = 'ics',
   onClose,
   includeCourses,
   setIncludeCourses,
@@ -73,20 +76,34 @@ export function ScheduleExportModal({
   onSyncPlannerCloud
 }: ScheduleExportModalProps) {
   const { rendered, visible } = usePresenceTransition(isOpen, 240)
-  const [modalMode, setModalMode] = useState<'ics' | 'journal'>('ics')
+  const modalMode: 'ics' | 'journal' = mode
+  const [exportedMode, setExportedMode] = useState<'ics' | 'journal' | null>(null)
   const [journalScope, setJournalScope] = useState<'month' | 'all' | 'day'>('month')
   const [journalFormat, setJournalFormat] = useState<'md' | 'zip'>('zip')
   const [includeJournalContext, setIncludeJournalContext] = useState(true)
   const [journalBusy, setJournalBusy] = useState(false)
   const [cloudSyncing, setCloudSyncing] = useState(false)
 
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
+
   if (!rendered) return null
 
-  const effectiveDateKey = activeDateKey || new Date().toISOString().slice(0, 10)
+  const effectiveDateKey = activeDateKey || getTodayLocalDateKey()
   const effectiveYearMonth = effectiveDateKey.slice(0, 7)
 
   const handleJournalExportClick = async () => {
     if (!onExportJournals || journalBusy) return
+    setExportedMode('journal')
     setJournalBusy(true)
     try {
       await onExportJournals({
@@ -127,40 +144,15 @@ export function ScheduleExportModal({
       >
         <div className="flex items-center justify-between border-b border-bd pb-3">
           <h3 className="text-base font-bold text-text-1">
-            {modalMode === 'ics' ? '🗓️ 导出日历与手账' : '📓 导出学习手账与云盘同步'}
+            {modalMode === 'ics' ? '导出标准日历 (.ics)' : `导出学习手账与云盘同步 (${journalCount})`}
           </h3>
           <button
             type="button"
             onClick={onClose}
+            aria-label="关闭导出弹窗"
             className="rounded-lg p-1 text-text-3 hover:text-text-1 cursor-pointer"
           >
             ✕
-          </button>
-        </div>
-
-        {/* 单一模式切换条（同框不分裂出口） */}
-        <div role="tablist" className="grid grid-cols-2 rounded-xl bg-surface-3 p-1 text-xs font-medium">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={modalMode === 'ics'}
-            onClick={() => setModalMode('ics')}
-            className={`rounded-lg py-1.5 transition-all cursor-pointer ${
-              modalMode === 'ics' ? 'bg-surface-1 text-text-1 shadow-2xs font-semibold' : 'text-text-3 hover:text-text-1'
-            }`}
-          >
-            标准日历 (.ics)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={modalMode === 'journal'}
-            onClick={() => setModalMode('journal')}
-            className={`rounded-lg py-1.5 transition-all cursor-pointer ${
-              modalMode === 'journal' ? 'bg-surface-1 text-text-1 shadow-2xs font-semibold' : 'text-text-3 hover:text-text-1'
-            }`}
-          >
-            学习手账 & 云盘 ({journalCount})
           </button>
         </div>
 
@@ -337,7 +329,7 @@ export function ScheduleExportModal({
           </div>
         )}
 
-        {exportedPath && (
+        {exportedPath && (!exportedMode || exportedMode === modalMode) && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-400">
             <div className="font-semibold">✓ 已成功导出 {exportCount} 条记录！</div>
             <div className="mt-1 font-mono text-3xs truncate">{exportedPath}</div>
@@ -356,7 +348,10 @@ export function ScheduleExportModal({
             <button
               type="button"
               disabled={exporting}
-              onClick={onExport}
+              onClick={() => {
+                setExportedMode('ics')
+                onExport()
+              }}
               className="rounded-xl bg-accent px-5 py-2 text-xs font-semibold text-white hover:bg-accent/90 disabled:opacity-50 cursor-pointer shadow-xs transition-all"
             >
               {exporting ? '正在生成…' : '立即导出 .ics'}

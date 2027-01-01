@@ -3,9 +3,11 @@ import { pickPreferredLiveModel } from '@shared/utils'
 import { useAppStore } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
 import { DropdownSelect, type DropdownOption } from '../../../components/widgets'
+import { Button, Dialog } from '../../../components/ui'
 import type {
   AiProviderPreset,
   AiUsageSummary,
+  McpAccessMode,
   QoderQuotaPool,
   QoderQuotaSnapshot,
   QoderServiceStatus
@@ -57,9 +59,13 @@ export function AiSection() {
 
   const [customKeyInput, setCustomKeyInput] = useState('')
   const [hasSavedCustomKey, setHasSavedCustomKey] = useState(false)
+  const [showClearCustomKeyModal, setShowClearCustomKeyModal] = useState(false)
+  const [savingCustomKey, setSavingCustomKey] = useState(false)
 
   const [testingAi, setTestingAi] = useState(false)
   const [togglingMcp, setTogglingMcp] = useState(false)
+  const [switchingMcpMode, setSwitchingMcpMode] = useState(false)
+  const [showMcpFullConfirmModal, setShowMcpFullConfirmModal] = useState(false)
   const [usageSummary, setUsageSummary] = useState<AiUsageSummary | null>(null)
   const [loadingUsage, setLoadingUsage] = useState(false)
   const [aiStatusMsg, setAiStatusMsg] = useState<{ ok: boolean; text: string } | null>(null)
@@ -91,20 +97,76 @@ export function AiSection() {
       setAiStatusMsg({
         ok: true,
         text: next.mcpEnabled
-          ? '已开放本机只读 MCP 工具接口（仅允许查询，禁止写入与删除）'
+          ? next.mcpMode === 'full'
+            ? '已开放本机工具接口 (MCP · 全功能模式)'
+            : '已开放本机工具接口 (MCP · 仅查询模式)'
           : '已关闭本机 MCP 工具接口'
+      })
+    } catch (err) {
+      setAiStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : '切换本机 MCP 接口失败，请重试'
       })
     } finally {
       setTogglingMcp(false)
     }
   }, [qoderStatus?.mcpEnabled, togglingMcp])
 
+  const applyMcpMode = useCallback(
+    async (mode: McpAccessMode) => {
+      if (!window.api?.ai?.qoderSetMcpMode || switchingMcpMode) return
+      setSwitchingMcpMode(true)
+      try {
+        const next = await window.api.ai.qoderSetMcpMode(mode)
+        setQoderStatus(next)
+        setAiStatusMsg({
+          ok: true,
+          text:
+            mode === 'full'
+              ? '已切换为全功能模式：本机持有密钥的客户端可直接发起下载、导出与管理操作'
+              : '已切换为仅查询模式：仅开放只读查询接口'
+        })
+      } catch (err) {
+        setAiStatusMsg({
+          ok: false,
+          text: err instanceof Error ? err.message : '切换 MCP 权限档位失败，请重试'
+        })
+      } finally {
+        setSwitchingMcpMode(false)
+      }
+    },
+    [switchingMcpMode]
+  )
+
+  const handleSelectMcpMode = useCallback(
+    (nextMode: McpAccessMode) => {
+      const currentMode: McpAccessMode = qoderStatus?.mcpMode === 'full' ? 'full' : 'readonly'
+      if (nextMode === currentMode || switchingMcpMode) return
+      if (nextMode === 'full') {
+        setShowMcpFullConfirmModal(true)
+        return
+      }
+      void applyMcpMode('readonly')
+    },
+    [qoderStatus?.mcpMode, switchingMcpMode, applyMcpMode]
+  )
+
   const flashCopied = useCallback((tag: string, text: string) => {
     if (!text) return
-    void navigator.clipboard?.writeText(text).catch(() => undefined)
-    setCopiedTag(tag)
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
-    copyTimerRef.current = setTimeout(() => setCopiedTag(null), 1600)
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setAiStatusMsg({ ok: false, text: '复制失败，请手动复制' })
+      return
+    }
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        setCopiedTag(tag)
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = setTimeout(() => setCopiedTag(null), 1600)
+      },
+      () => {
+        setAiStatusMsg({ ok: false, text: '复制失败，请手动复制' })
+      }
+    )
   }, [])
 
   useEffect(() => {
@@ -163,38 +225,58 @@ export function AiSection() {
 
   useEffect(() => {
     let mounted = true
-    window.api?.ai?.getKeyStatus?.(aiEndpointUrl)
-      .then(r => {
-        if (mounted) {
+    const runKeyStatus = (): void => {
+      window.api?.ai?.getKeyStatus?.(aiEndpointUrl)
+        .then(r => {
+          if (!mounted) return
           setHasSavedCustomKey(Boolean(r?.hasKey))
-          if (aiProviderPreset === 'custom' && r?.originMismatch) {
-            setAiStatusMsg({
-              ok: false,
-              text: '接口地址已切换，请重新输入并保存新地址对应的调用密钥'
-            })
+          if (aiProviderPreset === 'custom') {
+            if (r?.originMismatch) {
+              setAiStatusMsg({
+                ok: false,
+                text: '接口地址已切换，请重新输入并保存新地址对应的调用密钥'
+              })
+            } else {
+              setAiStatusMsg(prev =>
+                prev?.text === '接口地址已切换，请重新输入并保存新地址对应的调用密钥' ? null : prev
+              )
+            }
           }
-        }
-      })
-      .catch(() => undefined)
-    if (aiProviderPreset === 'qoder') {
-      void loadQoderState()
+        })
+        .catch(() => undefined)
     }
+    if (aiProviderPreset === 'qoder') {
+      runKeyStatus()
+      void loadQoderState()
+      return () => {
+        mounted = false
+      }
+    }
+    const debounceId = setTimeout(runKeyStatus, 300)
     return () => {
       mounted = false
+      clearTimeout(debounceId)
     }
   }, [aiProviderPreset, aiEndpointUrl, loadQoderState])
 
   useEffect(() => {
     if (aiProviderPreset !== 'qoder' || !qoderStatus?.authorizing) return
+    let mounted = true
     const timer = setInterval(() => {
-      void window.api?.ai?.qoderStatus?.().then(next => {
-        setQoderStatus(next)
-        if (!next.authorizing && next.enabled && next.authorized) {
-          void syncLiveModelsAndQuota()
-        }
-      })
+      void window.api?.ai?.qoderStatus?.()
+        .then(next => {
+          if (!mounted || !next) return
+          setQoderStatus(next)
+          if (!next.authorizing && next.enabled && next.authorized) {
+            void syncLiveModelsAndQuota()
+          }
+        })
+        .catch(() => undefined)
     }, 1500)
-    return () => clearInterval(timer)
+    return () => {
+      mounted = false
+      clearInterval(timer)
+    }
   }, [aiProviderPreset, qoderStatus?.authorizing, syncLiveModelsAndQuota])
 
   const handleAuthorizeQoder = async (): Promise<void> => {
@@ -218,6 +300,11 @@ export function AiSection() {
           text: res.error || (res.canceled ? '已取消授权' : '授权未完成，请重试')
         })
       }
+    } catch (err) {
+      setAiStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : '授权未完成，请重试'
+      })
     } finally {
       setAuthorizingQoder(false)
     }
@@ -241,6 +328,11 @@ export function AiSection() {
       } else {
         await handleAuthorizeQoder()
       }
+    } catch (err) {
+      setAiStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : '切换交大 AI 服务状态失败，请重试'
+      })
     } finally {
       setTogglingService(false)
     }
@@ -249,15 +341,19 @@ export function AiSection() {
   const handleLogoutQoder = async (): Promise<void> => {
     if (!window.api?.ai?.qoderLogout) return
     setAiStatusMsg(null)
-    const res = await window.api.ai.qoderLogout()
-    if (res.ok) {
-      setQoderQuota(null)
-      setQoderModels([])
-      const next = await window.api.ai.qoderStatus()
-      setQoderStatus(next)
-      setAiStatusMsg({ ok: true, text: '已退出交大 Qoder 授权并停止本地服务' })
-    } else {
-      setAiStatusMsg({ ok: false, text: res.error || '退出授权失败' })
+    try {
+      const res = await window.api.ai.qoderLogout()
+      if (res.ok) {
+        setQoderQuota(null)
+        setQoderModels([])
+        const next = await window.api.ai.qoderStatus()
+        setQoderStatus(next)
+        setAiStatusMsg({ ok: true, text: '已退出交大 Qoder 授权并停止本地服务' })
+      } else {
+        setAiStatusMsg({ ok: false, text: res.error || '退出授权失败' })
+      }
+    } catch (err) {
+      setAiStatusMsg({ ok: false, text: err instanceof Error ? err.message : '退出授权失败' })
     }
   }
 
@@ -273,10 +369,47 @@ export function AiSection() {
       } else {
         setAiStatusMsg({ ok: false, text: res.error || '重置密钥失败' })
       }
+    } catch (err) {
+      setAiStatusMsg({ ok: false, text: err instanceof Error ? err.message : '重置密钥失败' })
     } finally {
       setRotatingKey(false)
     }
   }
+
+  const submitCustomApiKey = useCallback(async (apiKey: string): Promise<boolean> => {
+    if (!window.api?.ai?.saveApiKey) return false
+    setSavingCustomKey(true)
+    try {
+      const r = await window.api.ai.saveApiKey({
+        apiKey,
+        endpointUrl: aiEndpointUrl
+      })
+      if (r.ok) {
+        const st = await window.api.ai.getKeyStatus(aiEndpointUrl)
+        setHasSavedCustomKey(st.hasKey)
+        setCustomKeyInput('')
+        setAiStatusMsg({ ok: true, text: st.hasKey ? '调用密钥已加密保存' : '已清除保存的密钥' })
+        return true
+      }
+      setAiStatusMsg({ ok: false, text: r.error || '保存失败' })
+      return false
+    } catch (err) {
+      setAiStatusMsg({ ok: false, text: err instanceof Error ? err.message : '保存失败' })
+      return false
+    } finally {
+      setSavingCustomKey(false)
+    }
+  }, [aiEndpointUrl])
+
+  const handleSaveCustomApiKey = useCallback(async (): Promise<void> => {
+    if (!window.api?.ai?.saveApiKey || savingCustomKey) return
+    if (!customKeyInput.trim()) {
+      if (!hasSavedCustomKey) return
+      setShowClearCustomKeyModal(true)
+      return
+    }
+    await submitCustomApiKey(customKeyInput)
+  }, [customKeyInput, hasSavedCustomKey, savingCustomKey, submitCustomApiKey])
 
   const handleTestConnection = async (): Promise<void> => {
     if (!window.api?.ai?.testConnection) return
@@ -297,6 +430,8 @@ export function AiSection() {
       if (r.ok && aiProviderPreset === 'qoder') {
         void syncLiveModelsAndQuota()
       }
+    } catch (err) {
+      setAiStatusMsg({ ok: false, text: err instanceof Error ? err.message : '连接失败' })
     } finally {
       setTestingAi(false)
     }
@@ -347,8 +482,11 @@ export function AiSection() {
   const activePools = quotaPools.filter(p => p.available)
   const totalRemaining = activePools.reduce((sum, p) => sum + p.remaining, 0)
   const totalCapacity = activePools.reduce((sum, p) => sum + Math.max(p.total, p.remaining), 0)
+  const cappedPools = activePools.filter(p => !p.uncapped && p.total > 0)
+  const cappedRemaining = cappedPools.reduce((sum, p) => sum + p.remaining, 0)
+  const cappedCapacity = cappedPools.reduce((sum, p) => sum + p.total, 0)
   const totalRemainingPct =
-    totalCapacity > 0 ? Math.min(100, Math.round((totalRemaining / totalCapacity) * 100)) : 0
+    cappedCapacity > 0 ? Math.min(100, Math.round((cappedRemaining / cappedCapacity) * 100)) : null
 
   const serviceEnabled = qoderStatus?.enabled ?? true
   const isAuthorizing = authorizingQoder || Boolean(qoderStatus?.authorizing)
@@ -572,9 +710,11 @@ export function AiSection() {
                             )
                           })}
                         </div>
-                        <span className="font-mono text-text-3">
-                          合计剩余 {totalRemainingPct}%
-                        </span>
+                        {totalRemainingPct !== null && (
+                          <span className="font-mono text-text-3">
+                            合计剩余 {totalRemainingPct}%
+                          </span>
+                        )}
                       </div>
                     </>
                   ) : (
@@ -787,19 +927,19 @@ export function AiSection() {
                     </div>
                   </div>
 
-                  {/* 默认关闭的本机只读 MCP 开关与接入地址 */}
-                  <div className="pt-2.5 mt-2 border-t border-bd space-y-2">
+                  {/* 默认关闭的本机 MCP 开关、权限档位与接入地址 */}
+                  <div className="pt-2.5 mt-2 border-t border-bd space-y-2.5">
                     <div className="flex items-center justify-between gap-3">
                       <div className="space-y-0.5">
-                        <div className="text-xs font-semibold text-text-1">开放本机只读工具接口 (MCP)</div>
+                        <div className="text-xs font-semibold text-text-1">开放本机工具接口 (MCP)</div>
                         <div className="text-2xs text-text-3">
-                          仅开放课程、日程、逐字稿与云盘目录只读查询，禁止任何下载、修改或删除。
+                          供本机其他 AI 客户端调用课程、日程、云盘与下载能力，可在下方选择权限范围。
                         </div>
                       </div>
                       <button
                         type="button"
                         role="switch"
-                        aria-label="开放本机只读工具接口 (MCP)"
+                        aria-label="开放本机工具接口 (MCP)"
                         aria-checked={Boolean(qoderStatus.mcpEnabled)}
                         disabled={togglingMcp}
                         onClick={() => void handleToggleMcp()}
@@ -814,6 +954,22 @@ export function AiSection() {
                         />
                       </button>
                     </div>
+
+                    {qoderStatus.mcpEnabled && (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <span className="w-36 shrink-0 text-xs text-text-3">接口权限范围</span>
+                        <div className="flex items-center gap-2.5 flex-1 justify-between sm:justify-start">
+                          <Segmented<McpAccessMode>
+                            value={qoderStatus.mcpMode === 'full' ? 'full' : 'readonly'}
+                            onChange={handleSelectMcpMode}
+                            options={[
+                              { key: 'readonly', label: '仅查询（默认）' },
+                              { key: 'full', label: '全功能' }
+                            ]}
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     {qoderStatus.mcpEnabled && qoderStatus.mcpUrl && (
                       <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
@@ -896,22 +1052,9 @@ export function AiSection() {
                 </label>
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (!window.api?.ai?.saveApiKey) return
-                    const r = await window.api.ai.saveApiKey({
-                      apiKey: customKeyInput,
-                      endpointUrl: aiEndpointUrl
-                    })
-                    if (r.ok) {
-                      const st = await window.api.ai.getKeyStatus(aiEndpointUrl)
-                      setHasSavedCustomKey(st.hasKey)
-                      setCustomKeyInput('')
-                      setAiStatusMsg({ ok: true, text: st.hasKey ? '调用密钥已加密保存' : '已清除保存的密钥' })
-                    } else {
-                      setAiStatusMsg({ ok: false, text: r.error || '保存失败' })
-                    }
-                  }}
-                  className="rounded-xl border border-bd bg-surface-1 px-3.5 py-1.5 text-xs font-medium text-text-1 hover:bg-surface-3 cursor-pointer"
+                  disabled={savingCustomKey}
+                  onClick={() => void handleSaveCustomApiKey()}
+                  className="rounded-xl border border-bd bg-surface-1 px-3.5 py-1.5 text-xs font-medium text-text-1 hover:bg-surface-3 disabled:opacity-50 cursor-pointer"
                 >
                   {customKeyInput.trim() ? '保存密钥' : hasSavedCustomKey ? '清空密钥' : '保存密钥'}
                 </button>
@@ -996,8 +1139,12 @@ export function AiSection() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await window.api?.ai?.usageClear?.()
-                      await refreshUsageSummary()
+                      try {
+                        await window.api?.ai?.usageClear?.()
+                        await refreshUsageSummary()
+                      } catch (err) {
+                        setAiStatusMsg({ ok: false, text: err instanceof Error ? err.message : '清空统计失败' })
+                      }
                     }}
                     className="text-text-3 hover:text-danger cursor-pointer"
                   >
@@ -1042,6 +1189,74 @@ export function AiSection() {
           </div>
         </div>
       </div>
+
+      {showMcpFullConfirmModal && (
+        <Dialog
+          title="切换为全功能模式"
+          busy={switchingMcpMode}
+          onClose={() => {
+            if (!switchingMcpMode) setShowMcpFullConfirmModal(false)
+          }}
+          actions={
+            <>
+              <Button
+                disabled={switchingMcpMode}
+                onClick={() => setShowMcpFullConfirmModal(false)}
+              >
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                disabled={switchingMcpMode}
+                onClick={async () => {
+                  await applyMcpMode('full')
+                  setShowMcpFullConfirmModal(false)
+                }}
+              >
+                确认开启
+              </Button>
+            </>
+          }
+        >
+          <p className="text-sm leading-relaxed text-text-2">
+            开启后，本机持有调用密钥的外部软件可直接发起下载、导出文件、管理云盘与日程待办，无需逐次确认。文件删除仍仅移入回收站，密码与登录凭据不会暴露。
+          </p>
+        </Dialog>
+      )}
+
+      {showClearCustomKeyModal && (
+        <Dialog
+          title="清除已保存的调用密钥"
+          busy={savingCustomKey}
+          onClose={() => {
+            if (!savingCustomKey) setShowClearCustomKeyModal(false)
+          }}
+          actions={
+            <>
+              <Button
+                disabled={savingCustomKey}
+                onClick={() => setShowClearCustomKeyModal(false)}
+              >
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                disabled={savingCustomKey}
+                onClick={async () => {
+                  const ok = await submitCustomApiKey('')
+                  if (ok) setShowClearCustomKeyModal(false)
+                }}
+              >
+                确认清除
+              </Button>
+            </>
+          }
+        >
+          <p className="text-sm leading-relaxed text-text-2">
+            输入框为空，确认后将清除当前已保存的自定义调用密钥。
+          </p>
+        </Dialog>
+      )}
     </section>
   )
 }

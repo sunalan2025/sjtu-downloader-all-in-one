@@ -9,8 +9,10 @@ import {
   OpenAiToResponsesStreamTransformer,
   responsesToOpenAiPayload
 } from './protocol-adapters'
+import type { McpAccessMode } from '../../shared/types'
 import {
   getRegisteredMcpToolRuntimeDeps,
+  getRegisteredMcpUiCallbacks,
   handleMcpJsonRpcPayload,
   type JsonRpcRequest
 } from './mcp-server'
@@ -20,6 +22,7 @@ let proxyPort: number | null = null
 let proxyUpstreamBaseUrl = ''
 let proxyApiKey = ''
 let proxyMcpEnabled = false
+let proxyMcpMode: McpAccessMode = 'readonly'
 let cachedUpstreamModels: { models: string[]; ts: number } = { models: [], ts: 0 }
 
 export function setLocalProxyMcpEnabled(enabled: boolean): void {
@@ -28,6 +31,48 @@ export function setLocalProxyMcpEnabled(enabled: boolean): void {
 
 export function isLocalProxyMcpEnabled(): boolean {
   return proxyMcpEnabled
+}
+
+export function setLocalProxyMcpMode(mode: McpAccessMode): void {
+  proxyMcpMode = mode === 'full' ? 'full' : 'readonly'
+}
+
+export function getLocalProxyMcpMode(): McpAccessMode {
+  return proxyMcpMode
+}
+
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i
+
+/**
+ * DNS Rebinding 与跨站请求防护：
+ * 仅放行指向环回地址（127.0.0.1 / localhost / [::1]）的 Host 头；
+ * 若携带浏览器 Origin 头，同样必须为本机环回来源（CLI/桌面客户端通常不带 Origin，默认放行）。
+ */
+export function isAllowedLocalProxyRequestHeaders(
+  headers: IncomingMessage['headers']
+): { ok: boolean; reason?: string } {
+  const rawHost = typeof headers.host === 'string' ? headers.host.trim() : ''
+  if (rawHost && !LOOPBACK_HOST_RE.test(rawHost)) {
+    return { ok: false, reason: `拒绝非本机 Host 请求：${rawHost}` }
+  }
+  const rawOrigin = typeof headers.origin === 'string' ? headers.origin.trim() : ''
+  if (rawOrigin) {
+    if (rawOrigin.toLowerCase() === 'null') {
+      return { ok: false, reason: '拒绝匿名沙箱来源 (Origin: null)' }
+    }
+    try {
+      const parsed = new URL(rawOrigin)
+      const h = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      const isHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:'
+      const isLoopback = h === '127.0.0.1' || h === 'localhost' || h === '::1'
+      if (!isHttp || !isLoopback) {
+        return { ok: false, reason: `拒绝跨站来源 Origin：${rawOrigin}` }
+      }
+    } catch {
+      return { ok: false, reason: `拒绝非法来源 Origin：${rawOrigin}` }
+    }
+  }
+  return { ok: true }
 }
 
 function extractClientKey(req: IncomingMessage): string {
@@ -42,8 +87,7 @@ function extractClientKey(req: IncomingMessage): string {
 }
 
 function isAuthorizedKey(provided: string, expected: string): boolean {
-  if (!expected) return true
-  if (!provided) return false
+  if (!expected || !provided) return false
   const a = Buffer.from(provided)
   const b = Buffer.from(expected)
   if (a.length !== b.length) return false
@@ -98,10 +142,12 @@ async function getLiveUpstreamModels(): Promise<string[]> {
   if (cachedUpstreamModels.models.length > 0 && Date.now() - cachedUpstreamModels.ts < 60_000) {
     return cachedUpstreamModels.models
   }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 5_000)
   try {
     const headers: Record<string, string> = {}
     if (proxyApiKey) headers.Authorization = `Bearer ${proxyApiKey}`
-    const resp = await fetch(`${proxyUpstreamBaseUrl}/v1/models`, { headers })
+    const resp = await fetch(`${proxyUpstreamBaseUrl}/v1/models`, { headers, signal: controller.signal })
     if (!resp.ok) return cachedUpstreamModels.models
     const json = (await resp.json().catch(() => null)) as { data?: Array<{ id?: unknown }> } | null
     const list = Array.isArray(json?.data)
@@ -113,6 +159,8 @@ async function getLiveUpstreamModels(): Promise<string[]> {
     return list
   } catch {
     return cachedUpstreamModels.models
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -302,7 +350,10 @@ async function handleAnthropicMessages(req: IncomingMessage, res: ServerResponse
     })
 
     const transformer = new OpenAiToAnthropicStreamTransformer(originalModel, estimatedInputTokens)
-    if (!(await writeChunkWithBackpressure(res, transformer.start(), scope.signal))) return
+    if (!(await writeChunkWithBackpressure(res, transformer.start(), scope.signal))) {
+      await upstreamResp.body.cancel().catch(() => undefined)
+      return
+    }
     const decoder = new TextDecoder()
     const reader = upstreamResp.body.getReader()
     try {
@@ -379,7 +430,10 @@ async function handleOpenAiResponses(req: IncomingMessage, res: ServerResponse):
     })
 
     const transformer = new OpenAiToResponsesStreamTransformer(originalModel)
-    if (!(await writeChunkWithBackpressure(res, transformer.start(), scope.signal))) return
+    if (!(await writeChunkWithBackpressure(res, transformer.start(), scope.signal))) {
+      await upstreamResp.body.cancel().catch(() => undefined)
+      return
+    }
     const decoder = new TextDecoder()
     const reader = upstreamResp.body.getReader()
     try {
@@ -417,6 +471,22 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse): Promise<
   const rawPath = (req.url || '/').split('?')[0]
   // Normalize accidental double /v1 prefix when Anthropic clients configure .../v1 as baseUrl
   const path = rawPath.startsWith('/v1/v1/') ? rawPath.slice(3) : rawPath
+
+  const headerCheck = isAllowedLocalProxyRequestHeaders(req.headers)
+  if (!headerCheck.ok) {
+    if (path === '/mcp') {
+      sendJson(res, 403, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32003, message: headerCheck.reason || 'Forbidden host or origin' }
+      })
+    } else {
+      sendJson(res, 403, {
+        error: { message: headerCheck.reason || 'Forbidden host or origin', type: 'forbidden' }
+      })
+    }
+    return
+  }
 
   if (method === 'GET' && path === '/health') {
     sendJson(res, 200, {
@@ -474,7 +544,7 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse): Promise<
         id: null,
         error: {
           code: -32001,
-          message: '本机 MCP 只读工具接口默认关闭，请先在「设置 → AI 服务」中手动开启。'
+          message: '本机 MCP 工具接口默认关闭，请先在「设置 → AI 服务」中手动开启。'
         }
       })
       return
@@ -489,7 +559,10 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse): Promise<
       return
     }
     const body = (await readJsonBody(req)) as JsonRpcRequest
-    const mcpRes = await handleMcpJsonRpcPayload(body, deps)
+    const mcpRes = await handleMcpJsonRpcPayload(body, deps, undefined, {
+      mode: proxyMcpMode,
+      callbacks: getRegisteredMcpUiCallbacks() ?? undefined
+    })
     if (mcpRes.status === 202 || mcpRes.body === null) {
       res.writeHead(202)
       res.end()
@@ -507,8 +580,11 @@ export async function startLocalProtocolProxy(opts: {
   upstreamBaseUrl: string
   apiKey: string
 }): Promise<{ ok: boolean; port?: number; error?: string }> {
+  if (!opts.apiKey || !opts.apiKey.trim()) {
+    return { ok: false, error: '本地协议代理必须配置非空访问密钥' }
+  }
   proxyUpstreamBaseUrl = opts.upstreamBaseUrl.replace(/\/+$/, '')
-  proxyApiKey = opts.apiKey
+  proxyApiKey = opts.apiKey.trim()
   cachedUpstreamModels = { models: [], ts: 0 }
 
   if (proxyServer && proxyPort === opts.port) {

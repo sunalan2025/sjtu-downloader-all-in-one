@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { persist, createJSONStorage } from 'zustand/middleware'
+import { persist, type PersistStorage, type StorageValue } from 'zustand/middleware'
 import { useShallow } from 'zustand/shallow'
 import { createDeduplicatedStorage } from './dedup-storage'
 import type {
@@ -9,7 +9,7 @@ import type {
 } from '@shared/types'
 import { APP_DEFAULTS } from '@shared/config/defaults'
 import { sanitizeLocalDestRootPreference } from '@shared/utils'
-import { aggregateTaskState } from '../download/progress'
+import { aggregateTaskState, computeBatchStats } from '../download/progress'
 
 // 导入领域切片
 import { createAuthSlice, type AuthSlice, type Stage } from './slices/auth-slice'
@@ -77,7 +77,7 @@ export function useEffectiveProgress(taskId: string): DownloadProgress | undefin
 }
 
 /**
- * 顶层下载统计：对一组 taskIds 聚合 done/failed/active 计数返回。
+ * 顶层下载统计：统一委托领域层 computeBatchStats，避免未启动任务（state === undefined）被误计为活跃。
  */
 export function useDownloadStats(
   taskIds: string[],
@@ -85,28 +85,8 @@ export function useDownloadStats(
 ): { done: number; failed: number; active: number } {
   return useAppStore(
     useShallow(s => {
-      let done = 0
-      let failed = 0
-      let active = 0
-      for (const id of taskIds) {
-        const st = s.progress[id]?.state
-        const cloudId = s.cloudLinkedIds[id]
-        if (isBothMode || cloudId) {
-          const cloudSt = cloudId ? s.progress[cloudId]?.state : undefined
-          const localFinal = st === 'done' || st === 'skipped' || st === 'error' || st === 'cancelled'
-          const cloudFinal = !cloudId || cloudSt === 'done' || cloudSt === 'skipped' || cloudSt === 'error' || cloudSt === 'cancelled'
-          if (st === 'error' || cloudSt === 'error') failed++
-          const localDone = st === 'done' || st === 'skipped'
-          const cloudDone = !cloudId || cloudSt === 'done' || cloudSt === 'skipped' || cloudSt === 'cancelled'
-          if (localDone && cloudDone) done++
-          if (!(localFinal && cloudFinal)) active++
-        } else {
-          if (st === 'done' || st === 'skipped') done++
-          else if (st === 'error') failed++
-          else if (st !== 'cancelled') active++
-        }
-      }
-      return { done, failed, active }
+      const stats = computeBatchStats(taskIds, s.progress, s.cloudLinkedIds, isBothMode)
+      return { done: stats.done, failed: stats.failed, active: stats.active }
     })
   )
 }
@@ -224,20 +204,73 @@ export const useAppStore = create<AppState>()(
           window?.api?.download?.setSpeedLimit?.(state.maxDownloadSpeedKBps).catch(() => undefined)
         }
       },
-      storage: createJSONStorage(() => {
-        if (typeof window !== 'undefined' && typeof window.document !== 'undefined') {
-          try {
-            if (typeof localStorage !== 'undefined') return createDeduplicatedStorage(localStorage)
-          } catch { /* ignore */ }
+      storage: (() => {
+        const backing = (() => {
+          if (typeof window !== 'undefined' && typeof window.document !== 'undefined') {
+            try {
+              if (typeof localStorage !== 'undefined') return createDeduplicatedStorage(localStorage)
+            } catch { /* ignore */ }
+          }
+          return createDeduplicatedStorage({
+            getItem: () => null,
+            setItem: () => {},
+            removeItem: () => {}
+          })
+        })()
+        const lastSnapshotByKey = new Map<string, { version?: number; state: Record<string, unknown> }>()
+        const shallowStateEqual = (
+          prev: Record<string, unknown>,
+          next: Record<string, unknown>
+        ): boolean => {
+          const prevKeys = Object.keys(prev)
+          const nextKeys = Object.keys(next)
+          if (prevKeys.length !== nextKeys.length) return false
+          for (const k of nextKeys) {
+            if (!Object.is(prev[k], next[k])) return false
+          }
+          return true
         }
-        return createDeduplicatedStorage({
-          getItem: () => null,
-          setItem: () => {},
-          removeItem: () => {}
-        })
-      }),
+        const persistStorage: PersistStorage<unknown> = {
+          getItem: name => {
+            const raw = backing.getItem(name)
+            if (typeof raw !== 'string') return null
+            try {
+              const parsed = JSON.parse(raw) as StorageValue<unknown>
+              if (parsed && typeof parsed.state === 'object' && parsed.state !== null) {
+                lastSnapshotByKey.set(name, {
+                  version: parsed.version,
+                  state: parsed.state as Record<string, unknown>
+                })
+              }
+              return parsed
+            } catch {
+              return null
+            }
+          },
+          setItem: (name, value) => {
+            const prev = lastSnapshotByKey.get(name)
+            const nextState =
+              value && typeof value.state === 'object' && value.state !== null
+                ? (value.state as Record<string, unknown>)
+                : null
+            if (prev && nextState && prev.version === value.version && shallowStateEqual(prev.state, nextState)) {
+              return
+            }
+            if (nextState) {
+              lastSnapshotByKey.set(name, { version: value.version, state: nextState })
+            }
+            backing.setItem(name, JSON.stringify(value))
+          },
+          removeItem: name => {
+            lastSnapshotByKey.delete(name)
+            backing.removeItem(name)
+          }
+        }
+        return persistStorage
+      })(),
       partialize: state => ({
         theme: state.theme,
+        calendarArtworkEnabled: state.calendarArtworkEnabled,
         activeTab: (state.activeTab === 'settings' || state.activeTab === 'transfer' || state.activeTab === 'cloudpan' || state.activeTab === 'library')
           ? (state.lastCourseTab || 'canvas')
           : state.activeTab,
@@ -262,6 +295,7 @@ export const useAppStore = create<AppState>()(
         scheduleViewMode: state.scheduleViewMode,
         scheduleLayerFilter: state.scheduleLayerFilter,
         scheduleExpandNoonSlot: state.scheduleExpandNoonSlot,
+        scheduleSnapshot: state.scheduleSnapshot,
         todoCompletedIds: state.todoCompletedIds,
         manualTodos: state.manualTodos,
         ddlReminderEnabled: state.ddlReminderEnabled,
@@ -284,9 +318,10 @@ export const useAppStore = create<AppState>()(
         aiAppendSummaryToNotes: state.aiAppendSummaryToNotes,
         autoAiSummaryForAudited: state.autoAiSummaryForAudited,
         canvasAssignmentOptions: state.canvasAssignmentOptions,
-        privateWorkerConfig: state.privateWorkerConfig
-          ? { ...state.privateWorkerConfig, authToken: '' }
-          : state.privateWorkerConfig
+        privateWorkerConfig:
+          state.privateWorkerConfig && state.privateWorkerConfig.authToken !== ''
+            ? { ...state.privateWorkerConfig, authToken: '' }
+            : state.privateWorkerConfig
       })
     }
   )

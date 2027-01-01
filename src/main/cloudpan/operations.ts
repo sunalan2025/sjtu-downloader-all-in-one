@@ -4,7 +4,7 @@ import {
   type CloudOperationResult,
   type CloudTaskResult
 } from '../../shared/cloud-drive'
-import { PAN_BASE, ensureCred, enc, requestJson, getCachedUserToken, createdFolderPaths } from './client'
+import { PAN_BASE, ensureCred, withCredRetry, enc, requestJson, getCachedUserToken, createdFolderPaths } from './client'
 
 /** A batch is intentionally non-atomic. Return an outcome for every selected item. Never retry a mutation automatically. */
 export async function operateCloudEntries(token: string, request: CloudOperationRequest): Promise<CloudOperationResult[]> {
@@ -44,18 +44,20 @@ export async function operateCloudEntries(token: string, request: CloudOperation
 export async function queryCloudTasks(token: string, ids: string[]): Promise<CloudTaskResult[]> {
   if (!Array.isArray(ids) || !ids.length || ids.length > 200 || ids.some(id => typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id)))
     throw new Error('无效的云盘任务编号')
-  const cred = await ensureCred(token)
-  const { data } = await requestJson<
-    Array<{
-      id?: string | number
-      taskId?: string | number
-      status: number
-      result?: { path?: string[]; message?: string }
-      message?: string
-    }>
-  >(`${PAN_BASE}/api/v1/task/${cred.libraryId}/${cred.spaceId}/${ids.join(',')}?access_token=${encodeURIComponent(cred.accessToken)}`)
+  const { data } = await withCredRetry(token, cred =>
+    requestJson<
+      Array<{
+        id?: string | number
+        taskId?: string | number
+        status: number
+        result?: { path?: string[]; message?: string }
+        message?: string
+      }>
+    >(`${PAN_BASE}/api/v1/task/${cred.libraryId}/${cred.spaceId}/${ids.join(',')}?access_token=${encodeURIComponent(cred.accessToken)}`)
+  )
+  const list = Array.isArray(data) ? data : []
   return ids.map(taskId => {
-    const task = data?.find(t => String(t.taskId ?? t.id) === taskId)
+    const task = list.find(t => String(t.taskId ?? t.id) === taskId)
     if (!task) return { taskId, state: 'error', error: '未找到任务，请刷新目录确认结果' }
     if (task.status === 200 || task.status === 204) return { taskId, state: 'done', destination: task.result?.path }
     if (task.status === 202 || task.status === 201) return { taskId, state: 'pending' }

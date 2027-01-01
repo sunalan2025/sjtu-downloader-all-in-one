@@ -72,7 +72,7 @@ export function Welcome() {
     },
     {
       id: 'cloudpan',
-      targetTab: 'transfer',
+      targetTab: 'cloudpan',
       title: '云盘',
       desc: '单点登录高速分片直传，一份带宽本地与云端双备份',
       icon: (
@@ -156,10 +156,11 @@ export function Welcome() {
 
           <div className="space-y-1.5">
             {serviceItems.map(item => (
-              <div
+              <button
                 key={item.id}
+                type="button"
                 onClick={() => onStart(item.targetTab)}
-                className="group flex items-start gap-4 rounded-xl p-3.5 transition-all duration-150 hover:bg-surface-2 hover:shadow-sm cursor-pointer"
+                className="group flex w-full items-start gap-4 rounded-xl p-3.5 text-left transition-all duration-150 hover:bg-surface-2 hover:shadow-sm cursor-pointer"
               >
                 <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-3 text-text-2 transition-colors duration-150 group-hover:bg-accent-10 group-hover:text-accent">
                   {item.icon}
@@ -177,7 +178,7 @@ export function Welcome() {
                     {item.desc}
                   </p>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
 

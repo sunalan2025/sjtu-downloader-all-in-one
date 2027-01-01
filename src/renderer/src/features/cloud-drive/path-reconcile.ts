@@ -1,4 +1,4 @@
-import type { CloudEntry } from '@shared/cloud-drive'
+import type { CloudEntry, CloudOperationKind, CloudOperationResult } from '@shared/cloud-drive'
 
 export function isPathPrefix(prefix: string[], full: string[]): boolean {
   return (
@@ -6,6 +6,63 @@ export function isPathPrefix(prefix: string[], full: string[]): boolean {
     prefix.length <= full.length &&
     prefix.every((seg, idx) => full[idx] === seg)
   )
+}
+
+export function isSamePath(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((seg, idx) => b[idx] === seg)
+}
+
+/**
+ * 仅依据 state === 'done' 的移动结果提取真正已移走的条目，
+ * 确保失败或 pending 的移动任务不会被误当作成功而踢出当前目录或清空剪贴板。
+ */
+export function getCompletedMoveEntries(
+  requestedEntries: CloudEntry[],
+  results: CloudOperationResult[]
+): CloudEntry[] {
+  const completed: CloudEntry[] = []
+  for (const res of results) {
+    if (res.state !== 'done') continue
+    const match = requestedEntries.find(entry => isSamePath(entry.path, res.source))
+    completed.push(match ?? { path: res.source, type: 'file' })
+  }
+  return completed
+}
+
+/**
+ * 移动或删除结束后收敛剪贴板：仅移除已完成移走/删除的条目，
+ * 失败或仍在服务器端处理的条目继续保留在剪贴板中。
+ */
+export function reconcileClipboardAfterRemoval<T extends { kind: CloudOperationKind; entries: CloudEntry[] }>(
+  clipboard: T | null,
+  removedEntries: CloudEntry[]
+): T | null {
+  if (!clipboard || removedEntries.length === 0) return clipboard
+  const remaining = clipboard.entries.filter(entry => !isPathAffectedByRemoval(entry.path, removedEntries))
+  if (remaining.length === 0) return null
+  if (remaining.length === clipboard.entries.length) return clipboard
+  return { ...clipboard, entries: remaining }
+}
+
+/**
+ * 重命名目录或文件后，同步更新剪贴板中受影响的条目路径。
+ */
+export function reconcileClipboardAfterRename<T extends { kind: CloudOperationKind; entries: CloudEntry[] }>(
+  clipboard: T | null,
+  oldPath: string[],
+  newName: string
+): T | null {
+  if (!clipboard) return null
+  let changed = false
+  const nextEntries = clipboard.entries.map(entry => {
+    const nextPath = reconcilePathAfterRename(entry.path, oldPath, newName)
+    if (nextPath !== entry.path) {
+      changed = true
+      return { ...entry, path: nextPath }
+    }
+    return entry
+  })
+  return changed ? { ...clipboard, entries: nextEntries } : clipboard
 }
 
 /**

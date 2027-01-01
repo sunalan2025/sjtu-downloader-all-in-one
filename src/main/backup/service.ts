@@ -269,6 +269,7 @@ async function recoverOne(task: BackupTask): Promise<BackupResult> {
       if (!token) throw Error('请先连接交大云盘，再恢复云盘上传任务')
 
       let preservedSession = task.uploadSession
+      let preservedFingerprint = task.sourceFileFingerprint
       let resumeNotice = preservedSession ? '已恢复云盘任务，将尝试从分片断点继续上传' : '已恢复任务，将重新上传云盘'
 
       if (spec.localSourcePath) {
@@ -280,14 +281,15 @@ async function recoverOne(task: BackupTask): Promise<BackupResult> {
         }
         assertOwner()
         if (!fileInfo.isFile()) throw Error('原本地路径不是有效文件，无法继续上传')
-        if (preservedSession && task.sourceFileFingerprint) {
+        if (preservedSession && preservedFingerprint) {
           const sameFile =
-            fileInfo.size === task.sourceFileFingerprint.size &&
-            Math.abs(fileInfo.mtimeMs - task.sourceFileFingerprint.mtimeMs) < 1000
+            fileInfo.size === preservedFingerprint.size &&
+            Math.abs(fileInfo.mtimeMs - preservedFingerprint.mtimeMs) < 1000
           if (!sameFile) {
             preservedSession = undefined
+            preservedFingerprint = { size: fileInfo.size, mtimeMs: fileInfo.mtimeMs }
             task.uploadSession = undefined
-            task.sourceFileFingerprint = { size: fileInfo.size, mtimeMs: fileInfo.mtimeMs }
+            task.sourceFileFingerprint = preservedFingerprint
             resumeNotice = '检测到本地文件已更新，将从头重新上传至交大云盘'
           }
         }
@@ -297,9 +299,12 @@ async function recoverOne(task: BackupTask): Promise<BackupResult> {
 
       spec = { ...spec, cloudUserToken: token, cloudDestRoot: options.cloudDestRoot ?? spec.cloudDestRoot }
       persistDownloadBatch([{ spec, backend: 'cloud', options }])
+      const persisted = store().data.tasks[task.id]
+      if (persisted) {
+        if (preservedSession) persisted.uploadSession = preservedSession
+        if (preservedFingerprint) persisted.sourceFileFingerprint = preservedFingerprint
+      }
       if (preservedSession) {
-        const persisted = store().data.tasks[task.id]
-        if (persisted) persisted.uploadSession = preservedSession
         cloudPausedStates?.set(taskId, preservedSession)
       }
       pendingCloud.push(spec)

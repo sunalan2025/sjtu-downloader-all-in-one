@@ -34,6 +34,7 @@ import {
   pendingLocalIds,
   pausedLocalIds,
   conflictStrategyByTask,
+  clearTaskCookies,
   scheduleCleanupTask,
   resolveDirectUrl,
   destroyLocalHandles,
@@ -402,6 +403,7 @@ async function runTask(t: TaskRuntime): Promise<void> {
       try { unlinkSync(t.partPath) } catch { /* ignore */ }
     }
     t.state = 'error'
+    clearTaskCookies(t.spec.taskId)
     destroyLocalHandles(t, 'download error')
     const msg = extractErrorMessage(err, '下载失败')
     emitProgress({
@@ -444,6 +446,7 @@ function downloadStream(t: TaskRuntime): Promise<void> {
     let settled = false
     // Canvas 下载端点限流重试计数（429/403，仅 oc.sjtu.edu.cn 这一跳；跨 fetchOnce 共享）
     const rlRetries = { count: 0 }
+    let validatorRetries = 0
     const fail = (e: Error): void => {
       if (settled) return
       settled = true
@@ -484,7 +487,15 @@ function downloadStream(t: TaskRuntime): Promise<void> {
           if (!range || Number(range[1]) !== resumeFrom || (t.spec.httpValidator && validator && t.spec.httpValidator !== validator)) {
             try { unlinkSync(t.partPath) } catch { /* retried without an unsafe partial */ }
             response.destroy()
-            fail(new Error('续传来源或偏移发生变化，将重新下载'))
+            resumeFrom = 0
+            t.received = 0
+            t.spec.httpValidator = undefined
+            if (validatorRetries < 1 && t.state === 'downloading') {
+              validatorRetries++
+              cdnFetchOnce(t.spec.url, 0, rlRetries, ctx, cb)
+              return false
+            }
+            fail(new Error('续传来源或偏移发生变化，请重试'))
             return false
           }
         }
@@ -549,9 +560,9 @@ function downloadStream(t: TaskRuntime): Promise<void> {
           t.received += chunk.length
           noteDownloadBytes(chunk.length)
 
-          // 限速流控：若令牌不足，暂停可读流并在定时器到期后恢复
+          // 限速流控：若令牌不足且尚未处于限速等待中，暂停可读流并在定时器到期后恢复（防重叠定时器绕过限速）
           const delay = globalSpeedLimiter.acquireDelay(chunk.length)
-          if (delay > 0) {
+          if (delay > 0 && !isPausedByLimiter) {
             isPausedByLimiter = true
             resp.pause()
             const timer = setTimeout(() => {

@@ -21,7 +21,10 @@ import { DestinationDialog } from './DestinationDialog'
 import { PreviewDialog } from './PreviewDialog'
 import { NameDialog, DeleteDialog, type NameTarget } from './MutationDialogs'
 import {
+  getCompletedMoveEntries,
   isPathAffectedByRemoval,
+  reconcileClipboardAfterRemoval,
+  reconcileClipboardAfterRename,
   reconcilePathAfterRemoval,
   reconcilePathAfterRename
 } from './path-reconcile'
@@ -88,17 +91,7 @@ function CloudDriveContent() {
   const toolbarMoreRef = useRef<HTMLDivElement>(null)
   useClickOutside(uploadMenuRef, () => setUploadMenuOpen(false), { enabled: uploadMenuOpen })
   useClickOutside(toolbarMoreRef, () => setToolbarMoreOpen(false), { enabled: toolbarMoreOpen })
-  useEffect(() => {
-    if (!uploadMenuOpen && !toolbarMoreOpen) return
-    const onEsc = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setUploadMenuOpen(false)
-        setToolbarMoreOpen(false)
-      }
-    }
-    window.addEventListener('keydown', onEsc)
-    return () => window.removeEventListener('keydown', onEsc)
-  }, [uploadMenuOpen, toolbarMoreOpen])
+  useClickOutside(moreMenuRef, () => setMoreMenuOpen(false), { enabled: moreMenuOpen })
   const { toast, showToast, hideToast } = useToast(4000)
   const lock = useRef(false)
   const directory = useDirectory(path, revision)
@@ -114,6 +107,11 @@ function CloudDriveContent() {
       }))
     })
   }, [path, directory.items, setCloudSearchDirectory])
+  useEffect(() => {
+    return () => {
+      setCloudSearchDirectory({ path: '/', items: [] })
+    }
+  }, [setCloudSearchDirectory])
   const refresh = useCallback(() => {
     setRevision(value => value + 1)
     setSelected(new Set())
@@ -126,38 +124,32 @@ function CloudDriveContent() {
   }, [refresh])
   const operations = useOperations(refresh)
   const items = useMemo(() => sortItems(directory.items.filter(item => matchesFile({ name: item.name, directory: item.type === 'dir' }, query, kind)), '', sort, descending), [directory.items, sort, descending, query, kind])
+  const pathKey = JSON.stringify(path)
   const selectionPath = selectionContext?.path ?? path
-  const selection = (selectionContext?.items ?? directory.items).filter(item => selected.has(item.name))
+  const selectionPathKey = JSON.stringify(selectionPath)
+  const selectionItems = selectionContext?.items ?? items
+  const selection = selectionItems.filter(item => selected.has(item.name))
   const entries: CloudEntry[] = selection.map(item => ({ path: [...selectionPath, item.name], type: item.type }))
   const blocked = working || operations.busy
   useEffect(() => {
     if (entries.length === 0) setMoreMenuOpen(false)
   }, [entries.length])
   useEffect(() => {
-    if (!moreMenuOpen) return
-    const handleOutside = (event: MouseEvent) => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
-        setMoreMenuOpen(false)
-      }
-    }
-    const handleEsc = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') setMoreMenuOpen(false)
-    }
-    window.addEventListener('mousedown', handleOutside)
-    window.addEventListener('keydown', handleEsc)
-    return () => {
-      window.removeEventListener('mousedown', handleOutside)
-      window.removeEventListener('keydown', handleEsc)
-    }
-  }, [moreMenuOpen])
-  useEffect(() => {
     let cancelled = false
+    if (!useAppStore.getState().cloudUserToken) {
+      useAppStore.getState().setCloudSpaceInfo(null)
+      return
+    }
     void window.api.cloudpan
       .spaceInfo()
       .then(res => {
-        if (!cancelled && res.ok && res.info) useAppStore.getState().setCloudSpaceInfo(res.info)
+        if (cancelled) return
+        if (res.ok && res.info) useAppStore.getState().setCloudSpaceInfo(res.info)
+        else useAppStore.getState().setCloudSpaceInfo(null)
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!cancelled) useAppStore.getState().setCloudSpaceInfo(null)
+      })
     return () => {
       cancelled = true
     }
@@ -177,6 +169,7 @@ function CloudDriveContent() {
     if (pendingJumpTarget?.tab !== 'cloudpan') return
     if (pendingJumpTarget.cloudPath !== undefined) {
       const nextParts = pendingJumpTarget.cloudPath.split('/').filter(Boolean)
+      setInTrash(false)
       setMenu(null)
       setKind('all')
       setSelected(new Set())
@@ -186,6 +179,7 @@ function CloudDriveContent() {
       setGlobalSearchQuery(pendingJumpTarget.query || '')
       setPendingJumpTarget(null)
     } else if (pendingJumpTarget.query !== undefined) {
+      setInTrash(false)
       setGlobalSearchQuery(pendingJumpTarget.query)
       setPendingJumpTarget(null)
     }
@@ -198,9 +192,10 @@ function CloudDriveContent() {
     setSelectionContext({ path: parent, items: sourceItems })
     setSelected(next)
   }
-  const currentSelection = JSON.stringify(selectionPath) === JSON.stringify(path) ? selected : new Set<string>()
-  const allSelected = !!items.length && items.every(item => currentSelection.has(item.name))
-  const toggleAll = () => selectAt(path, items, allSelected ? new Set() : new Set(items.map(item => item.name)))
+  const currentSelection = selectionPathKey === pathKey ? selected : new Set<string>()
+  const selectionTotal = selectionItems.length
+  const allSelected = selectionTotal > 0 && selectionItems.every(item => selected.has(item.name))
+  const toggleAll = () => selectAt(selectionPath, selectionItems, allSelected ? new Set() : new Set(selectionItems.map(item => item.name)))
   const copy = (kind: CloudOperationKind) => {
     if (entries.length) {
       setClipboard({ kind, entries })
@@ -232,9 +227,14 @@ function CloudDriveContent() {
     })
   const downloadToCustomDir = (targets: CloudEntry[]) => {
     if (!targets.length || blocked) return
-    void window.api.selectFolder().then(chosen => {
-      if (chosen) download(targets, chosen)
-    })
+    void window.api
+      .selectFolder()
+      .then(chosen => {
+        if (chosen) download(targets, chosen)
+      })
+      .catch(err => {
+        showToast(err instanceof Error ? err.message : '选择目录失败', 'error', 5000)
+      })
   }
   const upload = (folder: boolean, target = path) =>
     void run(async () => {
@@ -255,14 +255,18 @@ function CloudDriveContent() {
     })
   const confirmOperation = async (target: string[], conflict: CloudConflict) => {
     if (!destination) return
-    const movedEntries = destination.kind === 'move' ? destination.entries : []
-    if (await operations.submit({ ...destination, destination: target, conflict })) {
+    const outcome = await operations.submit({ ...destination, destination: target, conflict })
+    if (outcome.ok) {
       if (destination.kind === 'move') {
-        setClipboard(null)
-        const nextPath = reconcilePathAfterRemoval(path, movedEntries)
-        if (nextPath.length !== path.length) setPath(nextPath)
-        if (preview && isPathAffectedByRemoval([...preview.parent, preview.item.name], movedEntries)) {
-          setPreview(null)
+        const completedMoves = getCompletedMoveEntries(destination.entries, outcome.results)
+        if (completedMoves.length > 0) {
+          setClipboard(prev => reconcileClipboardAfterRemoval(prev, completedMoves))
+          history.prune(entry => !isPathAffectedByRemoval(entry, completedMoves))
+          const nextPath = reconcilePathAfterRemoval(path, completedMoves)
+          if (nextPath.length !== path.length) setPath(nextPath)
+          if (preview && isPathAffectedByRemoval([...preview.parent, preview.item.name], completedMoves)) {
+            setPreview(null)
+          }
         }
       }
       setDestination(null)
@@ -289,10 +293,17 @@ function CloudDriveContent() {
       if (key === 'c') copy('copy')
       if (key === 'x') copy('move')
       if (key === 'v' && clipboard) setDestination(clipboard)
-    } else if (key === 'escape' && entries.length) {
-      event.preventDefault()
-      setSelected(new Set())
-      setSelectionContext(null)
+    } else if (key === 'escape') {
+      if (moreMenuOpen || uploadMenuOpen || toolbarMoreOpen) {
+        event.preventDefault()
+        setMoreMenuOpen(false)
+        setUploadMenuOpen(false)
+        setToolbarMoreOpen(false)
+      } else if (entries.length) {
+        event.preventDefault()
+        setSelected(new Set())
+        setSelectionContext(null)
+      }
     } else if (key === 'f2' && entries.length === 1) {
       event.preventDefault()
       rename()
@@ -353,9 +364,8 @@ function CloudDriveContent() {
           setInTrash(false)
           refresh()
         }}
-        onChanged={message => {
-          showToast(message, 'success')
-          refresh()
+        onChanged={(message, type = 'success') => {
+          showToast(message, type)
         }}
       />
     )
@@ -647,7 +657,7 @@ function CloudDriveContent() {
           </div>
         </div>
       </Toolbar>
-      <OperationResults results={operations.results} onClear={operations.clear} />
+      <OperationResults results={operations.results} onClear={operations.clear} raised={entries.length > 0} />
       {mode === 'column' ? (
         <ColumnView path={path} revision={revision} items={items} selected={selected} selectionPath={selectionPath}
           onSelectionChange={selectAt} onOpen={open} onRetry={refresh} onNavigate={navigate} disabled={blocked} onContextMenu={contextMenu} />
@@ -738,10 +748,10 @@ function CloudDriveContent() {
             type="checkbox"
             className="sr-only"
             checked={allSelected}
-            disabled={!items.length}
+            disabled={!selectionTotal}
             onChange={toggleAll}
           />
-          <TriCheckbox state={items.length > 0 ? triStateFromCount(entries.length, items.length) : 'none'} />
+          <TriCheckbox state={selectionTotal > 0 ? triStateFromCount(entries.length, selectionTotal) : 'none'} />
           <span>已选 {entries.length} 项</span>
         </label>
         <Button variant="primary" className="shrink-0 whitespace-nowrap" disabled={blocked || !entries.length} onClick={() => download(entries)}>
@@ -886,9 +896,21 @@ function CloudDriveContent() {
           onClose={() => setNameTarget(null)}
           onDone={newName => {
             if (!nameTarget.create && newName) {
+              setClipboard(prev => reconcileClipboardAfterRename(prev, nameTarget.path, newName))
+              history.rewrite(entry => reconcilePathAfterRename(entry, nameTarget.path, newName))
               const nextPath = reconcilePathAfterRename(path, nameTarget.path, newName)
-              if (JSON.stringify(nextPath) !== JSON.stringify(path)) {
+              if (JSON.stringify(nextPath) !== pathKey) {
                 setPath(nextPath)
+              }
+              if (preview) {
+                const full = [...preview.parent, preview.item.name]
+                const renamed = reconcilePathAfterRename(full, nameTarget.path, newName)
+                if (renamed !== full) {
+                  setPreview({
+                    item: { ...preview.item, name: renamed[renamed.length - 1] },
+                    parent: renamed.slice(0, -1)
+                  })
+                }
               }
             }
             refresh()
@@ -903,6 +925,8 @@ function CloudDriveContent() {
           onClose={() => setDeleteEntries(null)}
           onDone={(text, error, deletedEntries) => {
             if (deletedEntries.length > 0) {
+              setClipboard(prev => reconcileClipboardAfterRemoval(prev, deletedEntries))
+              history.prune(entry => !isPathAffectedByRemoval(entry, deletedEntries))
               const nextPath = reconcilePathAfterRemoval(path, deletedEntries)
               if (nextPath.length !== path.length) {
                 setPath(nextPath)

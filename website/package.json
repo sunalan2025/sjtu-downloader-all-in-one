@@ -13,7 +13,8 @@
     "predev": "node scripts/sync-assets.mjs",
     "prebuild": "node scripts/sync-assets.mjs",
     "test:ui": "node scripts/check-site.mjs",
-    "capture:desktop": "node scripts/capture-desktop.mjs"
+    "capture:desktop": "node scripts/capture-desktop.mjs",
+    "capture:android": "node scripts/capture-android.mjs"
   },
   "dependencies": {
     "@astrojs/check": "^0.9.4",

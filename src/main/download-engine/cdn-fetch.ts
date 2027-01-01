@@ -168,8 +168,9 @@ export function cdnFetchOnce(
 
       if (status < 200 || status >= 300) {
         // 对任何 SJTU 域名的 429 (Too Many Requests) 进行指数退避重试；
-        // 403 仅对 oc.sjtu 限流进行重试（S3 的 403 是签名/权限永久错误，不重试）
-        const isRateLimited = status === 429 || (status === 403 && u.hostname === CANVAS_HOST)
+        // 403 仅对 oc.sjtu 限流进行重试（S3 的 403 是签名/权限永久错误，不重试）；
+        // 走 Worker 代理时必须比对解包后的 targetUrlObj.hostname 而非代理地址 u.hostname
+        const isRateLimited = status === 429 || (status === 403 && targetUrlObj.hostname === CANVAS_HOST)
         let bodyHead = ''
         resp.on('data', (c: Buffer) => {
           if (bodyHead.length < 200) bodyHead += c.toString('utf8', 0, 200)

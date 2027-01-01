@@ -1,7 +1,13 @@
 import type {
+  CanvasAnnouncementItem,
   CanvasCourse,
+  CanvasCourseGradeSummary,
+  CanvasDiscussionItem,
   CanvasFileItem,
-  CanvasLectureGroup
+  CanvasLectureGroup,
+  CanvasPageItem,
+  CanvasQuizItem,
+  VideoQualityOption
 } from '@shared/types'
 import type {
   NetdiskCourseItem,
@@ -17,12 +23,12 @@ import {
   canvasExtToolTaskId as extToolVideoTaskId,
   canvasExtUrlTaskId as extUrlVideoTaskId
 } from '../../download/taskIds'
-import { computeBatchStats } from '../../download/progress'
+import { formatDate } from '@shared/utils'
+import { useAppStore } from '../../store/app'
 import {
   type CourseData,
   buildPptPdfItems,
-  iframeVideoTaskId,
-  EMPTY_TASK_IDS
+  iframeVideoTaskId
 } from './canvas-tree-utils'
 import {
   FileRowProgress,
@@ -32,7 +38,22 @@ import {
   VideoCategoryExtra
 } from './canvas-progress-widgets'
 import type { CanvasScanQueue } from '../../services/canvas-scan-queue'
-import { handleDownloadSinglePpt, handleDownloadSingleAssignment } from './canvas-download-actions'
+import {
+  handleDownloadSinglePpt,
+  handleDownloadSingleAssignment,
+  resolveEffectiveCourseVideoPrefs
+} from './canvas-download-actions'
+
+export interface CanvasCourseAcademicsBundle {
+  announcements: CanvasAnnouncementItem[]
+  gradeSummary?: CanvasCourseGradeSummary
+  discussions: CanvasDiscussionItem[]
+  quizzes: CanvasQuizItem[]
+  pages: CanvasPageItem[]
+  syllabusText?: string
+  syllabusHtmlUrl?: string
+  loaded: boolean
+}
 
 export interface BuildNetdiskCoursesOptions {
   filteredCourses: CanvasCourse[]
@@ -43,13 +64,16 @@ export interface BuildNetdiskCoursesOptions {
     extTools: Array<{ moduleItemId: number; fileId: string; title: string }>
     extUrls: Array<{ uuid: string; title: string }>
   } | undefined>
+  canvasAcademicsByCourse?: Record<number, CanvasCourseAcademicsBundle | undefined>
+  doLoadCourseAcademics?: (courseId: number) => Promise<void>
   canvasCourseCategorySelections: Record<number, any>
-  canvasCourseTaskIds: Record<number, string[] | undefined>
-  progressMap: Record<string, any>
-  downloadMode: string
-  cloudLinkedIds: Record<string, string>
+  canvasCourseTaskIds?: Record<number, string[] | undefined>
+  progressMap?: Record<string, any>
+  downloadMode?: string
+  cloudLinkedIds?: Record<string, string>
   videoQualityOption: string
   videoPerspectivePreference: VideoPerspective
+  coursePerspectiveOverrides?: Record<number, VideoPerspective>
   selected: Set<string>
   scanningCourseIds: Record<number, boolean>
   scanningVideoCourseIds: Record<number, boolean>
@@ -85,6 +109,7 @@ export interface BuildNetdiskCoursesOptions {
   scanQueue: CanvasScanQueue | null
   scannedFilesCourseIds: Set<number>
   scannedVideoCourseIds: Set<number>
+  onNotify?: (message: string, type?: 'error' | 'info' | 'success') => void
 }
 
 export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCourseItem[] {
@@ -93,13 +118,12 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
     canvasCourseData,
     canvasLectures,
     canvasModuleVideos,
+    canvasAcademicsByCourse,
+    doLoadCourseAcademics,
     canvasCourseCategorySelections,
-    canvasCourseTaskIds,
-    progressMap,
-    downloadMode,
-    cloudLinkedIds,
     videoQualityOption,
     videoPerspectivePreference,
+    coursePerspectiveOverrides,
     selected,
     scanningCourseIds,
     scanningVideoCourseIds,
@@ -118,7 +142,8 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
     doClassVideoScan,
     scanQueue,
     scannedFilesCourseIds,
-    scannedVideoCourseIds
+    scannedVideoCourseIds,
+    onNotify
   } = opts
 
   return filteredCourses.map(c => {
@@ -175,8 +200,18 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
       }
     }
 
-    // 视频/音频项
-    const isAudioOnly = videoQualityOption === 'audio_only' || videoPerspectivePreference === 'audio'
+    // 视频/音频项（优先使用该课程的独立视角覆盖，否则回退到全局设置）
+    const courseOverride = coursePerspectiveOverrides?.[c.courseId]
+    const {
+      perspective: effectivePerspective,
+      isAudioOnly,
+      wantTeacher,
+      wantPpt
+    } = resolveEffectiveCourseVideoPrefs(
+      videoQualityOption as VideoQualityOption,
+      videoPerspectivePreference,
+      courseOverride
+    )
     const videoItems: NetdiskFileItem[] = []
     if (lec) {
       for (const l of lec) {
@@ -210,7 +245,7 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
               lecturePreview: buildPreview(`${itemName}.m4a`, true)
             })
           } else {
-            if (videoPerspectivePreference === 'teacher' || videoPerspectivePreference === 'all') {
+            if (wantTeacher) {
               const tTid = lectureStreamTaskId(c.courseId, l.lectureNum, 'teacher')
               const itemName = `${c.name} - 第${l.lectureNum}讲 教师视角`
               videoItems.push({
@@ -229,7 +264,7 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
                 }
               })
             }
-            if (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all') {
+            if (wantPpt) {
               const pTid = lectureStreamTaskId(c.courseId, l.lectureNum, 'ppt')
               const itemName = `${c.name} - 第${l.lectureNum}讲 PPT投影视角`
               videoItems.push({
@@ -317,32 +352,17 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
       }
     }
 
-    // 进度统计
-    const committedTaskIds = canvasCourseTaskIds[c.courseId] ?? EMPTY_TASK_IDS
-    const progressIds = tIds.all.length > 0 ? tIds.all : committedTaskIds
-    const isBoth = downloadMode === 'both'
-    let courseStats: ReturnType<typeof computeBatchStats> | undefined
-    if (progressIds.length > 0) {
-      courseStats = computeBatchStats(progressIds, progressMap, isBoth ? cloudLinkedIds : {}, isBoth)
-      const started = progressIds.some(id => progressMap[id] !== undefined
-        || (isBoth && cloudLinkedIds[id] && progressMap[cloudLinkedIds[id]] !== undefined))
-      if (!started) courseStats = undefined
-    }
-
-    // 课程作业与提交项
+    // 课程作业与提交项（不在构建期订阅全局 progress，点击时按需读取最新状态）
     const assignmentItems: NetdiskFileItem[] = (cd?.assignments ?? []).map(a => {
       const tid = assignmentTaskId(c.courseId, a.id)
       const isSel = selected.has(tid)
-      const ddlStr = a.dueAt ? `DDL: ${a.dueAt.slice(0, 16).replace('T', ' ')}` : '无截止时间'
+      const ddlStr = a.dueAt ? `DDL: ${formatDate(a.dueAt, { includeTime: true, fallback: '无截止时间' })}` : '无截止时间'
       const scoreStr = a.submissionScore !== undefined ? `得分: ${a.submissionScore}分` : (a.hasSubmission ? '已提交未评分' : '未提交')
       const attCount = a.teacherAttachments.length
       const subCount = a.submissionFiles.length
       const detailParts: string[] = [ddlStr, scoreStr]
       if (attCount > 0) detailParts.push(`${attCount}个附件`)
       if (subCount > 0) detailParts.push(`${subCount}个原件`)
-
-      const prog = progressMap[tid]
-      const isDone = prog?.state === 'done' || prog?.state === 'skipped'
 
       return {
         id: tid,
@@ -362,12 +382,15 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
         selected: isSel,
         onToggle: () => toggleSelect(tid),
         onDownloadSingle: () => {
+          const prog = useAppStore.getState().progress[tid]
+          const isDone = prog?.state === 'done' || prog?.state === 'skipped'
           if (isDone && prog?.filePath) {
             void window.api.openPath(prog.filePath).then(res => {
               if (res && !res.ok) {
-                console.warn('[canvas] 打开已下载作业失败:', res.error)
-                void handleDownloadSingleAssignment(c.courseId, a)
+                onNotify?.(res.error || '无法打开已归档的作业文件', 'error')
               }
+            }).catch(err => {
+              onNotify?.(err instanceof Error ? err.message : '打开已归档的作业文件失败', 'error')
             })
           } else {
             void handleDownloadSingleAssignment(c.courseId, a)
@@ -433,12 +456,8 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
         icon: isAudioOnly ? 'audio' : 'video',
         state: (() => {
           const activeStates: TriState[] = []
-          if (isAudioOnly || videoPerspectivePreference === 'teacher' || videoPerspectivePreference === 'all') {
-            activeStates.push(cStates.teacher)
-          }
-          if (!isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')) {
-            activeStates.push(cStates.ppt)
-          }
+          if (wantTeacher) activeStates.push(cStates.teacher)
+          if (wantPpt) activeStates.push(cStates.ppt)
           if (tIds.moduleVideo.length > 0) {
             activeStates.push(cStates.moduleVideo)
           }
@@ -449,20 +468,16 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
         })(),
         onToggle: () => {
           const activeStates: TriState[] = []
-          if (isAudioOnly || videoPerspectivePreference === 'teacher' || videoPerspectivePreference === 'all') {
-            activeStates.push(cStates.teacher)
-          }
-          if (!isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')) {
-            activeStates.push(cStates.ppt)
-          }
+          if (wantTeacher) activeStates.push(cStates.teacher)
+          if (wantPpt) activeStates.push(cStates.ppt)
           if (tIds.moduleVideo.length > 0) {
             activeStates.push(cStates.moduleVideo)
           }
           const isAll = activeStates.length > 0 && activeStates.every(s => s === 'all')
           const newOn = !isAll
           setCanvasCourseCategorySelection(c.courseId, {
-            teacher: (isAudioOnly || videoPerspectivePreference === 'teacher' || videoPerspectivePreference === 'all') ? newOn : false,
-            ppt: (!isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')) ? newOn : false,
+            teacher: wantTeacher ? newOn : false,
+            ppt: wantPpt ? newOn : false,
             moduleVideo: newOn
           })
           const vIds = [...tIds.teacher, ...tIds.ppt, ...tIds.moduleVideo]
@@ -488,7 +503,7 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
           />
         )
       },
-      ...( !isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')
+      ...(wantPpt
         ? [{
             id: 'pptPdf',
             chipKey: 'pptPdf' as const,
@@ -505,6 +520,241 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
         : [] )
     ]
 
+    // 学业扩展分组（按需静默加载，仅在课程存在对应内容时展示，避免空分组干扰视线）
+    const academics = canvasAcademicsByCourse?.[c.courseId]
+    if (academics?.announcements && academics.announcements.length > 0) {
+      categories.push({
+        id: 'announcements',
+        name: '课程公告',
+        icon: 'file',
+        badge: `${academics.announcements.length}`,
+        itemUnit: '条公告',
+        readOnly: true,
+        state: 'none',
+        onToggle: () => undefined,
+        items: academics.announcements.map(ann => ({
+          id: `canvas_ann_${c.courseId}_${ann.id}`,
+          name: ann.title,
+          type: '公告',
+          date: ann.postedAt ? formatDate(ann.postedAt, { includeTime: true }) : undefined,
+          details: ann.messageText.slice(0, 100),
+          selected: false,
+          onToggle: () => undefined,
+          academicDetail: {
+            kind: 'announcement',
+            courseId: c.courseId,
+            courseName: c.name,
+            title: ann.title,
+            subtitle: ann.authorName,
+            bodyText: ann.messageText,
+            htmlUrl: ann.htmlUrl,
+            metaRows: [
+              { label: '所属课程', value: c.name },
+              ...(ann.authorName ? [{ label: '发布人', value: ann.authorName }] : []),
+              ...(ann.postedAt ? [{ label: '发布时间', value: formatDate(ann.postedAt, { includeTime: true }) }] : [])
+            ]
+          }
+        }))
+      })
+    }
+
+    const gradeSummary = academics?.gradeSummary
+    const gradeItems = gradeSummary?.items || []
+    if (
+      gradeSummary &&
+      (gradeItems.length > 0 ||
+        gradeSummary.currentScore != null ||
+        gradeSummary.finalScore != null)
+    ) {
+      const totalLabel =
+        gradeSummary.currentScore != null
+          ? `${gradeSummary.currentScore}${gradeSummary.currentGrade ? ` (${gradeSummary.currentGrade})` : ''}`
+          : undefined
+      categories.push({
+        id: 'grades',
+        name: '成绩概览',
+        icon: 'assignment',
+        badge: totalLabel || `${gradeItems.length}`,
+        itemUnit: '项成绩',
+        readOnly: true,
+        state: 'none',
+        onToggle: () => undefined,
+        items: gradeItems.map(g => {
+          const scoreStr =
+            g.score != null
+              ? `${g.score}/${g.pointsPossible ?? '-'}`
+              : g.workflowState === 'submitted'
+                ? '已提交待批改'
+                : '未评分'
+          const flags = [g.late ? '迟交' : '', g.missing ? '缺交' : ''].filter(Boolean).join(' · ')
+          const commentsText = (g.comments || [])
+            .map(cm => `${cm.authorName || '教师'}：${cm.comment}`)
+            .join('\n\n')
+          return {
+            id: `canvas_grade_${c.courseId}_${g.assignmentId}`,
+            name: g.name,
+            type: scoreStr,
+            date: g.dueAt ? formatDate(g.dueAt) : undefined,
+            details: [scoreStr, flags].filter(Boolean).join(' · '),
+            selected: false,
+            onToggle: () => undefined,
+            academicDetail: {
+              kind: 'grade',
+              courseId: c.courseId,
+              courseName: c.name,
+              title: g.name,
+              subtitle: flags || undefined,
+              bodyText: commentsText || '（暂无教师评语）',
+              htmlUrl: g.htmlUrl,
+              metaRows: [
+                { label: '所属课程', value: c.name },
+                { label: '得分', value: scoreStr },
+                ...(gradeSummary.currentScore != null
+                  ? [{ label: '课程当前总评', value: String(gradeSummary.currentScore) }]
+                  : []),
+                ...(flags ? [{ label: '状态标记', value: flags }] : []),
+                ...(g.dueAt ? [{ label: '截止时间', value: formatDate(g.dueAt, { includeTime: true }) }] : [])
+              ]
+            }
+          }
+        })
+      })
+    }
+
+    const discCount = academics?.discussions?.length || 0
+    const quizCount = academics?.quizzes?.length || 0
+    if (discCount + quizCount > 0) {
+      const combinedItems: NetdiskFileItem[] = [
+        ...(academics?.discussions || []).map(d => ({
+          id: `canvas_disc_${c.courseId}_${d.id}`,
+          name: `${d.pinned ? '[置顶] ' : ''}${d.title}`,
+          type: `讨论 · ${d.replyCount}回复`,
+          date: d.lastReplyAt || d.postedAt ? formatDate(d.lastReplyAt || d.postedAt || '') : undefined,
+          details: d.messageText.slice(0, 100),
+          selected: false,
+          onToggle: () => undefined,
+          academicDetail: {
+            kind: 'discussion' as const,
+            courseId: c.courseId,
+            courseName: c.name,
+            title: d.title,
+            subtitle: `${d.replyCount} 条回复`,
+            bodyText: d.messageText,
+            htmlUrl: d.htmlUrl,
+            metaRows: [
+              { label: '所属课程', value: c.name },
+              ...(d.authorName ? [{ label: '发起人', value: d.authorName }] : []),
+              { label: '回复数', value: `${d.replyCount}` },
+              ...(d.lastReplyAt
+                ? [{ label: '最新回复', value: formatDate(d.lastReplyAt, { includeTime: true }) }]
+                : [])
+            ]
+          }
+        })),
+        ...(academics?.quizzes || []).map(q => ({
+          id: `canvas_quiz_${c.courseId}_${q.id}`,
+          name: q.title,
+          type: q.questionCount ? `测验 · ${q.questionCount}题` : '测验',
+          date: q.dueAt ? formatDate(q.dueAt, { includeTime: true }) : undefined,
+          details: [
+            q.questionCount ? `${q.questionCount} 题` : '',
+            q.pointsPossible != null ? `满分 ${q.pointsPossible}` : ''
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          selected: false,
+          onToggle: () => undefined,
+          academicDetail: {
+            kind: 'quiz' as const,
+            courseId: c.courseId,
+            courseName: c.name,
+            title: q.title,
+            subtitle: q.pointsPossible != null ? `满分 ${q.pointsPossible}` : undefined,
+            bodyText: q.descriptionText || '（该测验暂无文字说明）',
+            htmlUrl: q.htmlUrl,
+            metaRows: [
+              { label: '所属课程', value: c.name },
+              ...(q.questionCount != null ? [{ label: '题目数量', value: `${q.questionCount} 题` }] : []),
+              ...(q.pointsPossible != null ? [{ label: '满分', value: `${q.pointsPossible}` }] : []),
+              ...(q.timeLimit ? [{ label: '限时', value: `${q.timeLimit} 分钟` }] : []),
+              ...(q.dueAt ? [{ label: '截止时间', value: formatDate(q.dueAt, { includeTime: true }) }] : [])
+            ]
+          }
+        }))
+      ]
+      categories.push({
+        id: 'discussionsAndQuizzes',
+        name: '讨论与测验',
+        icon: 'assignment',
+        badge: `${combinedItems.length}`,
+        itemUnit: '项内容',
+        readOnly: true,
+        state: 'none',
+        onToggle: () => undefined,
+        items: combinedItems
+      })
+    }
+
+    const pageItemsList: NetdiskFileItem[] = [
+      ...(academics?.syllabusText?.trim()
+        ? [{
+            id: `canvas_syllabus_${c.courseId}`,
+            name: '课程教学大纲',
+            type: '大纲',
+            details: academics.syllabusText.slice(0, 100),
+            selected: false,
+            onToggle: () => undefined,
+            academicDetail: {
+              kind: 'page' as const,
+              courseId: c.courseId,
+              courseName: c.name,
+              title: '课程教学大纲',
+              bodyText: academics.syllabusText,
+              htmlUrl: academics.syllabusHtmlUrl,
+              metaRows: [{ label: '所属课程', value: c.name }]
+            }
+          }]
+        : []),
+      ...(academics?.pages || []).map(p => ({
+        id: `canvas_page_${c.courseId}_${p.url}`,
+        name: p.title,
+        type: '页面',
+        date: p.updatedAt ? formatDate(p.updatedAt) : undefined,
+        selected: false,
+        onToggle: () => undefined,
+        academicDetail: {
+          kind: 'page' as const,
+          courseId: c.courseId,
+          courseName: c.name,
+          title: p.title,
+          pageUrl: p.url,
+          htmlUrl: p.htmlUrl,
+          metaRows: [
+            { label: '所属课程', value: c.name },
+            ...(p.updatedAt ? [{ label: '更新时间', value: formatDate(p.updatedAt, { includeTime: true }) }] : [])
+          ]
+        }
+      }))
+    ]
+    if (pageItemsList.length > 0) {
+      categories.push({
+        id: 'pages',
+        name: '课程页面',
+        icon: 'file',
+        badge: `${pageItemsList.length}`,
+        itemUnit: '篇页面',
+        readOnly: true,
+        state: 'none',
+        onToggle: () => undefined,
+        items: pageItemsList
+      })
+    }
+
+    const handleCourseEnter = () => {
+      requestScan()
+      void doLoadCourseAcademics?.(c.courseId)
+    }
+
     return {
       id: c.courseId,
       name: c.name,
@@ -519,13 +769,10 @@ export function buildNetdiskCourses(opts: BuildNetdiskCoursesOptions): NetdiskCo
         toggleCourse(c.courseId)
       },
       onToggleCategory: (catId, on) => toggleCourseCategory(c.courseId, catId, on),
-      onEnter: requestScan,
+      onEnter: handleCourseEnter,
       onVisible: requestScan,
       isLoading: scanningCourseIds[c.courseId] || scanningVideoCourseIds[c.courseId],
-      summary: courseStats && (courseStats.done > 0 || courseStats.active > 0 || courseStats.failed > 0)
-        ? { done: courseStats.done, downloading: courseStats.active, errors: courseStats.failed, inflight: courseStats.inflight, total: courseStats.total }
-        : undefined,
-      perspective: isAudioOnly ? 'audio' : videoPerspectivePreference,
+      perspective: isAudioOnly ? 'audio' : effectivePerspective,
       onPerspectiveChange: p => handleVideoPerspective(c.courseId, p),
       onDownload: () => void onDownload()
     }

@@ -59,6 +59,18 @@ export interface LecturePreviewMeta {
   candidateFileNames: string[]
 }
 
+export interface AcademicItemDetail {
+  kind: 'announcement' | 'grade' | 'discussion' | 'quiz' | 'page'
+  courseId?: number
+  courseName: string
+  title: string
+  subtitle?: string
+  bodyText?: string
+  htmlUrl?: string
+  pageUrl?: string
+  metaRows?: Array<{ label: string; value: string }>
+}
+
 export interface NetdiskFileItem {
   id: string
   name: string
@@ -75,6 +87,7 @@ export interface NetdiskFileItem {
   details?: string
   assignmentMeta?: AssignmentItemMeta
   lecturePreview?: LecturePreviewMeta
+  academicDetail?: AcademicItemDetail
 }
 
 export interface NetdiskCategoryItem {
@@ -94,6 +107,8 @@ export interface NetdiskCategoryItem {
   renderExtra?: React.ReactNode
   disabled?: boolean
   disabledReason?: string
+  /** 只读信息分组（如课程公告/成绩概览/讨论与测验/课程页面），隐藏下载勾选框 */
+  readOnly?: boolean
 }
 
 /** 规范化解析分类所属的动作岛芯片（唯一事实来源，避免模糊嗅探错误分类） */

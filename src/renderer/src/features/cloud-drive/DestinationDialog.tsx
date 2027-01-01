@@ -2,14 +2,32 @@ import { useState } from 'react'
 import { validateCloudOperation, type CloudConflict, type CloudEntry, type CloudOperationKind } from '@shared/cloud-drive'
 import { Button, Dialog } from '../../components/ui'
 import { DropdownSelect, type DropdownOption } from '../../components/widgets'
-import { useDirectory } from './useDirectory'
+import { createDirectoryCache } from './directory-cache'
+import { DirectoryCacheContext, useDirectory } from './useDirectory'
 
 const conflictOptions: DropdownOption<CloudConflict>[] = [
   { value: 'ask', label: '报告冲突，保留现有项目' },
   { value: 'rename', label: '自动重命名新项目' }
 ]
 
-export function DestinationDialog({
+export function DestinationDialog(props: {
+  kind: CloudOperationKind
+  entries: CloudEntry[]
+  initialPath: string[]
+  busy: boolean
+  error?: string
+  onClose: () => void
+  onConfirm: (path: string[], conflict: CloudConflict) => void
+}) {
+  const [cache] = useState(createDirectoryCache)
+  return (
+    <DirectoryCacheContext.Provider value={cache}>
+      <DestinationDialogContent {...props} />
+    </DirectoryCacheContext.Provider>
+  )
+}
+
+function DestinationDialogContent({
   kind,
   entries,
   initialPath,

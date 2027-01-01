@@ -13,7 +13,7 @@
 import type Electron from 'electron'
 import { createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { writeFile as writeFileAsync } from 'node:fs/promises'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as cheerio from 'cheerio'
 import type {
@@ -24,6 +24,7 @@ import type {
 } from '../../shared/types'
 import { CANVAS_BASE_URL } from '../../shared/types'
 import { safeFetch } from './safe-fetch'
+import { getNextUrl } from './api'
 import { sanitizeFsName, formatBytes, buildCloudRemoteSegments, resolveArchiveFolderSegments } from '../../shared/utils'
 
 /** 将 HTML 题目要求转为整洁的 Markdown 格式文本 */
@@ -200,14 +201,41 @@ export function extractTeacherAttachmentsFromHtml(html?: string): CanvasAssignme
   }
 }
 
-/** 解析 Canvas HTTP Link 响应头中的下一页链接 */
-function parseCanvasNextLink(linkHeader: string | null): string | null {
-  if (!linkHeader) return null
-  for (const part of linkHeader.split(',')) {
-    const m = part.match(/<([^>]+)>\s*;\s*rel="next"/i)
-    if (m?.[1]) return m[1]
-  }
-  return null
+/** 为同目录下的附件/提交文件去重文件名（重名时在扩展名前附加 _fileId，避免静默覆盖或跳过） */
+export function deduplicateAssignmentFiles(files: CanvasAssignmentFile[]): CanvasAssignmentFile[] {
+  const used = new Map<string, number>()
+  return files.map((file, idx) => {
+    const clean = sanitizeFsName(file.name || `file_${file.id || idx + 1}`)
+    const lower = clean.toLowerCase()
+    const count = used.get(lower) ?? 0
+    if (count === 0) {
+      used.set(lower, 1)
+      return { ...file, name: clean }
+    }
+    const ext = extname(clean)
+    const stem = ext ? clean.slice(0, -ext.length) : clean
+    const suffix = file.id ? `_${file.id}` : `_${count + 1}`
+    let candidate = sanitizeFsName(`${stem}${suffix}${ext}`)
+    let bump = 2
+    while (used.has(candidate.toLowerCase())) {
+      candidate = sanitizeFsName(`${stem}${suffix}_${bump++}${ext}`)
+    }
+    used.set(lower, count + 1)
+    used.set(candidate.toLowerCase(), 1)
+    return { ...file, name: candidate }
+  })
+}
+
+async function runBounded<T>(items: T[], limit: number, fn: (item: T, index: number) => Promise<void>): Promise<void> {
+  if (items.length === 0) return
+  let nextIdx = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const i = nextIdx++
+      await fn(items[i], i)
+    }
+  })
+  await Promise.all(workers)
 }
 
 /** 获取单门课程的全部作业列表（支持 Link 分页，包含题目描述、附件、学生本人提交、打分与评语） */
@@ -217,10 +245,13 @@ export async function fetchCourseAssignments(
 ): Promise<CanvasAssignmentItem[]> {
   try {
     const items: Array<Record<string, unknown>> = []
+    const seenUrls = new Set<string>()
     let nextUrl: string | null =
       `${CANVAS_BASE_URL}/api/v1/courses/${courseId}/assignments?include[]=submission&include[]=submission_comments&include[]=attachments&per_page=100`
     let pageCount = 0
     while (nextUrl && pageCount < 20) {
+      if (seenUrls.has(nextUrl)) break
+      seenUrls.add(nextUrl)
       pageCount++
       const resp = await safeFetch(ses, nextUrl, {
         method: 'GET',
@@ -238,7 +269,7 @@ export async function fetchCourseAssignments(
       if (Array.isArray(pageItems)) {
         items.push(...pageItems)
       }
-      nextUrl = typeof resp.headers?.get === 'function' ? parseCanvasNextLink(resp.headers.get('link')) : null
+      nextUrl = typeof resp.headers?.get === 'function' ? getNextUrl(resp.headers.get('link'), CANVAS_BASE_URL) : null
     }
     if (items.length === 0) return []
 
@@ -309,16 +340,16 @@ export async function fetchCourseAssignments(
         id: Number(raw.id),
         name: sanitizeFsName(String(raw.name || `作业_${raw.id}`)),
         dueAt: raw.due_at ? String(raw.due_at) : undefined,
-        pointsPossible: raw.points_possible !== undefined ? Number(raw.points_possible) : undefined,
+        pointsPossible: raw.points_possible != null ? Number(raw.points_possible) : undefined,
         hasSubmission,
         submittedAt: sub.submitted_at ? String(sub.submitted_at) : undefined,
-        submissionScore: sub.score !== undefined ? Number(sub.score) : undefined,
-        submissionGrade: sub.grade !== undefined ? String(sub.grade) : undefined,
+        submissionScore: sub.score != null ? Number(sub.score) : undefined,
+        submissionGrade: sub.grade != null ? String(sub.grade) : undefined,
         submissionBody,
         htmlUrl: raw.html_url ? String(raw.html_url) : undefined,
         descriptionHtml: raw.description ? String(raw.description) : undefined,
-        teacherAttachments,
-        submissionFiles,
+        teacherAttachments: deduplicateAssignmentFiles(teacherAttachments),
+        submissionFiles: deduplicateAssignmentFiles(submissionFiles),
         comments
       }
     })
@@ -346,12 +377,14 @@ async function downloadSingleFile(
   const partPath = `${destPath}.part`
   let lastErr: unknown
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 60_000)
     try {
-      const resp = await ses.fetch(url, { signal: controller.signal })
+      const resp = await safeFetch(ses, url, undefined, 2, 60_000)
       if (!resp.ok) {
         throw new Error(`下载文件失败: HTTP ${resp.status}`)
+      }
+      const contentLen = Number(typeof resp.headers?.get === 'function' ? resp.headers.get('content-length') || 0 : 0)
+      if (Number.isFinite(contentLen) && contentLen > MAX_ASSIGNMENT_ATTACHMENT_BYTES) {
+        throw new Error('附件大小超过安全上限（512MB）')
       }
       if (resp.body && typeof resp.body.getReader === 'function') {
         const reader = resp.body.getReader()
@@ -364,7 +397,6 @@ async function downloadSingleFile(
             if (!value || value.byteLength === 0) continue
             written += value.byteLength
             if (written > MAX_ASSIGNMENT_ATTACHMENT_BYTES) {
-              controller.abort()
               throw new Error('附件大小超过安全上限（512MB）')
             }
             const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
@@ -401,8 +433,6 @@ async function downloadSingleFile(
         if (/HTTP 4\d\d/.test(msg) && !/HTTP 429|HTTP 408/.test(msg)) break
         await new Promise(r => setTimeout(r, 400 * attempt))
       }
-    } finally {
-      clearTimeout(timer)
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || '下载文件失败'))
@@ -444,6 +474,14 @@ export async function downloadAssignmentArchive(
     const dlAtt = options?.downloadAttachments ?? true
     const dlSub = options?.downloadSubmissions ?? true
 
+    const teacherAttachments = deduplicateAssignmentFiles(assignment.teacherAttachments)
+    const submissionFiles = deduplicateAssignmentFiles(assignment.submissionFiles)
+    const normalizedAssignment: CanvasAssignmentItem = {
+      ...assignment,
+      teacherAttachments,
+      submissionFiles
+    }
+
     mkdirSync(outDir, { recursive: true })
     const failures: string[] = []
 
@@ -451,40 +489,42 @@ export async function downloadAssignmentArchive(
     if (exportMd) {
       onProgress?.(`生成说明文档: ${assignment.name}`)
       const mdPath = join(outDir, '作业说明与评语.md')
-      const mdContent = compileAssignmentMarkdown(assignment)
+      const mdContent = compileAssignmentMarkdown(normalizedAssignment)
       writeFileSync(mdPath, mdContent, 'utf-8')
     }
 
-    // 2. 下载题目附件
-    if (dlAtt && assignment.teacherAttachments.length > 0) {
+    // 2. 并发下载题目附件（上限 3）
+    if (dlAtt && teacherAttachments.length > 0) {
       const attDir = join(outDir, 'attachments')
       mkdirSync(attDir, { recursive: true })
-      for (let i = 0; i < assignment.teacherAttachments.length; i++) {
-        const att = assignment.teacherAttachments[i]
-        onProgress?.(`下载题目附件 (${i + 1}/${assignment.teacherAttachments.length}): ${att.name}`)
+      let attDone = 0
+      await runBounded(teacherAttachments, 3, async (att) => {
+        onProgress?.(`下载题目附件 (${attDone + 1}/${teacherAttachments.length}): ${att.name}`)
         const dest = join(attDir, att.name)
         await downloadSingleFile(ses, att.url, dest, conflictStrategy).catch(e => {
           const msg = e instanceof Error ? e.message : String(e)
           console.warn(`[assignment] 附件 ${att.name} 下载异常:`, e)
           failures.push(`题目附件 ${att.name} 下载失败: ${msg}`)
         })
-      }
+        attDone++
+      })
     }
 
-    // 3. 下载学生本人提交原件
-    if (dlSub && assignment.submissionFiles.length > 0) {
+    // 3. 并发下载学生本人提交原件（上限 3）
+    if (dlSub && submissionFiles.length > 0) {
       const subDir = join(outDir, 'submissions')
       mkdirSync(subDir, { recursive: true })
-      for (let i = 0; i < assignment.submissionFiles.length; i++) {
-        const sub = assignment.submissionFiles[i]
-        onProgress?.(`下载提交原件 (${i + 1}/${assignment.submissionFiles.length}): ${sub.name}`)
+      let subDone = 0
+      await runBounded(submissionFiles, 3, async (sub) => {
+        onProgress?.(`下载提交原件 (${subDone + 1}/${submissionFiles.length}): ${sub.name}`)
         const dest = join(subDir, sub.name)
         await downloadSingleFile(ses, sub.url, dest, conflictStrategy).catch(e => {
           const msg = e instanceof Error ? e.message : String(e)
           console.warn(`[assignment] 提交原件 ${sub.name} 下载异常:`, e)
           failures.push(`提交原件 ${sub.name} 下载失败: ${msg}`)
         })
-      }
+        subDone++
+      })
     }
 
     // 4. 若传入 cloudUserToken，同步转存作业归档至交大云盘
@@ -515,31 +555,33 @@ export async function downloadAssignmentArchive(
           }
         }
 
-        if (dlAtt && assignment.teacherAttachments.length > 0) {
+        if (dlAtt && teacherAttachments.length > 0) {
           const attDir = join(outDir, 'attachments')
           if (existsSync(attDir)) {
-            for (let i = 0; i < assignment.teacherAttachments.length; i++) {
-              const att = assignment.teacherAttachments[i]
+            let upDone = 0
+            await runBounded(teacherAttachments, 3, async (att) => {
               const dest = join(attDir, att.name)
               if (existsSync(dest)) {
-                onProgress?.(`转存题目附件到云盘 (${i + 1}/${assignment.teacherAttachments.length}): ${att.name}`)
+                onProgress?.(`转存题目附件到云盘 (${upDone + 1}/${teacherAttachments.length}): ${att.name}`)
                 await uploadChecked(att.name, dest, `${remoteAssignDir}/attachments/${att.name}`)
               }
-            }
+              upDone++
+            })
           }
         }
 
-        if (dlSub && assignment.submissionFiles.length > 0) {
+        if (dlSub && submissionFiles.length > 0) {
           const subDir = join(outDir, 'submissions')
           if (existsSync(subDir)) {
-            for (let i = 0; i < assignment.submissionFiles.length; i++) {
-              const sub = assignment.submissionFiles[i]
+            let upDone = 0
+            await runBounded(submissionFiles, 3, async (sub) => {
               const dest = join(subDir, sub.name)
               if (existsSync(dest)) {
-                onProgress?.(`转存提交原件到云盘 (${i + 1}/${assignment.submissionFiles.length}): ${sub.name}`)
+                onProgress?.(`转存提交原件到云盘 (${upDone + 1}/${submissionFiles.length}): ${sub.name}`)
                 await uploadChecked(sub.name, dest, `${remoteAssignDir}/submissions/${sub.name}`)
               }
-            }
+              upDone++
+            })
           }
         }
       } catch (cloudErr) {

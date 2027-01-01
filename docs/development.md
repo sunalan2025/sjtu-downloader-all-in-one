@@ -27,9 +27,10 @@ npm ci
 npm --prefix website ci
 # 使用已安装的 Chrome/Chromium，或先安装 Playwright Chromium
 UI_TEST_BROWSER=/usr/bin/chromium npm --prefix website run capture:desktop
+UI_TEST_BROWSER=/usr/bin/chromium npm --prefix website run capture:android
 ```
 
-维护入口为 `website/scripts/capture-desktop.mjs` 和 `desktop-fixture.mjs`。图片写入 `docs/images/desktop/`；更新应用界面后可重新生成，确认截图无真实个人信息，再提交文档图片。截图用于说明界面，不代替真实学校账号的功能验证。
+维护入口为 `website/scripts/capture-desktop.mjs`、`website/scripts/desktop-fixture.mjs` 和 `website/scripts/capture-android.mjs`。图片分别写入 `docs/images/desktop/` 与 `docs/images/android/`；更新应用界面后可重新生成，确认截图无真实个人信息，再提交文档图片。截图用于说明界面，不代替真实学校账号的功能验证。
 
 ## 介绍网站
 

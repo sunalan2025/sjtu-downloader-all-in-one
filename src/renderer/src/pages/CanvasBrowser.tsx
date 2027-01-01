@@ -8,6 +8,8 @@ import { useShallow } from 'zustand/shallow'
 import { Spinner } from '../components/Spinner'
 import { prefetchCanvasCourses } from '../services/prefetch'
 import { useRelogin, usePendingCourseJump } from '../hooks/useSharedBrowserHooks'
+import { useToast } from '../hooks/useToast'
+import { Toast } from '../components/Toast'
 import {
   DropdownSelect,
   GlobalCtrlButton,
@@ -16,9 +18,9 @@ import {
 import {
   NetdiskCourseExplorer,
   type NetdiskNavState,
-  type NetdiskCourseItem
+  type NetdiskCourseItem,
+  type VideoPerspective
 } from '../components/NetdiskCourseExplorer'
-import { applyVideoPerspectivePreference } from '../download/perspective'
 import {
   canvasFileTaskId as fileTaskId,
   canvasAssignmentTaskId as assignmentTaskId,
@@ -43,29 +45,27 @@ import {
   handleDownloadSingleFile,
   handleDownloadSingleVideo,
   handleDownloadSingle,
-  executeCanvasDownload
+  executeCanvasDownload,
+  resolveEffectiveCourseVideoPrefs
 } from './canvas/canvas-download-actions'
 
-import { buildNetdiskCourses } from './canvas/canvas-course-mapper'
-import type { DownloadProgress } from '@shared/types'
+import { buildNetdiskCourses, type CanvasCourseAcademicsBundle } from './canvas/canvas-course-mapper'
+import { CanvasInboxDrawer } from './canvas/CanvasInboxDrawer'
 
 export type { CourseData }
 export { pptPdfTaskId, buildPptPdfItems }
 
-const EMPTY_PROGRESS: Record<string, DownloadProgress> = {}
-
-export function CanvasBrowser(props?: { isActive?: boolean }) {
-  const isActiveView = props?.isActive !== false
+export function CanvasBrowser(_props?: { isActive?: boolean }) {
+  const { toast, showToast, hideToast } = useToast(3000)
   // PERF [split]: 3 separate subscriptions to minimize re-render scope
   // Group 1: rarely-changing state (courses, scan results, config)
   const {
-    downloadMode, canvasCourses, canvasScanState, canvasScanMessage,
+    canvasCourses, canvasScanState, canvasScanMessage,
     canvasCourseData,
     canvasLectures, canvasModuleVideos, canvasCourseCategorySelections,
-    courseViewMode, canvasGroupByTerm, cloudLinkedIds, videoQualityOption,
+    courseViewMode, canvasGroupByTerm, videoQualityOption,
     videoPerspectivePreference
   } = useAppStore(useShallow(s => ({
-    downloadMode: s.downloadMode,
     canvasCourses: s.canvasCourses,
     canvasScanState: s.canvasScanState,
     canvasScanMessage: s.canvasScanMessage,
@@ -75,10 +75,8 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
     canvasCourseCategorySelections: s.canvasCourseCategorySelections,
     courseViewMode: s.courseViewMode,
     canvasGroupByTerm: s.canvasGroupByTerm,
-    cloudLinkedIds: s.cloudLinkedIds,
     videoQualityOption: s.videoQualityOption,
-    videoPerspectivePreference: s.videoPerspectivePreference,
-    canvasExportAiTranscript: s.canvasExportAiTranscript
+    videoPerspectivePreference: s.videoPerspectivePreference
   })))
   const setCourseViewMode = useAppStore(s => s.setCourseViewMode)
   const setCanvasGroupByTerm = useAppStore(s => s.setCanvasGroupByTerm)
@@ -117,8 +115,30 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
   const [scanningCourseIds, setScanningCourseIds] = useState<Record<number, boolean>>({})
   const [scanningVideoCourseIds, setScanningVideoCourseIds] = useState<Record<number, boolean>>({})
   const [videoScanWarnings, setVideoScanWarnings] = useState<Record<number, string>>({})
+  const [coursePerspectiveOverrides, setCoursePerspectiveOverrides] = useState<Record<number, VideoPerspective>>({})
+  const [academicsByCourse, setAcademicsByCourse] = useState<Record<number, CanvasCourseAcademicsBundle>>({})
+  const [inboxOpen, setInboxOpen] = useState(false)
+  const [unreadInboxCount, setUnreadInboxCount] = useState(0)
+  const academicsInFlightRef = useRef<Set<number>>(new Set())
+  const academicsLoadedRef = useRef<Set<number>>(new Set())
+  const coursePerspectiveOverridesRef = useRef(coursePerspectiveOverrides)
+  coursePerspectiveOverridesRef.current = coursePerspectiveOverrides
+
+  const getCourseVideoPrefs = useCallback((courseId: number) => resolveEffectiveCourseVideoPrefs(
+    videoQualityOption,
+    videoPerspectivePreference,
+    coursePerspectiveOverrides[courseId]
+  ), [videoQualityOption, videoPerspectivePreference, coursePerspectiveOverrides])
+
+  const handleDownloadSingleVideoForCourse = useCallback(
+    (courseId: number, lectureNum: number, stream: 'teacher' | 'ppt') =>
+      handleDownloadSingleVideo(courseId, lectureNum, stream, coursePerspectiveOverridesRef.current[courseId]),
+    []
+  )
 
   const scanStartedRef = useRef(false)
+  const isMountedRef = useRef(true)
+  const scanGenRef = useRef(0)
   const scanningVideoInFlightRef = useRef<Set<number>>(new Set())
   const scannedVideoCourseIdsRef = useRef<Set<number>>(new Set())
   const scanningFilesInFlightRef = useRef<Set<number>>(new Set())
@@ -130,20 +150,27 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
     scanQueueRef.current = new CanvasScanQueue(4, 30, 2)
   }
 
-  // 卸载时清空后台队列
+  // 卸载时清空后台队列并标记未挂载（不在 cleanup 递增 scanGenRef，避免 React StrictMode
+  // 模拟卸载/重挂载时丢弃首次挂载已发起的在途扫描结果；仅在显式刷新时递增）
   useEffect(() => {
+    isMountedRef.current = true
+    const queue = scanQueueRef.current
     return () => {
-      scanQueueRef.current?.clear()
+      isMountedRef.current = false
+      queue?.clear()
     }
   }, [])
 
   const doScanFiles = useCallback(async (courseId: number): Promise<void> => {
+    const { canvasCourseData } = useAppStore.getState()
     if (canvasCourseData[courseId]) return
     if (scanningFilesInFlightRef.current.has(courseId)) return
+    const gen = scanGenRef.current
     scanningFilesInFlightRef.current.add(courseId)
     setScanningCourseIds(prev => ({ ...prev, [courseId]: true }))
     try {
       const r = await window.api.canvas.scanCourse(courseId)
+      if (!isMountedRef.current || scanGenRef.current !== gen) return
       if (r.ok && r.files) {
         setCanvasCourseData(courseId, buildCourseData(r))
         scannedFilesCourseIdsRef.current.add(courseId)
@@ -151,21 +178,27 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
     } catch { /* ignore */ }
     finally {
       scanningFilesInFlightRef.current.delete(courseId)
-      setScanningCourseIds(prev => ({ ...prev, [courseId]: false }))
+      if (isMountedRef.current) {
+        setScanningCourseIds(prev => ({ ...prev, [courseId]: false }))
+      }
     }
-  }, [canvasCourseData, setCanvasCourseData])
+  }, [setCanvasCourseData])
 
   const doClassVideoScan = useCallback(async (courseId: number, force = false): Promise<void> => {
     // Persisted empty/partial results are display caches, not proof that every
     // source succeeded. Revalidate once when this course enters the scan queue,
     // and never lock out rescanning if lectures were cleared from store.
+    const { canvasLectures } = useAppStore.getState()
     const hasLectures = canvasLectures[courseId] !== undefined
     if (scanningVideoInFlightRef.current.has(courseId) || (!force && hasLectures && scannedVideoCourseIdsRef.current.has(courseId))) return
+    const gen = scanGenRef.current
     scanningVideoInFlightRef.current.add(courseId)
     setScanningVideoCourseIds(prev => ({ ...prev, [courseId]: true }))
     try {
       const r = await window.api.canvas.classVideoScan(courseId)
-      setVideoScanWarnings(prev => ({ ...prev, [courseId]: r.warning || r.error || '' }))
+      if (!isMountedRef.current || scanGenRef.current !== gen) return
+      const warnings: string[] = []
+      if (r.warning || r.error) warnings.push(r.warning || r.error || '')
       if (r.ok) {
         setCanvasLectures(courseId, r.lectures ?? [])
         setCanvasTeachers(courseId, r.teachers ?? [])
@@ -175,22 +208,32 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
         scannedVideoCourseIdsRef.current.add(courseId)
       }
       const mv = await window.api.canvas.moduleVideoScan(courseId)
+      if (!isMountedRef.current || scanGenRef.current !== gen) return
       if (mv.ok) {
         setCanvasModuleVideos(courseId, { iframes: mv.tasks ?? [], extTools: mv.extTools ?? [], extUrls: mv.extUrls ?? [] })
+      } else if (mv.error) {
+        warnings.push(mv.error)
       }
+      setVideoScanWarnings(prev => ({ ...prev, [courseId]: warnings.filter(Boolean).join('；') }))
     } catch {
-      setVideoScanWarnings(prev => ({ ...prev, [courseId]: '课堂视频扫描失败，请刷新重试' }))
+      if (isMountedRef.current && scanGenRef.current === gen) {
+        setVideoScanWarnings(prev => ({ ...prev, [courseId]: '课堂视频扫描失败，请刷新重试' }))
+      }
     } finally {
       scanningVideoInFlightRef.current.delete(courseId)
-      setScanningVideoCourseIds(prev => ({ ...prev, [courseId]: false }))
+      if (isMountedRef.current) {
+        setScanningVideoCourseIds(prev => ({ ...prev, [courseId]: false }))
+      }
     }
-  }, [canvasLectures, setCanvasLectures, setCanvasTeachers, setCanvasLtiToken, setCanvasSelectedTeachers, setCanvasModuleVideos])
+  }, [setCanvasLectures, setCanvasTeachers, setCanvasLtiToken, setCanvasSelectedTeachers, setCanvasModuleVideos])
 
   const retryVideoScans = (): void => {
     const ids = navState.level === 'root'
       ? filteredCourses.filter(course => videoScanWarnings[course.courseId]).map(course => course.courseId)
       : [Number(navState.courseId)]
     for (const courseId of ids) {
+      if (scanningVideoInFlightRef.current.has(courseId)) continue
+      scanQueueRef.current?.promote(courseId)
       scanQueueRef.current?.retry({
         courseId, priority: 'high', scanFiles: async () => {},
         scanVideos: id => doClassVideoScan(id, true)
@@ -245,9 +288,67 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
     return list
   }, [canvasCourses, selectedTerm, searchQuery])
 
-  const loadCourses = useCallback(async (): Promise<void> => {
+  const doLoadCourseAcademics = useCallback(async (courseId: number): Promise<void> => {
+    if (!window.api?.canvas?.listAnnouncements) return
+    if (academicsLoadedRef.current.has(courseId) || academicsInFlightRef.current.has(courseId)) return
+    const gen = scanGenRef.current
+    academicsInFlightRef.current.add(courseId)
+    try {
+      const [annRes, gradeRes, discRes, quizRes, pageRes, syllabusRes] = await Promise.all([
+        window.api.canvas.listAnnouncements([courseId]).catch(() => ({ ok: false, items: [] })),
+        window.api.canvas.getGrades(courseId).catch(() => ({ ok: false, grades: [] })),
+        window.api.canvas.listDiscussions(courseId).catch(() => ({ ok: false, items: [] })),
+        window.api.canvas.listQuizzes(courseId).catch(() => ({ ok: false, items: [] })),
+        window.api.canvas.listPages(courseId).catch(() => ({ ok: false, items: [] })),
+        window.api.canvas.getSyllabus
+          ? window.api.canvas.getSyllabus(courseId).catch(() => ({ ok: false, text: '', htmlUrl: '' }))
+          : Promise.resolve({ ok: false, text: '', htmlUrl: '' })
+      ])
+      if (!isMountedRef.current || scanGenRef.current !== gen) return
+      academicsLoadedRef.current.add(courseId)
+      setAcademicsByCourse(prev => ({
+        ...prev,
+        [courseId]: {
+          announcements: annRes.ok ? annRes.items : [],
+          gradeSummary: gradeRes.ok ? gradeRes.grades?.[0] : undefined,
+          discussions: discRes.ok ? discRes.items : [],
+          quizzes: quizRes.ok ? quizRes.items : [],
+          pages: pageRes.ok ? pageRes.items : [],
+          syllabusText: syllabusRes.ok && syllabusRes.text ? syllabusRes.text : undefined,
+          syllabusHtmlUrl: syllabusRes.ok && syllabusRes.htmlUrl ? syllabusRes.htmlUrl : undefined,
+          loaded: true
+        }
+      }))
+    } finally {
+      academicsInFlightRef.current.delete(courseId)
+    }
+  }, [])
+
+  const loadCourses = useCallback(async (refresh = false): Promise<void> => {
+    if (refresh) {
+      scanGenRef.current++
+      scanQueueRef.current?.clear()
+      academicsLoadedRef.current.clear()
+      academicsInFlightRef.current.clear()
+      setAcademicsByCourse({})
+    }
     await prefetchCanvasCourses()
   }, [])
+
+  // 轻量读取未读课程消息数量（仅触发一次，避免频繁请求）
+  useEffect(() => {
+    if (canvasCourses.length === 0 || !window.api?.canvas?.listInbox) return
+    let active = true
+    void window.api.canvas
+      .listInbox({ scope: 'unread', limit: 20 })
+      .then(res => {
+        if (active && res.ok) setUnreadInboxCount(res.unreadCount || 0)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [canvasCourses.length])
 
   useEffect(() => {
     if (scanStartedRef.current) return
@@ -356,7 +457,7 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
   }, [])
 
   // ── 课程已解析任务 id 派生 ──
-  const courseTaskIds = useCallback((courseId: number): {
+  const courseTaskIds = useCallback((courseId: number, overridePerspective?: VideoPerspective): {
     files: string[]; teacher: string[]; ppt: string[]; moduleVideo: string[]; assignments: string[]; pptPdf: string[]; all: string[]
   } => {
     const cd = canvasCourseData[courseId]
@@ -368,15 +469,19 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
       for (const f of cd.moduleFiles) files.push(fileTaskId(courseId, f.fileId))
       for (const f of cd.syllabusFiles) files.push(fileTaskId(courseId, f.fileId))
     }
-    const isAudioOnly = videoQualityOption === 'audio_only' || videoPerspectivePreference === 'audio'
+    const { wantTeacher, wantPpt } = resolveEffectiveCourseVideoPrefs(
+      videoQualityOption,
+      videoPerspectivePreference,
+      overridePerspective ?? coursePerspectiveOverrides[courseId]
+    )
     const teacher: string[] = []
     const ppt: string[] = []
     if (lec) for (const l of lec) {
       if (!l.teacher) continue
-      if (isAudioOnly || videoPerspectivePreference === 'teacher' || videoPerspectivePreference === 'all') {
+      if (wantTeacher) {
         teacher.push(lectureStreamTaskId(courseId, l.lectureNum, 'teacher'))
       }
-      if (!isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')) {
+      if (wantPpt) {
         ppt.push(lectureStreamTaskId(courseId, l.lectureNum, 'ppt'))
       }
     }
@@ -392,12 +497,11 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
         assignments.push(assignmentTaskId(courseId, a.id))
       }
     }
-    const showPptPdf = !isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')
-    const pptPdf = showPptPdf
+    const pptPdf = wantPpt
       ? (lec ?? []).filter(l => l.teacher && !isLegacyCanvasVideo(l.teacher)).map(l => pptPdfTaskId(courseId, l.lectureNum))
       : []
     return { files, teacher, ppt, moduleVideo, assignments, pptPdf, all: [...files, ...teacher, ...ppt, ...moduleVideo, ...assignments, ...pptPdf] }
-  }, [canvasCourseData, canvasLectures, canvasModuleVideos, videoQualityOption, videoPerspectivePreference])
+  }, [canvasCourseData, canvasLectures, canvasModuleVideos, videoQualityOption, videoPerspectivePreference, coursePerspectiveOverrides])
 
   const toggleSelect = useCallback((id: string) => {
     const parsed = parseTaskId(id)
@@ -419,93 +523,99 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
 
   const togglePptItem = useCallback((_courseId: number, id: string) => toggleSelect(id), [toggleSelect])
 
-  /** 单课程的五分类态 + pptPdf + 课程级态 */
+  /** 单课程的五分类态 + pptPdf + 课程级态（按课程自身视角覆盖计算） */
   const courseStates = useCallback((courseId: number) => {
+    const { wantTeacher, wantPpt } = getCourseVideoPrefs(courseId)
     const { files, teacher, ppt, moduleVideo, assignments, pptPdf: pdfIds } = courseTaskIds(courseId)
     const sel = canvasCourseCategorySelections[courseId]
     const f = catStateOf(files, selected, sel?.files)
-    const t = catStateOf(teacher, selected, sel?.teacher)
-    const p = catStateOf(ppt, selected, sel?.ppt)
+    const t: TriState = wantTeacher ? catStateOf(teacher, selected, sel?.teacher) : 'none'
+    const p: TriState = wantPpt ? catStateOf(ppt, selected, sel?.ppt) : 'none'
     const m = catStateOf(moduleVideo, selected, sel?.moduleVideo)
     const a = catStateOf(assignments, selected, sel?.assignments)
-    const pptPdf: TriState = sel?.pptPdf ? 'all' : catStateOf(pdfIds, selected)
+    const pptPdf: TriState = wantPpt ? (sel?.pptPdf ? 'all' : catStateOf(pdfIds, selected)) : 'none'
     const course = combinePptPdf(aggCourseState(f, t, p, m, a), pptPdf)
     return { files: f, teacher: t, ppt: p, moduleVideo: m, assignments: a, pptPdf, course }
-  }, [courseTaskIds, canvasCourseCategorySelections, selected])
+  }, [getCourseVideoPrefs, courseTaskIds, canvasCourseCategorySelections, selected])
 
   const toggleCourseCategory = useCallback((courseId: number, categoryId: string, on: boolean) => {
+    const { wantTeacher, wantPpt } = getCourseVideoPrefs(courseId)
     const { files, teacher, ppt, moduleVideo, assignments, pptPdf } = courseTaskIds(courseId)
     if (categoryId === 'files') {
       setCanvasCourseCategorySelection(courseId, { files: on })
       if (files.length > 0) toggleSelectMany(files, on)
     } else if (categoryId === 'videos') {
-      setCanvasCourseCategorySelection(courseId, { teacher: on, ppt: on, moduleVideo: on })
+      setCanvasCourseCategorySelection(courseId, {
+        teacher: wantTeacher ? on : false,
+        ppt: wantPpt ? on : false,
+        moduleVideo: on
+      })
       const vIds = [...teacher, ...ppt, ...moduleVideo]
       if (vIds.length > 0) toggleSelectMany(vIds, on)
     } else if (categoryId === 'pptPdf') {
-      setCanvasCourseCategorySelection(courseId, { pptPdf: on })
-      toggleSelectMany(pptPdf, on)
+      setCanvasCourseCategorySelection(courseId, { pptPdf: wantPpt ? on : false })
+      toggleSelectMany(pptPdf, wantPpt ? on : false)
     } else if (categoryId === 'assignments') {
       setCanvasCourseCategorySelection(courseId, { assignments: on })
       if (assignments.length > 0) toggleSelectMany(assignments, on)
     }
-  }, [courseTaskIds, setCanvasCourseCategorySelection, toggleSelectMany])
+  }, [getCourseVideoPrefs, courseTaskIds, setCanvasCourseCategorySelection, toggleSelectMany])
 
   const handleVideoPerspective = useCallback((courseId: number, p: 'all' | 'teacher' | 'ppt' | 'none' | 'audio') => {
-    if (p === 'audio') {
-      applyVideoPerspectivePreference('audio')
+    if (p === 'none') {
       const { teacher, ppt, moduleVideo } = courseTaskIds(courseId)
-      setCanvasCourseCategorySelection(courseId, { teacher: true, ppt: false, moduleVideo: false })
-      setSelected(prev => {
-        const next = new Set(prev)
-        for (const id of teacher) next.add(id)
-        for (const id of [...ppt, ...moduleVideo]) next.delete(id)
-        return next
-      })
-      return
-    }
-    applyVideoPerspectivePreference(p)
-    const { teacher, ppt, moduleVideo } = courseTaskIds(courseId)
-    if (p === 'all') {
-      setCanvasCourseCategorySelection(courseId, { teacher: true, ppt: true, moduleVideo: true })
-      setSelected(prev => {
-        const next = new Set(prev)
-        for (const id of [...teacher, ...ppt, ...moduleVideo]) next.add(id)
-        return next
-      })
-    } else if (p === 'teacher') {
-      setCanvasCourseCategorySelection(courseId, { teacher: true, ppt: false, moduleVideo: false })
-      setSelected(prev => {
-        const next = new Set(prev)
-        for (const id of teacher) next.add(id)
-        for (const id of [...ppt, ...moduleVideo]) next.delete(id)
-        return next
-      })
-    } else if (p === 'ppt') {
-      setCanvasCourseCategorySelection(courseId, { teacher: false, ppt: true, moduleVideo: false })
-      setSelected(prev => {
-        const next = new Set(prev)
-        for (const id of ppt) next.add(id)
-        for (const id of [...teacher, ...moduleVideo]) next.delete(id)
-        return next
-      })
-    } else if (p === 'none') {
       setCanvasCourseCategorySelection(courseId, { teacher: false, ppt: false, moduleVideo: false })
       setSelected(prev => {
         const next = new Set(prev)
         for (const id of [...teacher, ...ppt, ...moduleVideo]) next.delete(id)
         return next
       })
+      return
+    }
+    // 仅覆盖当前课程视角，不修改全局 videoPerspectivePreference / videoQualityOption
+    setCoursePerspectiveOverrides(prev => ({ ...prev, [courseId]: p }))
+    const prevIds = courseTaskIds(courseId)
+    const nextIds = courseTaskIds(courseId, p)
+    const allRelated = new Set([...prevIds.teacher, ...prevIds.ppt, ...prevIds.moduleVideo, ...nextIds.teacher, ...nextIds.ppt, ...nextIds.moduleVideo])
+    if (p === 'audio' || p === 'teacher') {
+      setCanvasCourseCategorySelection(courseId, { teacher: true, ppt: false, moduleVideo: false })
+      setSelected(prev => {
+        const next = new Set(prev)
+        for (const id of allRelated) next.delete(id)
+        for (const id of nextIds.teacher) next.add(id)
+        return next
+      })
+    } else if (p === 'all') {
+      setCanvasCourseCategorySelection(courseId, { teacher: true, ppt: true, moduleVideo: true })
+      setSelected(prev => {
+        const next = new Set(prev)
+        for (const id of [...nextIds.teacher, ...nextIds.ppt, ...nextIds.moduleVideo]) next.add(id)
+        return next
+      })
+    } else if (p === 'ppt') {
+      setCanvasCourseCategorySelection(courseId, { teacher: false, ppt: true, moduleVideo: false })
+      setSelected(prev => {
+        const next = new Set(prev)
+        for (const id of allRelated) next.delete(id)
+        for (const id of nextIds.ppt) next.add(id)
+        return next
+      })
     }
   }, [courseTaskIds, setCanvasCourseCategorySelection])
 
   const toggleCourse = useCallback((courseId: number) => {
+    const { wantTeacher, wantPpt } = getCourseVideoPrefs(courseId)
     const st = courseStates(courseId)
     const { all } = courseTaskIds(courseId)
     if (st.course === 'none') {
-      const isAudioOnly = videoQualityOption === 'audio_only' || videoPerspectivePreference === 'audio'
-      const showPptPdf = !isAudioOnly && (videoPerspectivePreference === 'ppt' || videoPerspectivePreference === 'all')
-      setCanvasCourseCategorySelection(courseId, { files: true, teacher: true, ppt: true, moduleVideo: true, pptPdf: showPptPdf, assignments: true })
+      setCanvasCourseCategorySelection(courseId, {
+        files: true,
+        teacher: wantTeacher,
+        ppt: wantPpt,
+        moduleVideo: true,
+        pptPdf: wantPpt,
+        assignments: true
+      })
       setSelected(prev => {
         const next = new Set(prev)
         for (const id of all) next.add(id)
@@ -519,13 +629,15 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
         return next
       })
     }
-  }, [courseStates, courseTaskIds, setCanvasCourseCategorySelection, videoQualityOption, videoPerspectivePreference])
+  }, [getCourseVideoPrefs, courseStates, courseTaskIds, setCanvasCourseCategorySelection])
 
   // ── 批量下载主触发 ──
   const cancelRequestedRef = useRef(false)
 
   const onDownload = useCallback(async () => {
-    await executeCanvasDownload(selected, cancelRequestedRef)
+    await executeCanvasDownload(selected, cancelRequestedRef, {
+      coursePerspectiveOverrides: coursePerspectiveOverridesRef.current
+    })
   }, [selected])
 
   // ── 全局控制 ──
@@ -534,10 +646,8 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
   const onCancelAll = useCallback(() => {
     cancelRequestedRef.current = true
     window.api.download.cancelAll().catch(() => undefined)
+    useAppStore.getState().markBatchPendingCancelled()
   }, [])
-
-  const canvasCourseTaskIds = useAppStore(s => s.canvasCourseTaskIds)
-  const progressMap = useAppStore(s => (isActiveView ? s.progress : EMPTY_PROGRESS))
 
   // ── 导航与选择态解耦：进入子文件夹/分类时自动清空全选态，保持未选择状态 ──
   const handleNavigate = useCallback((next: NetdiskNavState) => {
@@ -563,19 +673,22 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
   }, [handleNavigate])
   usePendingCourseJump('canvas', jumpToCourse)
 
-  // ── 进入分类目录时自动触发静默扫描（杜绝出现“点击扫描…”按钮） ──
+  // ── 进入课程或分类目录时自动触发静默扫描与学业信息加载（杜绝出现“点击扫描…”按钮） ──
   useEffect(() => {
-    if (navState.level === 'category' && navState.courseId) {
+    if ((navState.level === 'course' || navState.level === 'category') && navState.courseId) {
       const cId = Number(navState.courseId)
-      if ((navState.categoryId === 'videos' || navState.categoryId === 'pptPdf') && !canvasLectures[cId] && !scanningVideoCourseIds[cId]) {
-        void doClassVideoScan(cId)
-      } else if (navState.categoryId === 'files' && !canvasCourseData[cId] && !scanningCourseIds[cId]) {
-        void doScanFiles(cId)
-      } else if (navState.categoryId === 'assignments' && !canvasCourseData[cId] && !scanningCourseIds[cId]) {
-        void doScanFiles(cId)
+      void doLoadCourseAcademics(cId)
+      if (navState.level === 'category') {
+        if ((navState.categoryId === 'videos' || navState.categoryId === 'pptPdf') && !canvasLectures[cId] && !scanningVideoCourseIds[cId]) {
+          void doClassVideoScan(cId)
+        } else if (navState.categoryId === 'files' && !canvasCourseData[cId] && !scanningCourseIds[cId]) {
+          void doScanFiles(cId)
+        } else if (navState.categoryId === 'assignments' && !canvasCourseData[cId] && !scanningCourseIds[cId]) {
+          void doScanFiles(cId)
+        }
       }
     }
-  }, [navState, canvasLectures, scanningVideoCourseIds, canvasCourseData, scanningCourseIds, doClassVideoScan, doScanFiles])
+  }, [navState, canvasLectures, scanningVideoCourseIds, canvasCourseData, scanningCourseIds, doClassVideoScan, doScanFiles, doLoadCourseAcademics])
 
   const netdiskCourses = useMemo<NetdiskCourseItem[]>(() => {
     return buildNetdiskCourses({
@@ -583,13 +696,12 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
       canvasCourseData,
       canvasLectures,
       canvasModuleVideos,
+      canvasAcademicsByCourse: academicsByCourse,
+      doLoadCourseAcademics,
       canvasCourseCategorySelections,
-      canvasCourseTaskIds,
-      progressMap,
-      downloadMode,
-      cloudLinkedIds,
       videoQualityOption,
       videoPerspectivePreference,
+      coursePerspectiveOverrides,
       selected,
       scanningCourseIds,
       scanningVideoCourseIds,
@@ -603,36 +715,28 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
       toggleCourseCategory,
       handleVideoPerspective,
       handleDownloadSingleFile,
-      handleDownloadSingleVideo,
+      handleDownloadSingleVideo: handleDownloadSingleVideoForCourse,
       onDownload,
       doScanFiles,
       doClassVideoScan,
       scanQueue: scanQueueRef.current,
       scannedFilesCourseIds: scannedFilesCourseIdsRef.current,
-      scannedVideoCourseIds: scannedVideoCourseIdsRef.current
+      scannedVideoCourseIds: scannedVideoCourseIdsRef.current,
+      onNotify: showToast
     })
   }, [
     filteredCourses, canvasCourseData, canvasLectures, canvasModuleVideos,
+    academicsByCourse, doLoadCourseAcademics,
     canvasCourseCategorySelections, courseStates, courseTaskIds, selected,
     toggleSelect, togglePptItem, toggleSelectMany, setCanvasCourseCategorySelection,
     scanningCourseIds, scanningVideoCourseIds, doScanFiles, doClassVideoScan,
-    toggleCourse, toggleCourseCategory, handleVideoPerspective, canvasCourseTaskIds, progressMap, downloadMode, cloudLinkedIds,
-    videoQualityOption, videoPerspectivePreference, onDownload
+    toggleCourse, toggleCourseCategory, handleVideoPerspective,
+    handleDownloadSingleVideoForCourse,
+    videoQualityOption, videoPerspectivePreference, coursePerspectiveOverrides, onDownload, showToast
   ])
 
   return (
     <div className="ui-page">
-      {/* 课程视频异常提示条 */}
-      {shouldShowWarningBanner && (
-        <div role="status" className="mx-4 my-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-warning-bg px-4 py-2 text-sm text-warning">
-          <span>{currentCourseWarning}</span>
-          <button type="button" onClick={retryVideoScans}
-            disabled={navState.level !== 'root' && !!scanningVideoCourseIds[Number(navState.courseId)]}
-            className="rounded-lg border border-current/30 px-3 py-1 text-xs transition-colors hover:bg-warning/10 disabled:opacity-50">
-            {scanningVideoCourseIds[Number(navState.courseId)] ? '正在重试…' : '重试本课程'}
-          </button>
-        </div>
-      )}
       <div className="flex-1 min-h-0 overflow-hidden">
         {canvasScanState === 'scanning' && canvasCourses.length === 0 && (
           <div className="relative mx-auto flex h-full max-w-md flex-col items-center justify-center text-center p-6">
@@ -665,7 +769,10 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
             onNavigate={handleNavigate}
             groupByTerm={canvasGroupByTerm}
             onDownloadSingle={handleDownloadSingle}
-            onDownloadEntries={files => void executeCanvasDownload(new Set(files.map(f => f.id)), cancelRequestedRef, { explicitEntriesOnly: true })}
+            onDownloadEntries={files => void executeCanvasDownload(new Set(files.map(f => f.id)), cancelRequestedRef, {
+              explicitEntriesOnly: true,
+              coursePerspectiveOverrides: coursePerspectiveOverridesRef.current
+            })}
             onDownloadCourse={() => void onDownload()}
             onStartDownload={() => void onDownload()}
             emptySearchPlaceholder={
@@ -700,13 +807,28 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
               ) : undefined
             }
             toolbarControls={
-              downloading ? (
-                <div className="flex items-center gap-1 rounded-lg bg-surface-2 p-0.5">
-                  <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部" />
-                  <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部" />
-                  <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部" />
-                </div>
-              ) : undefined
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setInboxOpen(true)}
+                  title="查看 Canvas 课程消息与作业评语"
+                  className="relative inline-flex h-8 items-center gap-1.5 rounded-lg border border-bd bg-surface-2 px-2.5 text-xs font-medium text-text-2 transition-colors hover:bg-surface-3 hover:text-text-1 cursor-pointer whitespace-nowrap"
+                >
+                  <span>课程消息</span>
+                  {unreadInboxCount > 0 && (
+                    <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-danger px-1 text-[10px] font-semibold text-white">
+                      {unreadInboxCount > 99 ? '99+' : unreadInboxCount}
+                    </span>
+                  )}
+                </button>
+                {downloading && (
+                  <div className="flex items-center gap-1 rounded-lg bg-surface-2 p-0.5">
+                    <GlobalCtrlButton kind="pause" onClick={onPauseAll} title="暂停全部" />
+                    <GlobalCtrlButton kind="resume" onClick={onResumeAll} title="继续全部" />
+                    <GlobalCtrlButton kind="cancel" onClick={onCancelAll} title="取消全部" />
+                  </div>
+                )}
+              </div>
             }
             moreMenuExtra={closeMenu => (
               <>
@@ -726,7 +848,7 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
                   role="menuitem"
                   onClick={() => {
                     closeMenu()
-                    void loadCourses()
+                    void loadCourses(true)
                   }}
                   className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-text-1 transition-colors hover:bg-surface-2 cursor-pointer"
                 >
@@ -737,6 +859,26 @@ export function CanvasBrowser(props?: { isActive?: boolean }) {
           />
         )}
       </div>
+      {/* 课程视频异常提示条（脱离文档流悬浮展示，避免顶动可点击列表行） */}
+      {shouldShowWarningBanner && (
+        <div className="fixed bottom-20 inset-x-0 z-[60] flex justify-center px-4 pointer-events-none">
+          <div role="status" className="pointer-events-auto flex max-w-[min(90vw,42rem)] flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-ring bg-warning-bg/95 px-4 py-2 text-sm text-warning shadow-xl backdrop-blur-md">
+            <span>{currentCourseWarning}</span>
+            <button type="button" onClick={retryVideoScans}
+              disabled={navState.level !== 'root' && !!scanningVideoCourseIds[Number(navState.courseId)]}
+              className="rounded-lg border border-current/30 px-3 py-1 text-xs transition-colors hover:bg-warning/10 disabled:opacity-50 cursor-pointer">
+              {scanningVideoCourseIds[Number(navState.courseId)] ? '正在重试…' : '重试本课程'}
+            </button>
+          </div>
+        </div>
+      )}
+      <CanvasInboxDrawer
+        open={inboxOpen}
+        onClose={() => setInboxOpen(false)}
+        onUnreadCountChange={setUnreadInboxCount}
+        onNotify={showToast}
+      />
+      <Toast toast={toast} position="bottom-raised" onClose={hideToast} />
     </div>
   )
 }

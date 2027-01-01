@@ -1,9 +1,10 @@
-import { app, Menu, nativeTheme, protocol, shell } from 'electron'
+import { app, Menu, nativeTheme, protocol, session, shell } from 'electron'
 import { electronApp } from '@electron-toolkit/utils'
-import { installGlobalLogger } from './utils/logger'
+import { appendLogEntry, flushLogsSync, installGlobalLogger } from './utils/logger'
 import { handleMediaProtocolRequest } from './utils/media-protocol'
 
-installGlobalLogger()
+// 由本入口统一注册 uncaughtException / unhandledRejection，避免重复记录并准确过滤已知无害异常
+installGlobalLogger({ registerProcessHandlers: false })
 import { initializeBackupService, stopBackupService } from './backup/service'
 import { checkpointBackupBeforeQuit, getBackupCatalog } from './backup/runtime'
 import { setSession } from './cloudpan'
@@ -28,7 +29,13 @@ import { registerScheduleHandlers } from './schedule/orchestrator'
 import { registerPlannerHandlers } from './ipc/planner-handlers'
 import { invalidateCalendarLogin } from './schedule/schedule-fetcher'
 import { cancelUpdate } from './updater'
-import { cleanupStaleDownloads } from './cleanup'
+import {
+  cleanupStaleDownloads,
+  cleanupStaleUpdateInstallers,
+  DEFAULT_ELECTRON_DISK_CACHE_LIMIT_BYTES,
+  DEFAULT_ELECTRON_MEDIA_CACHE_LIMIT_BYTES,
+  pruneElectronCachesIfNeeded
+} from './cleanup'
 import { sjtuSession } from './session'
 import { startStartupHydration, snapshotSjtuSessionCookies } from './auth'
 import { startEmbeddedDevWorker, stopEmbeddedDevWorker } from './private-worker'
@@ -88,6 +95,10 @@ import { registerAuthHandlers } from './ipc/auth-handlers'
 import { registerCloudPanHandlers } from './ipc/cloudpan-handlers'
 import { registerDownloadHandlers } from './ipc/download-handlers'
 
+// ─── 限制 Chromium 磁盘与媒体缓存上限（防止多分区 HTTP / 媒体缓存长期膨胀至数百 MB） ───
+app.commandLine.appendSwitch('disk-cache-size', String(DEFAULT_ELECTRON_DISK_CACHE_LIMIT_BYTES))
+app.commandLine.appendSwitch('media-cache-size', String(DEFAULT_ELECTRON_MEDIA_CACHE_LIMIT_BYTES))
+
 protocol.registerSchemesAsPrivileged([
   { scheme: 'sjtu-media', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }
 ])
@@ -116,6 +127,7 @@ app.whenReady().then(async () => {
   // ─── 全局兜底：防止未捕获的 promise rejection 导致任务卡死 ───
   process.on('unhandledRejection', (reason) => {
     console.error('[unhandledRejection]', reason)
+    flushLogsSync()
   })
   process.on('uncaughtException', (err) => {
     if (err instanceof RangeError && err.message.includes('init["status"]')) {
@@ -123,7 +135,9 @@ app.whenReady().then(async () => {
       return
     }
 
+    appendLogEntry('error', 'uncaught', err?.stack || String(err))
     console.error('[uncaughtException]', err)
+    flushLogsSync()
     cleanupOnQuit()
     app.quit()
   })
@@ -132,11 +146,19 @@ app.whenReady().then(async () => {
   protocol.handle('sjtu-media', handleMediaProtocolRequest)
   initializeBackupService()
 
-  // ─── 启动清理：清理上次异常退出的临时沙盒与中间产物 (A01) ───
+  // ─── 启动清理：清理上次异常退出的临时沙盒、中间产物及已安装更新包残留 (A01) ───
   try {
     if (!getBackupCatalog()?.storageError) cleanupStaleDownloads(undefined, getBackupCatalog()?.protectedPaths())
   } catch (err) {
     console.warn('[cleanup] 启动临时目录清理异常（不阻塞启动）:', err)
+  }
+  try {
+    const { removed } = cleanupStaleUpdateInstallers()
+    if (removed.length > 0) {
+      console.log(`[cleanup] 已清理上次更新遗留安装包 (${removed.length} 项)`)
+    }
+  } catch (err) {
+    console.warn('[cleanup] 清理更新安装包残留异常（不阻塞启动）:', err)
   }
 
   // 移除默认应用菜单，避免误触开发者工具等
@@ -169,6 +191,23 @@ app.whenReady().then(async () => {
   sjtuSession() // 预热持久化 session
   setSession(sjtuSession()) // 云盘 API 使用 Electron session（走系统代理）
   setCanvasSession(sjtuSession()) // Canvas 使用同一个持久化 session（共享 jAccount 登录态）
+
+  // ─── 版本升级或缓存超限时后台自动清理浏览器 HTTP/Code 缓存（严禁触碰 Cookie 与用户数据） ───
+  void pruneElectronCachesIfNeeded({
+    userDataDir: app.getPath('userData'),
+    currentVersion: app.getVersion(),
+    sessions: [session.defaultSession, sjtuSession()]
+  })
+    .then(res => {
+      if (res.cleared) {
+        console.log(
+          `[cleanup] 已自动清理浏览器缓存 (reason=${res.reason}, before=${(res.bytesBefore / 1024 / 1024).toFixed(1)}MB)`
+        )
+      }
+    })
+    .catch(err => {
+      console.warn('[cleanup] 自动清理浏览器缓存异常（不阻塞启动）:', err)
+    })
 
   // ─── 会话持久化与启动恢复（R1-F1, R1-F3；通过单例 Promise 与 auth:status 同步，彻底消除启动竞态） ───
   void startStartupHydration()
@@ -242,9 +281,9 @@ app.whenReady().then(async () => {
   isAppReady = true
 })
 
-/** 退出前清理：销毁所有活跃的 HTTP 请求、文件流、定时器 */
-function cleanupOnQuit(): void {
-  void snapshotSjtuSessionCookies().catch(() => {})
+/** 退出前清理：销毁所有活跃的 HTTP 请求、文件流、定时器，返回需等待落盘/收尾的异步清理列表 */
+function cleanupOnQuit(): Promise<unknown>[] {
+  const cookieSnap = snapshotSjtuSessionCookies().catch(() => {})
   checkpointBackupBeforeQuit()
   stopBackupService()
   setIsQuitting(true)
@@ -265,9 +304,12 @@ function cleanupOnQuit(): void {
   stopSpeedTicker()
   destroyTray()
 
-  stopEmbeddedDevWorker().catch(() => undefined)
-  stopSshTunnel().catch(() => undefined)
-  stopManagedQoderService().catch(() => undefined)
+  const asyncCleanups: Promise<unknown>[] = [
+    cookieSnap,
+    stopEmbeddedDevWorker().catch(() => undefined),
+    stopSshTunnel().catch(() => undefined),
+    stopManagedQoderService().catch(() => undefined)
+  ]
   stopNetworkResumeTimer()
   cancelAllWorkerTasks()
   cancelAllHlsDownloads()
@@ -302,13 +344,32 @@ function cleanupOnQuit(): void {
   pendingCloudIds.clear()
   pausedCloudIds.clear()
   cloudPausedStates.clear()
+  flushLogsSync()
+  return asyncCleanups
 }
+
+let quitFlushDone = false
+let quitFlushInProgress = false
 
 app.on('window-all-closed', () => {
   if (!isAppReady) return
   if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('before-quit', () => {
-  cleanupOnQuit()
+app.on('before-quit', (e) => {
+  if (quitFlushDone) return
+  e.preventDefault()
+  if (quitFlushInProgress) return
+  quitFlushInProgress = true
+
+  const pending = cleanupOnQuit()
+  const timeout = new Promise<void>(resolve => {
+    const t = setTimeout(resolve, 1500)
+    t.unref?.()
+  })
+  void Promise.race([Promise.allSettled(pending), timeout]).finally(() => {
+    flushLogsSync()
+    quitFlushDone = true
+    app.quit()
+  })
 })

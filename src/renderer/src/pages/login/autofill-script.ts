@@ -125,6 +125,9 @@ export function getAutofillScript(
     }
 
     window.__sjtuAutoLoginCancelled = false;
+    if (window.__sjtuPacingTimers && Array.isArray(window.__sjtuPacingTimers)) {
+      window.__sjtuPacingTimers.forEach(function(t) { clearTimeout(t); });
+    }
     window.__sjtuPacingTimers = [];
 
     window.__sjtuCancelAutoLogin = function() {
@@ -594,6 +597,10 @@ export function getAutofillScript(
     };
 
     // 监听 jAccount 登录失败与错误提示（如验证码错误、用户名密码错误）
+    if (window.__sjtuWarnObserver) {
+      try { window.__sjtuWarnObserver.disconnect(); } catch {}
+      window.__sjtuWarnObserver = null;
+    }
     const warnSpan = document.querySelector('#span_warn');
     if (warnSpan && window.MutationObserver) {
       const warnObserver = new MutationObserver(() => {
@@ -605,9 +612,14 @@ export function getAutofillScript(
         }
       });
       warnObserver.observe(warnSpan, { childList: true, characterData: true, subtree: true });
+      window.__sjtuWarnObserver = warnObserver;
     }
 
     // 监听验证码图片刷新 (用户点击或验证码错误自动刷新)
+    if (window.__sjtuCaptchaObserver) {
+      try { window.__sjtuCaptchaObserver.disconnect(); } catch {}
+      window.__sjtuCaptchaObserver = null;
+    }
     const captchaImg = findCaptchaImg();
     if (captchaImg && window.MutationObserver) {
       let lastSrc = captchaImg.src;
@@ -618,6 +630,7 @@ export function getAutofillScript(
         }
       });
       observer.observe(captchaImg, { attributes: true, attributeFilter: ['src'] });
+      window.__sjtuCaptchaObserver = observer;
     }
   } catch (err) {
     console.error('[SJTU-Autofill] error in injected script:', err);

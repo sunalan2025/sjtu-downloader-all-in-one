@@ -10,15 +10,18 @@ import type {
 } from '@shared/types'
 import {
   cleanSummaryFileBaseName,
+  formatDate,
   formatMindmapOutlineMarkdown,
   formatRelativeTime,
   formatTimelineMs,
   formatTranscriptAsSrt,
+  isSafeExternalUrl,
   pickPreferredLiveModel,
   resolveArchiveFolderSegments,
   sanitizeFsName,
   sanitizeLocalDestRootPreference
 } from '@shared/utils'
+import { copyFileText } from '../file-manager/files'
 import { useAppStore } from '../../store/app'
 import { MarkdownRenderer } from '../../components/MarkdownRenderer'
 import { CopyMdIcon, ExportMdIcon, RegenerateIcon, RollbackIcon } from '../../components/ChatActionIcons'
@@ -214,6 +217,8 @@ export interface LecturePreviewModalProps {
   onTriggerDownload?: () => void
 }
 
+const PPT_IMAGE_CACHE_MAX = 60
+
 export function LecturePreviewModal({
   open,
   onClose,
@@ -235,7 +240,7 @@ export function LecturePreviewModal({
   const [loadingTranscript, setLoadingTranscript] = useState(false)
   const [transcriptError, setTranscriptError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
-  const [currentMs, setCurrentMs] = useState(0)
+  const [activeSegIndex, setActiveSegIndex] = useState(-1)
 
   const [officialSummary, setOfficialSummary] = useState<CanvasLectureTextSummary | null>(null)
   const [loadingOfficial, setLoadingOfficial] = useState(false)
@@ -266,11 +271,17 @@ export function LecturePreviewModal({
   const chatScrollRef = useRef<HTMLDivElement>(null)
   const lectureChatInputRef = useRef<HTMLInputElement>(null)
   const modelPickerRef = useRef<HTMLDivElement>(null)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // PPT 在线翻页预览状态
+  // PPT 在线翻页预览状态（缓存/in-flight/失败记录收口至 ref，避免 effect 依赖自激重请求）
   const [pptSlices, setPptSlices] = useState<Array<{ index: number; url: string; createSec: number }>>([])
   const [pptSlideIdx, setPptSlideIdx] = useState(0)
   const [pptImageDataUrls, setPptImageDataUrls] = useState<Record<string, string>>({})
+  const pptImageCacheRef = useRef<Map<string, string>>(new Map())
+  const pptImageInFlightRef = useRef<Set<string>>(new Set())
+  const pptImageFailedRef = useRef<Map<string, string>>(new Map())
+  const pptSessionRef = useRef(0)
   const [loadingPptImage, setLoadingPptImage] = useState(false)
   const [pptImageError, setPptImageError] = useState<string | null>(null)
   const [loadingPptSlices, setLoadingPptSlices] = useState(false)
@@ -337,9 +348,24 @@ export function LecturePreviewModal({
   useEffect(() => {
     return () => {
       requestGenerationRef.current += 1
+      pptSessionRef.current += 1
       cancelActiveAiStream()
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current)
     }
   }, [])
+
+  useEffect(() => {
+    if (open) return
+    requestGenerationRef.current += 1
+    pptSessionRef.current += 1
+    cancelActiveAiStream()
+    setGeneratingAi(false)
+    setPendingUserMsg(null)
+    setStreamingStatus(null)
+    aiStartTsRef.current = null
+    pptImageInFlightRef.current.clear()
+  }, [open])
 
   useEffect(() => {
     if (!open || !window.api?.ai?.onChatStream) return
@@ -469,10 +495,14 @@ export function LecturePreviewModal({
     const activePreview = previewRef.current
     if (!open || !activePreview || !previewKey) return
     requestGenerationRef.current += 1
+    pptSessionRef.current += 1
     cancelActiveAiStream()
     setGeneratingAi(false)
     setPptSlices([])
     setPptSlideIdx(0)
+    pptImageCacheRef.current.clear()
+    pptImageInFlightRef.current.clear()
+    pptImageFailedRef.current.clear()
     setPptImageDataUrls({})
     setLoadingPptImage(false)
     setPptImageError(null)
@@ -486,7 +516,7 @@ export function LecturePreviewModal({
         : (initialTab ?? 'transcript')
     )
     setSearchQuery('')
-    setCurrentMs(0)
+    setActiveSegIndex(-1)
     setChatInput('')
     setChatMessages([])
     setCompactedUpToId(null)
@@ -703,27 +733,52 @@ export function LecturePreviewModal({
     const fetchImg = window.api?.canvas?.fetchPptImageDataUrl
     if (!fetchImg) return
 
-    let cancelled = false
+    const sessionId = pptSessionRef.current
+    const cache = pptImageCacheRef.current
+    const inFlight = pptImageInFlightRef.current
+    const failed = pptImageFailedRef.current
+
+    const currentCached = cache.get(currentSlice.url)
+    if (currentCached) {
+      setLoadingPptImage(false)
+      setPptImageError(null)
+    } else if (failed.has(currentSlice.url)) {
+      setLoadingPptImage(false)
+      setPptImageError(failed.get(currentSlice.url) || '幻灯片图片加载失败')
+    }
+
     const loadUrl = async (url: string, isCurrent: boolean): Promise<void> => {
-      if (pptImageDataUrls[url]) return
+      if (cache.has(url) || failed.has(url) || inFlight.has(url)) return
+      inFlight.add(url)
       if (isCurrent) {
         setLoadingPptImage(true)
         setPptImageError(null)
       }
       try {
         const res = await fetchImg(url)
-        if (cancelled) return
+        if (sessionId !== pptSessionRef.current) return
         if (res.ok && res.dataUrl) {
-          setPptImageDataUrls(prev => (prev[url] ? prev : { ...prev, [url]: res.dataUrl! }))
-        } else if (isCurrent) {
-          setPptImageError(res.error || '幻灯片图片加载失败')
+          cache.set(url, res.dataUrl)
+          while (cache.size > PPT_IMAGE_CACHE_MAX) {
+            const oldest = cache.keys().next().value
+            if (oldest === undefined) break
+            cache.delete(oldest)
+          }
+          setPptImageDataUrls(Object.fromEntries(cache))
+          if (isCurrent) setPptImageError(null)
+        } else {
+          const errMsg = res.error || '幻灯片图片加载失败'
+          failed.set(url, errMsg)
+          if (isCurrent) setPptImageError(errMsg)
         }
       } catch (err) {
-        if (!cancelled && isCurrent) {
-          setPptImageError(err instanceof Error ? err.message : '幻灯片图片加载失败')
-        }
+        if (sessionId !== pptSessionRef.current) return
+        const errMsg = err instanceof Error ? err.message : '幻灯片图片加载失败'
+        failed.set(url, errMsg)
+        if (isCurrent) setPptImageError(errMsg)
       } finally {
-        if (!cancelled && isCurrent) setLoadingPptImage(false)
+        inFlight.delete(url)
+        if (sessionId === pptSessionRef.current && isCurrent) setLoadingPptImage(false)
       }
     }
 
@@ -731,13 +786,9 @@ export function LecturePreviewModal({
     // 静默预加载前后相邻页，翻页零等待
     const nextSlice = pptSlices[pptSlideIdx + 1]
     const prevSlice = pptSlices[pptSlideIdx - 1]
-    if (nextSlice?.url && !pptImageDataUrls[nextSlice.url]) void loadUrl(nextSlice.url, false)
-    if (prevSlice?.url && !pptImageDataUrls[prevSlice.url]) void loadUrl(prevSlice.url, false)
-
-    return () => {
-      cancelled = true
-    }
-  }, [open, pptSlices, pptSlideIdx, pptImageDataUrls])
+    if (nextSlice?.url) void loadUrl(nextSlice.url, false)
+    if (prevSlice?.url) void loadUrl(prevSlice.url, false)
+  }, [open, pptSlices, pptSlideIdx])
 
   const filteredSegments = useMemo(
     () => filterTranscriptSegments(segments, searchQuery),
@@ -853,6 +904,7 @@ export function LecturePreviewModal({
   )
 
   const handleClearChat = useCallback(async (): Promise<void> => {
+    const generation = ++requestGenerationRef.current
     cancelActiveAiStream()
     setGeneratingAi(false)
     setPendingUserMsg(null)
@@ -867,6 +919,7 @@ export function LecturePreviewModal({
     setExpandedThinkingIds({})
     if (lectureChatKey && window.api?.ai?.clearChatSession) {
       await window.api.ai.clearChatSession(lectureChatKey).catch(() => undefined)
+      if (generation !== requestGenerationRef.current) return
     }
     setActionMsg('已开启新对话')
   }, [lectureChatKey])
@@ -874,6 +927,7 @@ export function LecturePreviewModal({
   const handleRollbackLectureMessage = useCallback(
     async (messageId: string): Promise<void> => {
       if (!lectureChatKey || !window.api?.ai?.rollbackChatSession) return
+      const generation = ++requestGenerationRef.current
       cancelActiveAiStream()
       setGeneratingAi(false)
       setPendingUserMsg(null)
@@ -882,20 +936,27 @@ export function LecturePreviewModal({
       setStreamingTools([])
       setStreamingStatus(null)
       setAiError(null)
-      const res = await window.api.ai.rollbackChatSession({
-        lectureKey: lectureChatKey,
-        messageId
-      })
-      if (res.ok && res.session) {
-        setChatMessages(res.session.messages)
-        setCompactedUpToId(res.session.compactedUpToMessageId ?? null)
-        if (res.restoredPrompt) {
-          setChatInput(res.restoredPrompt)
-          window.setTimeout(() => lectureChatInputRef.current?.focus(), 0)
+      try {
+        const res = await window.api.ai.rollbackChatSession({
+          lectureKey: lectureChatKey,
+          messageId
+        })
+        if (generation !== requestGenerationRef.current) return
+        if (res.ok && res.session) {
+          setChatMessages(res.session.messages)
+          setCompactedUpToId(res.session.compactedUpToMessageId ?? null)
+          if (res.restoredPrompt) {
+            setChatInput(res.restoredPrompt)
+            if (focusTimerRef.current) clearTimeout(focusTimerRef.current)
+            focusTimerRef.current = setTimeout(() => lectureChatInputRef.current?.focus(), 0)
+          }
+          setActionMsg('已回滚到该轮，可直接修改重发')
+        } else if (res.error) {
+          setAiError(res.error)
         }
-        setActionMsg('已回滚到该轮，可直接修改重发')
-      } else if (res.error) {
-        setAiError(res.error)
+      } catch (err) {
+        if (generation !== requestGenerationRef.current) return
+        setAiError(err instanceof Error ? err.message : '回滚失败')
       }
     },
     [lectureChatKey]
@@ -904,14 +965,27 @@ export function LecturePreviewModal({
   const handleRegenerateLectureMessage = useCallback(
     async (userMsgId: string, userPrompt: string): Promise<void> => {
       if (!lectureChatKey || generatingAi) return
+      const generation = ++requestGenerationRef.current
+      cancelActiveAiStream()
       if (window.api?.ai?.rollbackChatSession) {
-        const res = await window.api.ai.rollbackChatSession({
-          lectureKey: lectureChatKey,
-          messageId: userMsgId
-        })
-        if (res.ok && res.session) {
-          setChatMessages(res.session.messages)
-          setCompactedUpToId(res.session.compactedUpToMessageId ?? null)
+        try {
+          const res = await window.api.ai.rollbackChatSession({
+            lectureKey: lectureChatKey,
+            messageId: userMsgId
+          })
+          if (generation !== requestGenerationRef.current) return
+          if (!res.ok) {
+            setAiError(res.error || '回滚失败，未重新生成')
+            return
+          }
+          if (res.session) {
+            setChatMessages(res.session.messages)
+            setCompactedUpToId(res.session.compactedUpToMessageId ?? null)
+          }
+        } catch (err) {
+          if (generation !== requestGenerationRef.current) return
+          setAiError(err instanceof Error ? err.message : '回滚失败，未重新生成')
+          return
         }
       }
       await handleSendChatMessage(userPrompt)
@@ -923,7 +997,19 @@ export function LecturePreviewModal({
     setActionMsg(msg)
     if (key) {
       setCopiedMsgKey(key)
-      window.setTimeout(() => setCopiedMsgKey(prev => (prev === key ? null : prev)), 1800)
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = setTimeout(() => setCopiedMsgKey(prev => (prev === key ? null : prev)), 1800)
+    }
+  }, [])
+
+  const saveExportFile = useCallback(async (fileName: string, content: string, successMsg: string): Promise<void> => {
+    if (!window.api?.saveTextFile) return
+    try {
+      const r = await window.api.saveTextFile(fileName, content)
+      if (r.ok) setActionMsg(successMsg)
+      else if (!r.canceled) setActionMsg(r.error || '导出失败')
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : '导出失败')
     }
   }, [])
 
@@ -932,7 +1018,7 @@ export function LecturePreviewModal({
       const content = targetContent ?? lastAssistantMessage?.content ?? streamingContent
       if (!content) return
       try {
-        await navigator.clipboard.writeText(content)
+        await copyFileText(content)
         flashCopied('已复制', msgId ?? 'latest')
       } catch {
         setActionMsg('复制失败')
@@ -945,15 +1031,15 @@ export function LecturePreviewModal({
     async (targetContent?: string): Promise<void> => {
       const activePreview = previewRef.current
       const content = targetContent ?? lastAssistantMessage?.content ?? streamingContent
-      if (!activePreview || !content || !window.api?.saveTextFile) return
+      if (!activePreview || !content) return
       const cleanTitle = cleanSummaryFileBaseName(title)
-      const r = await window.api.saveTextFile(
+      await saveExportFile(
         `${cleanTitle}-AI总结.md`,
-        `# ${cleanTitle}\n\n> 课程：${activePreview.courseName}\n\n${content}\n`
+        `# ${cleanTitle}\n\n> 课程：${activePreview.courseName}\n\n${content}\n`,
+        '已导出 AI 总结 (.md)'
       )
-      if (r.ok) setActionMsg('已导出 AI 总结 (.md)')
     },
-    [lastAssistantMessage, streamingContent, title]
+    [lastAssistantMessage, saveExportFile, streamingContent, title]
   )
 
   const handleSaveToDailyJournal = useCallback(
@@ -961,8 +1047,7 @@ export function LecturePreviewModal({
       const activePreview = previewRef.current
       const content = (rawContent ?? lastAssistantMessage?.content ?? streamingContent).trim()
       if (!activePreview || !content) return
-      const now = new Date()
-      const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+      const todayKey = formatDate(new Date(), { includeTime: false })
       const cleanTitle = cleanSummaryFileBaseName(title)
       const snippet = `### ${activePreview.courseName} · ${cleanTitle}\n\n${content}`
       useAppStore.getState().appendJournalSnippet({
@@ -982,7 +1067,7 @@ export function LecturePreviewModal({
       await handleCopyAi()
     } else if (rightTab === 'official' && officialSummary) {
       try {
-        await navigator.clipboard.writeText(buildOfficialSummaryMarkdown(title, officialSummary))
+        await copyFileText(buildOfficialSummaryMarkdown(title, officialSummary))
         flashCopied('已复制概要导图 ✓')
       } catch {
         setActionMsg('复制失败')
@@ -990,7 +1075,7 @@ export function LecturePreviewModal({
     } else if (rightTab === 'transcript' && segments.length > 0) {
       try {
         const text = segments.map(s => `[${formatMsTimestamp(s.startTime)}] ${s.text}`).join('\n')
-        await navigator.clipboard.writeText(text)
+        await copyFileText(text)
         flashCopied('已复制逐字稿 ✓')
       } catch {
         setActionMsg('复制失败')
@@ -1000,20 +1085,24 @@ export function LecturePreviewModal({
 
   const handleExportCurrentTab = useCallback(async (): Promise<void> => {
     const activePreview = previewRef.current
-    if (!activePreview || !window.api?.saveTextFile) return
+    if (!activePreview) return
     const cleanTitle = cleanSummaryFileBaseName(title)
     if (rightTab === 'ai') {
       await handleExportAi()
     } else if (rightTab === 'official' && officialSummary) {
-      const md = buildOfficialSummaryMarkdown(title, officialSummary)
-      const r = await window.api.saveTextFile(`${cleanTitle}-概要导图.md`, md)
-      if (r.ok) setActionMsg('已保存导图笔记 (.md)')
+      await saveExportFile(
+        `${cleanTitle}-概要导图.md`,
+        buildOfficialSummaryMarkdown(title, officialSummary),
+        '已保存导图笔记 (.md)'
+      )
     } else if (rightTab === 'transcript' && segments.length > 0) {
-      const md = buildTranscriptNotesMarkdown(title, activePreview.courseName, segments, officialSummary)
-      const r = await window.api.saveTextFile(`${cleanTitle}-AI逐字稿笔记.md`, md)
-      if (r.ok) setActionMsg('已导出逐字稿笔记 (.md)')
+      await saveExportFile(
+        `${cleanTitle}-AI逐字稿笔记.md`,
+        buildTranscriptNotesMarkdown(title, activePreview.courseName, segments, officialSummary),
+        '已导出逐字稿笔记 (.md)'
+      )
     }
-  }, [handleExportAi, officialSummary, rightTab, segments, title])
+  }, [handleExportAi, officialSummary, rightTab, saveExportFile, segments, title])
 
   useEffect(() => {
     if (!open) return
@@ -1034,6 +1123,14 @@ export function LecturePreviewModal({
         return
       }
       if (isMod && e.shiftKey && e.key.toLowerCase() === 'c') {
+        const hasSelection = Boolean(window.getSelection?.()?.toString())
+        if (
+          hasSelection ||
+          document.activeElement?.tagName === 'INPUT' ||
+          document.activeElement?.tagName === 'TEXTAREA'
+        ) {
+          return
+        }
         e.preventDefault()
         void handleCopyCurrentTab()
         return
@@ -1168,6 +1265,12 @@ export function LecturePreviewModal({
                         if (pptImageError) {
                           return <div className="max-w-sm text-center text-xs text-amber-300 px-4">{pptImageError}</div>
                         }
+                        if (typeof window !== 'undefined' && typeof window.api?.canvas?.fetchPptImageDataUrl === 'function') {
+                          return <div className="text-xs text-white/75 animate-pulse">正在加载第 {pptSlideIdx + 1} 页…</div>
+                        }
+                        if (!isSafeExternalUrl(rawUrl)) {
+                          return <div className="max-w-sm text-center text-xs text-amber-300 px-4">幻灯片链接无效，暂无法预览</div>
+                        }
                         return (
                           <img
                             src={rawUrl}
@@ -1301,7 +1404,11 @@ export function LecturePreviewModal({
                           ref={mediaRef}
                           controls
                           src={mediaUrl}
-                          onTimeUpdate={e => setCurrentMs(e.currentTarget.currentTime * 1000)}
+                          onTimeUpdate={e => {
+                            const ms = e.currentTarget.currentTime * 1000
+                            const idx = segments.findIndex(seg => ms >= seg.startTime && ms <= seg.endTime)
+                            setActiveSegIndex(prev => (prev === idx ? prev : idx))
+                          }}
                           className="w-full"
                         />
                       </div>
@@ -1310,7 +1417,11 @@ export function LecturePreviewModal({
                         ref={mediaRef}
                         controls
                         src={mediaUrl}
-                        onTimeUpdate={e => setCurrentMs(e.currentTarget.currentTime * 1000)}
+                        onTimeUpdate={e => {
+                          const ms = e.currentTarget.currentTime * 1000
+                          const idx = segments.findIndex(seg => ms >= seg.startTime && ms <= seg.endTime)
+                          setActiveSegIndex(prev => (prev === idx ? prev : idx))
+                        }}
                         className="max-h-full w-full rounded-xl bg-black"
                       />
                     )
@@ -1432,13 +1543,12 @@ export function LecturePreviewModal({
                         <button
                           type="button"
                           onClick={async () => {
-                            if (!window.api?.saveTextFile) return
                             const cleanTitle = cleanSummaryFileBaseName(title)
-                            const r = await window.api.saveTextFile(
+                            await saveExportFile(
                               `${cleanTitle}.srt`,
-                              formatTranscriptAsSrt(segments)
+                              formatTranscriptAsSrt(segments),
+                              '已导出字幕 (.srt)'
                             )
-                            if (r.ok) setActionMsg('已导出字幕 (.srt)')
                           }}
                           className="rounded-lg border border-bd bg-surface-2 px-2.5 py-1 text-2xs font-medium text-text-1 hover:bg-surface-3 whitespace-nowrap shrink-0 cursor-pointer"
                         >
@@ -1480,7 +1590,7 @@ export function LecturePreviewModal({
                     </div>
                   ) : (
                     filteredSegments.map((seg, idx) => {
-                      const active = mediaUrl !== null && currentMs >= seg.startTime && currentMs <= seg.endTime
+                      const active = mediaUrl !== null && activeSegIndex >= 0 && segments[activeSegIndex] === seg
                       return (
                         <button
                           key={`${seg.startTime}_${idx}`}
@@ -1537,12 +1647,7 @@ export function LecturePreviewModal({
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
-                          if (!window.api?.saveTextFile) return
-                          const md = buildOfficialSummaryMarkdown(title, officialSummary)
-                          const r = await window.api.saveTextFile(`${cleanSummaryFileBaseName(title)}-概要导图.md`, md)
-                          if (r.ok) setActionMsg('已保存导图笔记')
-                        }}
+                        onClick={() => void handleExportCurrentTab()}
                         className="rounded-lg border border-bd bg-surface-2 px-2.5 py-1 text-2xs font-medium text-text-1 hover:bg-surface-3 cursor-pointer"
                       >
                         导出导图 (.md)

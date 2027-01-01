@@ -40,7 +40,8 @@ export async function openCloudInBrowser(remotePath: string[] = []): Promise<{ o
 /** 下载交大云盘文件并加入本地传输队列 */
 export async function downloadCloudFile(
   remotePath: string[],
-  targetDir?: string
+  targetDir?: string,
+  existingLocalPaths?: Set<string>
 ): Promise<{ ok: boolean; taskId?: string; filePath?: string; error?: string }> {
   const userToken = getCachedUserToken()
   if (!userToken) return { ok: false, error: '未登录云盘' }
@@ -54,10 +55,25 @@ export async function downloadCloudFile(
   try {
     validateCloudPath(remotePath, false)
     assertLocalName(fileName)
+    const localBase = resolveLocalRootPath(targetDir)
+    const filePath = join(localBase, fileName)
+    const fileKey = filePath.toLowerCase()
+    const partPath = filePath + '.part'
+    const alreadyQueued = existingLocalPaths
+      ? existingLocalPaths.has(fileKey)
+      : pendingLocal.some(task => task.filePath.toLowerCase() === fileKey) ||
+        [...tasks.values()].some(
+          task => ['pending', 'downloading', 'paused'].includes(task.state) && task.filePath.toLowerCase() === fileKey
+        )
+    if (existsSync(filePath) || existsSync(partPath) || alreadyQueued) {
+      return { ok: false, error: '本地已有同名文件或下载任务，请选择其他保存位置' }
+    }
     const url = await getFileDownloadUrl(userToken, remotePath)
     if (getCachedUserToken() !== userToken) throw new Error('云盘账号已切换，下载未提交')
-    const localBase = resolveLocalRootPath(targetDir)
     mkdirSync(localBase, { recursive: true })
+    if (existingLocalPaths && existingLocalPaths.has(fileKey)) {
+      return { ok: false, error: '本地已有同名文件或下载任务，请选择其他保存位置' }
+    }
 
     const taskId = 'cloudpan_dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)
     const spec: DownloadTaskSpec = {
@@ -69,19 +85,8 @@ export async function downloadCloudFile(
       source: 'cloudpan',
       cloudRemotePath: remotePath
     }
-    const filePath = join(localBase, fileName)
-    const partPath = filePath + '.part'
-    if (
-      existsSync(filePath) ||
-      existsSync(partPath) ||
-      pendingLocal.some(task => task.filePath.toLowerCase() === filePath.toLowerCase()) ||
-      [...tasks.values()].some(
-        task => ['pending', 'downloading', 'paused'].includes(task.state) && task.filePath.toLowerCase() === filePath.toLowerCase()
-      )
-    ) {
-      return { ok: false, error: '本地已有同名文件或下载任务，请选择其他保存位置' }
-    }
     pendingLocal.push({ spec, filePath, partPath })
+    existingLocalPaths?.add(fileKey)
     registerTaskMeta(taskId, { fileName, courseName: '交大云盘' })
     pendingLocalIds.add(spec.taskId)
     emitProgress({ taskId: spec.taskId, state: 'pending', received: 0, total: 0, fileName, courseName: '交大云盘', filePath })
@@ -244,15 +249,36 @@ export async function downloadCloudEntries(
     }
     let count = 0
     const errors: string[] = []
-    for (const file of files) {
-      if (getCachedUserToken() !== token) {
-        errors.push('云盘账号已切换，其余下载未提交')
-        break
+    const existingLocalPaths = new Set<string>()
+    for (const pending of pendingLocal) existingLocalPaths.add(pending.filePath.toLowerCase())
+    for (const task of tasks.values()) {
+      if (['pending', 'downloading', 'paused'].includes(task.state)) {
+        existingLocalPaths.add(task.filePath.toLowerCase())
       }
-      const result = await downloadCloudFile(file.path, join(base, ...file.relative.slice(0, -1)))
-      if (result.ok) count++
-      else errors.push(`${file.path.join('/')}：${result.error}`)
     }
+    const BATCH_CONCURRENCY = 5
+    let nextIdx = 0
+    let switched = false
+    const worker = async (): Promise<void> => {
+      while (nextIdx < files.length && !switched) {
+        const file = files[nextIdx++]
+        if (getCachedUserToken() !== token) {
+          if (!switched) {
+            switched = true
+            errors.push('云盘账号已切换，其余下载未提交')
+          }
+          break
+        }
+        const result = await downloadCloudFile(
+          file.path,
+          join(base, ...file.relative.slice(0, -1)),
+          existingLocalPaths
+        )
+        if (result.ok) count++
+        else errors.push(`${file.path.join('/')}：${result.error}`)
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(BATCH_CONCURRENCY, files.length) }, () => worker()))
     return { ok: errors.length === 0, count, targetDir: base, errors }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : '下载失败' }

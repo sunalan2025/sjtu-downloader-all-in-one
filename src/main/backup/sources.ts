@@ -9,7 +9,7 @@ import {
   type PageResult
 } from '../../shared/types'
 import type { BackupCandidate, BackupCourse, BackupSelection, BackupSource } from '../../shared/backup'
-import { sanitizeFsName } from '../../shared/utils'
+import { sanitizeFsName, sanitizePathSegments } from '../../shared/utils'
 import { ensureCanvasLogin, scanCanvasClassVideos, scanCourse } from '../canvas/orchestrator'
 import { fetchFileMeta, listCourses } from '../canvas/api'
 import { ensureCnmoocLogin } from '../cnmooc/orchestrator'
@@ -42,6 +42,7 @@ export async function listBackupCourses(source: BackupSource): Promise<BackupCou
       PageResult<AuditCourseItem>
     >
     if (!response.success) throw Error(response.message || '旁听课程列表读取失败')
+    if (!response.data) throw Error('旁听课程列表响应为空')
     const items = response.data.records || response.data.list || []
     for (const item of items) {
       if (Number(item.applyStatus) !== 1) continue
@@ -127,6 +128,7 @@ export async function scanBackupCourse(
   if (course.source === 'cnmooc') {
     const chapters = await fetchChapters(sjtuSession(), course.id)
     for (const chapter of chapters) {
+      const chapterPath = sanitizePathSegments(chapter.chapter).join('/') || '未分章节'
       for (const item of chapter.items) {
         const spec: CanvasDownloadTaskSpec = {
           taskId: `cnmooc_${course.id}_${item.itemId}`,
@@ -134,10 +136,10 @@ export async function scanBackupCourse(
           source: 'cnmooc',
           cnmoocItemId: item.itemId,
           cnmoocItemType: item.itemType,
-          cnmoocChapter: sanitizeFsName(chapter.chapter),
+          cnmoocChapter: chapterPath,
           cnmoocResourceFilter: selection.files && selection.videos ? 'all' : selection.videos ? 'video' : 'document',
           courseName,
-          category: sanitizeFsName(chapter.chapter),
+          category: chapterPath,
           platform: '好大学在线',
           fileName: sanitizeFsName(item.title)
         }
@@ -202,6 +204,10 @@ export async function refreshBackupSpec(spec: DownloadTaskSpec): Promise<Downloa
       if (!result.ok || !result.token) throw Error(result.error || '录播认证已过期，请重新登录')
       cached = { token: result.token, expires: Date.now() + 120_000 }
       classTokens.set(key, cached)
+      if (classTokens.size > 200) {
+        const oldest = classTokens.keys().next().value
+        if (oldest !== undefined) classTokens.delete(oldest)
+      }
     }
     next.canvasVideoToken = cached.token
   }

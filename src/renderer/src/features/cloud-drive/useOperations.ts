@@ -15,8 +15,8 @@ export function useOperations(onRefresh: () => void) {
     }
   }, [])
   const submit = useCallback(
-    async (request: CloudOperationRequest) => {
-      if (lock.current) return false
+    async (request: CloudOperationRequest): Promise<{ ok: boolean; results: CloudOperationResult[] }> => {
+      if (lock.current) return { ok: false, results: [] }
       lock.current = true
       setBusy(true)
       setError('')
@@ -27,10 +27,10 @@ export function useOperations(onRefresh: () => void) {
           setResults(previous => [...previous.filter(item => item.state === 'pending'), ...response.results!])
           onRefresh()
         }
-        return true
+        return { ok: true, results: response.results }
       } catch (err) {
         if (live.current) setError(err instanceof Error ? err.message : '操作失败，请刷新目录确认结果')
-        return false
+        return { ok: false, results: [] }
       } finally {
         lock.current = false
         if (live.current) setBusy(false)

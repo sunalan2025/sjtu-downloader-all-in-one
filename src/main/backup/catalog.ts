@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { mkdir, open as openAsync, rename as renameAsync, unlink as unlinkAsync } from 'node:fs/promises'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdir, open as openAsync, rename as renameAsync, stat as statAsync, unlink as unlinkAsync } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { CanvasDownloadTaskSpec, DownloadProgress, DownloadTaskSpec } from '../../shared/types'
 import type {
@@ -247,7 +247,7 @@ export class BackupCatalog {
       this.timer = undefined
     }
     if (this.readOnly) throw Error(this.storageError)
-    if (!this.dirty) return
+    if (!this.dirty && this.lastFlushedEpoch >= this.writeEpoch) return
     const epoch = ++this.writeEpoch
     const temporary = `${this.path}.tmp.sync.${epoch}.${randomUUID().slice(0, 8)}`
     try {
@@ -374,6 +374,7 @@ export class BackupCatalog {
       backend,
       options: safeOptions(options),
       ...paths,
+      ...(old?.sourceFileFingerprint ? { sourceFileFingerprint: old.sourceFileFingerprint } : {}),
       progress: { taskId: spec.taskId, state: 'pending', received: 0, total: 0, fileName: spec.fileName, courseName: spec.courseName },
       createdAt: old?.createdAt ?? Date.now(),
       updatedAt: Date.now()
@@ -426,12 +427,20 @@ export class BackupCatalog {
         checkedAt: undefined as number | undefined
       }
       if (copy.filePath) {
-        try {
-          copy.size = statSync(copy.filePath).size
-          copy.checkedAt = Date.now()
-        } catch {
-          copy.status = 'unknown'
-        }
+        const targetPath = copy.filePath
+        void statAsync(targetPath).then(
+          info => {
+            if (!resource.copies.includes(copy)) return
+            copy.size = info.size
+            copy.checkedAt = Date.now()
+            this.scheduleFlush()
+          },
+          () => {
+            if (!resource.copies.includes(copy)) return
+            copy.status = 'unknown'
+            this.scheduleFlush()
+          }
+        )
       }
       resource.copies = [...resource.copies.filter(c => c.key !== key), copy]
     }
@@ -449,26 +458,33 @@ export class BackupCatalog {
     this.scheduleFlush()
   }
 
-  /** 持久化脱敏的 COS 分片会话（不含任何访问凭据）与本地源文件指纹，用于跨重启断点续传 */
+  /** 持久化脱敏的 COS 分片会话（不含任何访问凭据，保留校验器字段）与本地源文件指纹，用于跨重启断点续传 */
   updateUploadSession(
     owner: string,
     taskId: string,
-    session?: UploadSessionSnapshot,
+    session?: UploadSessionSnapshot & { sourceSize?: number; sourceMtimeMs?: number; etag?: string; lastModified?: string },
     fingerprint?: SourceFileFingerprint
   ): void {
     const task = this.data.tasks[`${owner}:${taskId}`]
     if (!task) return
-    task.uploadSession = session
-      ? {
-          confirmKey: session.confirmKey,
-          domain: session.domain,
-          uploadId: session.uploadId,
-          cosPath: session.cosPath,
-          nextPart: session.nextPart,
-          bytesReceived: session.bytesReceived,
-          uploadedParts: [...session.uploadedParts]
-        }
-      : undefined
+    if (session) {
+      const sanitized: UploadSessionSnapshot & { sourceSize?: number; sourceMtimeMs?: number; etag?: string; lastModified?: string } = {
+        confirmKey: session.confirmKey,
+        domain: session.domain,
+        uploadId: session.uploadId,
+        cosPath: session.cosPath,
+        nextPart: session.nextPart,
+        bytesReceived: session.bytesReceived,
+        uploadedParts: [...session.uploadedParts],
+        ...(session.sourceSize !== undefined ? { sourceSize: session.sourceSize } : {}),
+        ...(session.sourceMtimeMs !== undefined ? { sourceMtimeMs: session.sourceMtimeMs } : {}),
+        ...(session.etag ? { etag: session.etag } : {}),
+        ...(session.lastModified ? { lastModified: session.lastModified } : {})
+      }
+      task.uploadSession = sanitized
+    } else {
+      task.uploadSession = undefined
+    }
     if (fingerprint !== undefined) {
       task.sourceFileFingerprint = { size: fingerprint.size, mtimeMs: fingerprint.mtimeMs }
     }

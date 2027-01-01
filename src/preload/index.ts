@@ -4,17 +4,24 @@ import type {
   AiProviderPreset,
   ApiEnvelope,
   AuditCourseDetail,
+  McpAccessMode,
   QoderAuthorizeResult,
   QoderQuotaSnapshot,
   QoderServiceStatus,
   AuditCourseItem,
   AuthStatus,
+  CanvasAnnouncementItem,
   CanvasAssignmentItem,
   CanvasAssignmentExportOptions,
   CanvasCourse,
+  CanvasCourseGradeSummary,
+  CanvasDiscussionItem,
   CanvasDownloadTaskSpec,
   CanvasFileItem,
+  CanvasInboxConversation,
   CanvasLectureTextSummary,
+  CanvasPageItem,
+  CanvasQuizItem,
   CourseResourceSummary,
   CanvasLectureDownloadItem,
   CanvasLectureGroup,
@@ -37,6 +44,10 @@ import type {
   UpdateProgress,
   VideoQualityOption,
   ScheduleFetchResult,
+  ScheduleFetchProgressPayload,
+  CampusActivityChannel,
+  CampusActivityDiscoveryResult,
+  CampusActivityItem,
   JiaowuScheduleResult,
   IcsExportOptions,
   ScheduleEvent,
@@ -98,8 +109,8 @@ const api = {
   /** 检查是否有新版本（主进程官网主源 + GitHub 兜底，支持 force 跳过缓存） */
   checkUpdate: (opts?: { force?: boolean }): Promise<UpdateCheckResult> =>
     ipcRenderer.invoke('app:check-update', opts),
-  /** 在系统默认浏览器打开外部 URL（仅限 github.com，防任意 URL 打开） */
-  openExternal: (url: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('app:open-external', url),
+  /** 在系统默认浏览器打开外部 URL（主进程校验 HTTP/HTTPS 合法性） */
+  openExternal: (url: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('app:open-external', url),
   /** 在系统资源管理器中打开/高亮指定文件或文件夹 */
   showInFolder: (
     fullPath: string
@@ -130,6 +141,8 @@ const api = {
       ipcRenderer.invoke('ai:qoder-set-enabled', enabled),
     qoderSetMcpEnabled: (enabled: boolean): Promise<QoderServiceStatus> =>
       ipcRenderer.invoke('ai:qoder-set-mcp-enabled', enabled),
+    qoderSetMcpMode: (mode: McpAccessMode): Promise<QoderServiceStatus> =>
+      ipcRenderer.invoke('ai:qoder-set-mcp-mode', mode),
     qoderAuthorize: (opts?: { showWindow?: boolean }): Promise<QoderAuthorizeResult> =>
       ipcRenderer.invoke('ai:qoder-authorize', opts),
     qoderRotateKey: (): Promise<{
@@ -509,6 +522,53 @@ const api = {
     /** 列出当前用户所有 Canvas 课程 */
     listCourses: (): Promise<{ ok: boolean; courses?: CanvasCourse[]; error?: string }> =>
       ipcRenderer.invoke('canvas:list-courses'),
+    listAnnouncements: (
+      courseIds: number[],
+      opts?: { startDate?: string; endDate?: string; forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; items: CanvasAnnouncementItem[]; error?: string }> =>
+      ipcRenderer.invoke('canvas:list-announcements', courseIds, opts),
+    getGrades: (
+      courseId?: number,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; grades: CanvasCourseGradeSummary[]; error?: string }> =>
+      ipcRenderer.invoke('canvas:get-grades', courseId, opts),
+    listDiscussions: (
+      courseId: number,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; items: CanvasDiscussionItem[]; error?: string }> =>
+      ipcRenderer.invoke('canvas:list-discussions', courseId, opts),
+    listQuizzes: (
+      courseId: number,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; items: CanvasQuizItem[]; error?: string }> =>
+      ipcRenderer.invoke('canvas:list-quizzes', courseId, opts),
+    listPages: (
+      courseId: number,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; items: CanvasPageItem[]; error?: string }> =>
+      ipcRenderer.invoke('canvas:list-pages', courseId, opts),
+    getPage: (
+      courseId: number,
+      pageUrl: string,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; page?: CanvasPageItem; error?: string }> =>
+      ipcRenderer.invoke('canvas:get-page', courseId, pageUrl, opts),
+    listInbox: (opts?: {
+      scope?: 'inbox' | 'unread' | 'starred' | 'sent' | 'archived'
+      limit?: number
+      forceRefresh?: boolean
+    }): Promise<{ ok: boolean; conversations: CanvasInboxConversation[]; unreadCount: number; error?: string }> =>
+      ipcRenderer.invoke('canvas:list-inbox', opts),
+    getConversation: (
+      conversationId: number,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; conversation?: CanvasInboxConversation; error?: string }> =>
+      ipcRenderer.invoke('canvas:get-conversation', conversationId, opts),
+    getSyllabus: (
+      courseId: number,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; text: string; htmlUrl: string; error?: string }> =>
+      ipcRenderer.invoke('canvas:get-syllabus', courseId, opts),
     /** 扫描一门 Canvas 课程的文件和模块结构 (R2-F2) */
     scanCourse: (courseId: number): Promise<CourseResourceSummary> =>
       ipcRenderer.invoke('canvas:scan-course', courseId),
@@ -558,7 +618,7 @@ const api = {
       error?: string
     }> =>
       ipcRenderer.invoke('canvas:module-video-scan', courseId),
-    /** 为 ExternalTool/ExternalUrl 模块视频生成下载 spec（直接 MP4，走 download:start） */
+    /** 为 ExternalTool/ExternalUrl 模块视频生成下载 spec（直接 MP4 / 纯音频 .m4a，走 download:start） */
     moduleVideoDownload: (
       courseName: string,
       courseId: number,
@@ -567,9 +627,10 @@ const api = {
       destRoot: string,
       conflictStrategy?: FileConflictStrategy,
       term?: string,
-      namingTemplate?: string
+      namingTemplate?: string,
+      qualityOption?: number | string
     ): Promise<{ ok: boolean; specs?: CanvasDownloadTaskSpec[]; error?: string }> =>
-      ipcRenderer.invoke('canvas:module-video-download', courseName, courseId, extTools, extUrls, destRoot, conflictStrategy, term, namingTemplate),
+      ipcRenderer.invoke('canvas:module-video-download', courseName, courseId, extTools, extUrls, destRoot, conflictStrategy, term, namingTemplate, qualityOption),
     /** 立即下载单个模块内嵌视频（不经 queue，同步返回落盘路径）。
      *  cloudUserToken 存在时，下载完 mp4 后上传到云盘。
      *  skipped=true：本地已复用 / 云盘已存在，未产生新内容（与 PPT 课件一致）。 */
@@ -806,12 +867,28 @@ const api = {
       ipcRenderer.invoke('credentials:save-worker-token', token)
   },
   schedule: {
-    fetchEvents: (options?: { startDate?: string; endDate?: string }): Promise<ScheduleFetchResult> =>
+    fetchEvents: (options?: { startDate?: string; endDate?: string; requestId?: string }): Promise<ScheduleFetchResult> =>
       ipcRenderer.invoke('schedule:fetch-events', options),
+    onEventsProgress: (cb: (payload: ScheduleFetchProgressPayload) => void): (() => void) =>
+      subscribe('schedule:events-progress', cb),
     fetchJiaowu: (xnm?: string, xqm?: string): Promise<JiaowuScheduleResult> =>
       ipcRenderer.invoke('schedule:fetch-jiaowu', xnm, xqm),
     exportIcs: (options: IcsExportOptions, events: ScheduleEvent[]): Promise<IcsExportResult> =>
-      ipcRenderer.invoke('schedule:export-ics', options, events)
+      ipcRenderer.invoke('schedule:export-ics', options, events),
+    discoverActivities: (opts?: {
+      channel?: CampusActivityChannel
+      categoryId?: number
+      keyword?: string
+      onlyAvailable?: boolean
+      page?: number
+      perPage?: number
+      forceRefresh?: boolean
+    }): Promise<CampusActivityDiscoveryResult> =>
+      ipcRenderer.invoke('schedule:discover-activities', opts),
+    listCollectedActivities: (opts?: {
+      forceRefresh?: boolean
+    }): Promise<{ ok: boolean; items: CampusActivityItem[]; error?: string }> =>
+      ipcRenderer.invoke('schedule:list-collected-activities', opts)
   },
   planner: {
     load: (): Promise<{ ok: boolean; snapshot: PersonalPlannerSnapshot; error?: string }> =>

@@ -37,6 +37,32 @@ export const VideoRowProgress = memo(function VideoRowProgress({ tid, controllab
   )
 })
 
+/** 课程级聚合进度条复用原语 */
+function AggregateProgressBar({
+  pct,
+  fill,
+  text,
+  textColor,
+  barHeight = 'h-2',
+  textClass = 'text-xs'
+}: {
+  pct: number
+  fill: string
+  text: string
+  textColor: string
+  barHeight?: string
+  textClass?: string
+}) {
+  return (
+    <div className={barHeight === 'h-2' ? 'space-y-1.5' : 'space-y-1'}>
+      <div className={`relative ${barHeight} overflow-hidden rounded-full bg-surface-2`}>
+        <div className={`h-full rounded-full transition-[width] duration-300 ${fill}`} style={{ width: `${pct}%` }} />
+      </div>
+      <div className={`truncate ${textClass} tabular-nums ${textColor}`} title={text}>{text}</div>
+    </div>
+  )
+}
+
 /** PPT 课件 PDF 的课程级聚合进度：current/total 为讲次级（X/Y 讲），
  *  单讲内的图片下载进度折进 message。进度由 canvas:ppt-progress → applyProgress 写入。 */
 export const PptPdfProgressRow = memo(function PptPdfProgressRow({ courseId }: { courseId: number }) {
@@ -63,14 +89,7 @@ export const PptPdfProgressRow = memo(function PptPdfProgressRow({ courseId }: {
     : isDl ? (p.total > 0 ? `${p.received}/${p.total} 讲` : '下载中…') + (p.message ? ` · ${p.message}` : '')
     : '等待中'
   const textColor = isErr ? 'text-warning' : isDone ? 'text-success' : 'text-text-2'
-  return (
-    <div className="space-y-1.5">
-      <div className="relative h-2 overflow-hidden rounded-full bg-surface-2">
-        <div className={`h-full rounded-full transition-[width] duration-300 ${fill}`} style={{ width: `${barWidth}%` }} />
-      </div>
-      <div className={`truncate text-xs tabular-nums ${textColor}`} title={text}>{text}</div>
-    </div>
-  )
+  return <AggregateProgressBar pct={barWidth} fill={fill} text={text} textColor={textColor} />
 })
 
 /** 作业全量归档的课程级聚合进度：current/total 为作业数（X/Y 项） */
@@ -114,14 +133,7 @@ export const AssignmentProgressRow = memo(function AssignmentProgressRow({
     : isDl ? (p.total > 0 ? `${p.received}/${p.total} 项` : '归档中…') + (p.message ? ` · ${p.message}` : '')
     : '等待中'
   const textColor = isErr ? 'text-warning' : isDone ? 'text-success' : 'text-text-2'
-  return (
-    <div className="space-y-1.5">
-      <div className="relative h-2 overflow-hidden rounded-full bg-surface-2">
-        <div className={`h-full rounded-full transition-[width] duration-300 ${fill}`} style={{ width: `${barWidth}%` }} />
-      </div>
-      <div className={`truncate text-xs tabular-nums ${textColor}`} title={text}>{text}</div>
-    </div>
-  )
+  return <AggregateProgressBar pct={barWidth} fill={fill} text={text} textColor={textColor} />
 })
 
 /** 课堂视频/音频分类的快捷扫描入口与 AI 逐字稿导出进度 */
@@ -197,19 +209,14 @@ export const VideoCategoryExtra = memo(function VideoCategoryExtra({
         </div>
       )}
       {p && (
-        <div className="space-y-1">
-          <div className="relative h-1.5 overflow-hidden rounded-full bg-surface-2">
-            <div
-              className={`h-full rounded-full transition-[width] duration-300 ${
-                p.state === 'error' ? 'bg-warning' : p.state === 'done' ? 'bg-success' : 'bg-gradient-to-r from-accent to-accent-light'
-              }`}
-              style={{ width: `${p.total > 0 ? Math.round((p.received / p.total) * 100) : (p.state === 'done' ? 100 : 0)}%` }}
-            />
-          </div>
-          <div className={`truncate text-2xs tabular-nums ${p.state === 'error' ? 'text-warning' : p.state === 'done' ? 'text-success' : 'text-text-3'}`}>
-            {p.message || (p.state === 'done' ? 'AI 字幕导出完成' : '导出中…')}
-          </div>
-        </div>
+        <AggregateProgressBar
+          pct={p.total > 0 ? Math.round((p.received / p.total) * 100) : (p.state === 'done' ? 100 : 0)}
+          fill={p.state === 'error' ? 'bg-warning' : p.state === 'done' ? 'bg-success' : 'bg-gradient-to-r from-accent to-accent-light'}
+          text={p.message || (p.state === 'done' ? 'AI 字幕导出完成' : '导出中…')}
+          textColor={p.state === 'error' ? 'text-warning' : p.state === 'done' ? 'text-success' : 'text-text-3'}
+          barHeight="h-1.5"
+          textClass="text-2xs"
+        />
       )}
     </div>
   )

@@ -137,7 +137,7 @@ export function formatPathFromTemplate(
     }
     let s = rawSeg
     for (const [k, v] of Object.entries({ ...singleSegMap, category: combinedCategory.replace(/\//g, '_') })) {
-      s = s.replace(new RegExp(`\\{${k}\\}`, 'gi'), v)
+      s = s.replace(new RegExp(`\\{${k}\\}`, 'gi'), () => v)
     }
     s = s.trim()
     if (s) outSegments.push(sanitizeFsName(s))

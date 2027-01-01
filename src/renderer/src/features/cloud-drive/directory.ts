@@ -19,19 +19,27 @@ export async function readDirectory(
   throw new Error('目录超过 100000 项，请使用网页版管理')
 }
 
+const nameCollator = new Intl.Collator('zh-CN', { numeric: true })
+
 export type SortKey = 'name' | 'modified' | 'size'
 export function sortItems(items: CloudPanItem[], search: string, sort: SortKey, descending: boolean): CloudPanItem[] {
   const query = search.trim().toLocaleLowerCase()
-  return items
-    .filter(item => item.name.toLocaleLowerCase().includes(query))
-    .sort((a, b) => {
-      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
-      const value =
-        sort === 'size'
-          ? (a.size ?? 0) - (b.size ?? 0)
-          : sort === 'modified'
-            ? (Date.parse(a.modificationTime) || 0) - (Date.parse(b.modificationTime) || 0)
-            : a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
-      return (value || a.name.localeCompare(b.name, 'zh-CN', { numeric: true })) * (descending ? -1 : 1)
+  const filtered = query ? items.filter(item => item.name.toLocaleLowerCase().includes(query)) : items.slice()
+  const dir = descending ? -1 : 1
+  if (sort === 'modified') {
+    const decorated = filtered.map(item => ({ item, ts: Date.parse(item.modificationTime) || 0 }))
+    decorated.sort((a, b) => {
+      if (a.item.type !== b.item.type) return a.item.type === 'dir' ? -1 : 1
+      return ((a.ts - b.ts) || nameCollator.compare(a.item.name, b.item.name)) * dir
     })
+    return decorated.map(entry => entry.item)
+  }
+  return filtered.sort((a, b) => {
+    if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+    const value =
+      sort === 'size'
+        ? (a.size ?? 0) - (b.size ?? 0)
+        : nameCollator.compare(a.name, b.name)
+    return (value || nameCollator.compare(a.name, b.name)) * dir
+  })
 }

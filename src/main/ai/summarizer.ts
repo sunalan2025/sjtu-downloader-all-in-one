@@ -599,10 +599,12 @@ export async function summarizeLectureWithAi(opts: {
     let nextBatchIdx = 0
     let finishedBatches = 0
     let fatalError: string | null = null
+    const batchController = new AbortController()
+    const unlinkBatch = linkAbortSignals(opts.signal, batchController)
 
     const runBatchWorker = async (): Promise<void> => {
       while (nextBatchIdx < batches.length) {
-        if (fatalError || opts.signal?.aborted) return
+        if (fatalError || batchController.signal.aborted) return
         const b = nextBatchIdx++
         const startPage = b * PPT_BATCH_SIZE + 1
         const endPage = startPage + batches[b].length - 1
@@ -635,13 +637,15 @@ export async function summarizeLectureWithAi(opts: {
             { role: 'user', content: batchContent }
           ],
           BATCH_EXTRACT_MAX_TOKENS,
-          { stream: true, signal: opts.signal }
+          { stream: true, signal: batchController.signal }
         )
         if (!batchRes.ok || !batchRes.content) {
+          if (fatalError || opts.signal?.aborted) return
           const errText = batchRes.error || '分批解析 PPT 失败'
           fatalError = isVisionUnsupportedError(errText)
             ? '当前所选模型不支持 PPT 图像识别，请前往「设置 → AI 服务」切换支持看图的多模态模型后重试'
             : errText
+          batchController.abort()
           return
         }
         batchNotes[b] = `【第 ${startPage}–${endPage} 页要点】\n${normalizeMarkdownLatex(batchRes.content)}`
@@ -652,9 +656,13 @@ export async function summarizeLectureWithAi(opts: {
       }
     }
 
-    await Promise.all(
-      Array.from({ length: Math.min(PPT_BATCH_CONCURRENCY, batches.length) }, () => runBatchWorker())
-    )
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(PPT_BATCH_CONCURRENCY, batches.length) }, () => runBatchWorker())
+      )
+    } finally {
+      unlinkBatch()
+    }
 
     if (opts.signal?.aborted) {
       return { ok: false, error: '已取消生成' }

@@ -199,7 +199,7 @@ const MAX_PANEL_WIDTH = 560
 const DEFAULT_PANEL_WIDTH = 400
 
 export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
-  useCopilotContextSync(true)
+  useCopilotContextSync(open)
 
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH)
   const [narrowViewport, setNarrowViewport] = useState(() =>
@@ -234,8 +234,34 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
   const chatInputRef = useRef<HTMLInputElement>(null)
   const modelPickerRef = useRef<HTMLDivElement>(null)
   const contextPopoverRef = useRef<HTMLDivElement>(null)
+  const hasLoadedInitialSessionRef = useRef(false)
+  const streamingContentRef = useRef('')
+  const streamingFlushTimerRef = useRef<number | null>(null)
+  const noticeTimerRef = useRef<number | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
+  const focusTimerRef = useRef<number | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null)
   const [pendingDockCollapsed, setPendingDockCollapsed] = useState(false)
+
+  const clearStreamingBuffer = useCallback((): void => {
+    streamingContentRef.current = ''
+    if (streamingFlushTimerRef.current !== null) {
+      clearTimeout(streamingFlushTimerRef.current)
+      streamingFlushTimerRef.current = null
+    }
+    setStreamingContent('')
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (streamingFlushTimerRef.current !== null) window.clearTimeout(streamingFlushTimerRef.current)
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current)
+      resizeCleanupRef.current?.()
+    }
+  }, [])
 
   const {
     aiProviderPreset,
@@ -270,7 +296,11 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
       if (detail?.draft) {
         setChatInput(detail.draft)
       }
-      window.setTimeout(() => chatInputRef.current?.focus(), 60)
+      if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current)
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null
+        chatInputRef.current?.focus()
+      }, 60)
     }
     window.addEventListener('app:open-copilot', onOpenCopilot)
     return () => window.removeEventListener('app:open-copilot', onOpenCopilot)
@@ -287,47 +317,57 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
     }
   }, [])
 
-  // 展开侧栏时加载最近会话列表与可用模型
+  // 展开侧栏时仅初次加载最近会话列表（不随 activeSession 变更反复请求模型列表）
   useEffect(() => {
     if (!open) return
     let cancelled = false
     void refreshSessions().then(async list => {
-      if (cancelled || activeSession || list.length === 0) return
+      if (cancelled || hasLoadedInitialSessionRef.current || list.length === 0) return
+      hasLoadedInitialSessionRef.current = true
       const loaded = await window.api?.ai?.copilotLoadSession?.(list[0].id).catch(() => null)
       if (!cancelled && loaded) {
-        setActiveSession(loaded)
+        setActiveSession(prev => prev ?? loaded)
       }
     })
-    if (aiProviderPreset === 'qoder' && window.api?.ai?.qoderModels) {
-      setLoadingModels(true)
-      window.api.ai
-        .qoderModels()
-        .then(res => {
-          if (cancelled) return
-          if (res.ok && res.models.length > 0) {
-            setLiveModels(res.models)
-            const cur = useAppStore.getState().aiModel
-            if (!cur || !res.models.includes(cur)) {
-              const picked = pickPreferredLiveModel(res.models, cur)
-              if (picked) setAiConfig({ aiModel: picked })
-            }
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (!cancelled) setLoadingModels(false)
-        })
-    }
     return () => {
       cancelled = true
     }
-  }, [open, aiProviderPreset, activeSession, refreshSessions, setAiConfig])
+  }, [open, refreshSessions])
+
+  useEffect(() => {
+    if (!open || aiProviderPreset !== 'qoder' || !window.api?.ai?.qoderModels) return
+    let cancelled = false
+    setLoadingModels(true)
+    window.api.ai
+      .qoderModels()
+      .then(res => {
+        if (cancelled) return
+        if (res.ok && res.models.length > 0) {
+          setLiveModels(res.models)
+          const cur = useAppStore.getState().aiModel
+          if (!cur || !res.models.includes(cur)) {
+            const picked = pickPreferredLiveModel(res.models, cur)
+            if (picked) setAiConfig({ aiModel: picked })
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoadingModels(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, aiProviderPreset, setAiConfig])
 
   // 订阅流式事件（思考 / 工具调用 / L1 审批卡 / 页面导航 / 正文增量 / 压缩 / 完成）
   useEffect(() => {
     if (!window.api?.ai?.onCopilotStream) return
     return window.api.ai.onCopilotStream(ev => {
-      if (!activeReqIdRef.current || ev.requestId !== activeReqIdRef.current) return
+      const isExternalMcpAction =
+        ev.requestId === 'mcp' &&
+        (ev.type === 'navigate' || ev.type === 'preferences_updated' || ev.type === 'refresh_triggered')
+      if (!isExternalMcpAction && (!activeReqIdRef.current || ev.requestId !== activeReqIdRef.current)) return
       if (ev.type === 'status' && ev.status) {
         setStreamingStatus(ev.status)
       } else if (ev.type === 'navigate' && ev.jumpTarget) {
@@ -410,11 +450,17 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
         setStreamingStatus(null)
       } else if (ev.type === 'delta' && ev.delta) {
         setStreamingStatus(null)
-        setStreamingContent(prev => prev + ev.delta)
+        streamingContentRef.current += ev.delta
+        if (streamingFlushTimerRef.current === null) {
+          streamingFlushTimerRef.current = window.setTimeout(() => {
+            streamingFlushTimerRef.current = null
+            setStreamingContent(streamingContentRef.current)
+          }, 60)
+        }
       } else if (ev.type === 'done') {
         if (ev.session) setActiveSession(ev.session)
         setPendingUserMsg(null)
-        setStreamingContent('')
+        clearStreamingBuffer()
         setStreamingTools([])
         setStreamingStatus(null)
         setPendingApprovals([])
@@ -425,6 +471,8 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
       } else if (ev.type === 'error') {
         setGenerating(false)
         setPendingUserMsg(null)
+        clearStreamingBuffer()
+        setStreamingTools([])
         setStreamingStatus(null)
         setPendingApprovals([])
         setPendingQuestions([])
@@ -434,7 +482,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
         }
       }
     })
-  }, [refreshSessions, setActiveTab, setPendingJumpTarget])
+  }, [clearStreamingBuffer, refreshSessions, setActiveTab, setPendingJumpTarget])
 
   useEffect(() => {
     if (!generating) return
@@ -501,10 +549,11 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
     }
     setGenerating(false)
     setPendingUserMsg(null)
+    clearStreamingBuffer()
     setPendingApprovals([])
     setPendingQuestions([])
     setStreamingStatus(null)
-  }, [])
+  }, [clearStreamingBuffer])
 
   const handleStartNewSession = useCallback(async (): Promise<void> => {
     cancelActive()
@@ -563,7 +612,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
         createdAt: Date.now()
       })
       setGenerating(true)
-      setStreamingContent('')
+      clearStreamingBuffer()
       setStreamingTools([])
       setStreamingStatus(null)
       setPendingApprovals([])
@@ -583,7 +632,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
         if (res.ok && res.session) {
           setActiveSession(res.session)
           setPendingUserMsg(null)
-          setStreamingContent('')
+          clearStreamingBuffer()
           setStreamingTools([])
           setPendingApprovals([])
           setPendingQuestions([])
@@ -612,6 +661,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
       aiModel,
       aiProviderPreset,
       chatInput,
+      clearStreamingBuffer,
       generating,
       refreshSessions
     ]
@@ -666,14 +716,22 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
 
   const flashNotice = useCallback((msg: string): void => {
     setNoticeMsg(msg)
-    window.setTimeout(() => setNoticeMsg(prev => (prev === msg ? null : prev)), 2400)
+    if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null
+      setNoticeMsg(prev => (prev === msg ? null : prev))
+    }, 2400)
   }, [])
 
   const handleCopyMessage = useCallback(async (msgId: string, content: string): Promise<void> => {
     try {
       await navigator.clipboard.writeText(content)
       setCopiedKey(msgId)
-      window.setTimeout(() => setCopiedKey(prev => (prev === msgId ? null : prev)), 1600)
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopiedKey(prev => (prev === msgId ? null : prev))
+      }, 1600)
     } catch {
       /* ignore */
     }
@@ -753,6 +811,7 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
   const handleStartResize = useCallback(
     (e: React.MouseEvent): void => {
       e.preventDefault()
+      resizeCleanupRef.current?.()
       const startX = e.clientX
       const startW = panelWidth
       const onMove = (ev: MouseEvent): void => {
@@ -762,7 +821,9 @@ export function CopilotSidebar({ open, onOpenChange }: CopilotSidebarProps) {
       const onUp = (): void => {
         window.removeEventListener('mousemove', onMove)
         window.removeEventListener('mouseup', onUp)
+        resizeCleanupRef.current = null
       }
+      resizeCleanupRef.current = onUp
       window.addEventListener('mousemove', onMove)
       window.addEventListener('mouseup', onUp)
     },

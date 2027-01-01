@@ -4,8 +4,23 @@
 import { ipcMain, dialog, type BrowserWindow } from 'electron'
 import type Electron from 'electron'
 import { writeFileSync } from 'node:fs'
-import type { ScheduleEvent, IcsExportOptions, ScheduleFetchResult, IcsExportResult, JiaowuScheduleResult } from '../../shared/types'
-import { fetchAllScheduleEvents, fetchJiaowuSchedule } from './schedule-fetcher'
+import type {
+  CampusActivityChannel,
+  CampusActivityDiscoveryResult,
+  CampusActivityItem,
+  ScheduleEvent,
+  ScheduleFetchProgressPayload,
+  IcsExportOptions,
+  ScheduleFetchResult,
+  IcsExportResult,
+  JiaowuScheduleResult
+} from '../../shared/types'
+import {
+  fetchAllScheduleEvents,
+  fetchCollectedActivities,
+  fetchJiaowuSchedule,
+  fetchPublicActivities
+} from './schedule-fetcher'
 import { generateIcsWithStats } from './ics-generator'
 import { getPlannerStore } from '../planner/planner-store'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
@@ -31,11 +46,27 @@ export function registerScheduleHandlers(
 
   handle(
     'schedule:fetch-events',
-    async (_e, options?: { startDate?: string; endDate?: string }): Promise<ScheduleFetchResult> => {
+    async (
+      _e,
+      options?: { startDate?: string; endDate?: string; requestId?: string }
+    ): Promise<ScheduleFetchResult> => {
       if (!appSession) {
         return { ok: false, events: [], error: '未初始化 Session' }
       }
-      return fetchAllScheduleEvents(appSession, options)
+      const reqId = options?.requestId
+      const onProgress = reqId
+        ? (payload: Omit<ScheduleFetchProgressPayload, 'requestId'>) => {
+            try {
+              const win = mainWindowGetter ? mainWindowGetter() : null
+              if (win && !win.isDestroyed()) {
+                win.webContents.send('schedule:events-progress', { ...payload, requestId: reqId })
+              }
+            } catch {
+              /* ignore destroyed window send failures */
+            }
+          }
+        : undefined
+      return fetchAllScheduleEvents(appSession, options, onProgress)
     }
   )
 
@@ -66,7 +97,8 @@ export function registerScheduleHandlers(
       try {
         // [P2-15 安全加固] 不接受渲染端传入任意系统路径，统一由原生系统保存对话框由用户显式选定 .ics 目标路径
         const win = mainWindowGetter ? mainWindowGetter() : null
-        const todayStr = new Date().toISOString().slice(0, 10)
+        const now = new Date()
+        const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
         const defName = `SJTU-课表与日程-${todayStr}.ics`
         const dialogOpts: Electron.SaveDialogOptions = {
           title: '导出标准日历文件 (.ics)',
@@ -115,6 +147,34 @@ export function registerScheduleHandlers(
         const msg = err instanceof Error ? err.message : String(err)
         return { ok: false, error: msg }
       }
+    }
+  )
+
+  handle(
+    'schedule:discover-activities',
+    async (
+      _e,
+      opts?: {
+        channel?: CampusActivityChannel
+        categoryId?: number
+        keyword?: string
+        onlyAvailable?: boolean
+        page?: number
+        perPage?: number
+        forceRefresh?: boolean
+      }
+    ): Promise<CampusActivityDiscoveryResult> => {
+      return fetchPublicActivities(appSession, opts)
+    }
+  )
+
+  handle(
+    'schedule:list-collected-activities',
+    async (
+      _e,
+      opts?: { forceRefresh?: boolean }
+    ): Promise<{ ok: boolean; items: CampusActivityItem[]; error?: string }> => {
+      return fetchCollectedActivities(appSession, opts)
     }
   )
 }

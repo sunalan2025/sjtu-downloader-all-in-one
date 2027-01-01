@@ -124,9 +124,13 @@ export function SetupWizardModal({
   const handleOpenLocalFolder = async (): Promise<void> => {
     setOpenPathError(null)
     if (!window.api?.openPath) return
-    const res = await window.api.openPath(resolvedLocalPath || undefined)
-    if (res && !res.ok) {
-      setOpenPathError(res.error || '无法打开目标目录，请重新选择路径')
+    try {
+      const res = await window.api.openPath(resolvedLocalPath || undefined)
+      if (res && !res.ok) {
+        setOpenPathError(res.error || '无法打开目标目录，请重新选择路径')
+      }
+    } catch (err) {
+      setOpenPathError(err instanceof Error ? err.message : '无法打开目标目录，请重新选择路径')
     }
   }
 
@@ -303,8 +307,12 @@ export function SetupWizardModal({
 
   const handleSelectFolder = async (): Promise<void> => {
     setOpenPathError(null)
-    const p = await window.api.selectFolder()
-    if (p) setLocalDestRoot(p)
+    try {
+      const p = await window.api.selectFolder()
+      if (p) setLocalDestRoot(p)
+    } catch (err) {
+      setOpenPathError(err instanceof Error ? err.message : '无法选择目录')
+    }
   }
 
   const renderCloudDestRootCard = () => {
@@ -631,6 +639,12 @@ export function SetupWizardModal({
                       aria-checked={autoExportPptPdf}
                       tabIndex={0}
                       onClick={() => setAutoExportPptPdf(!autoExportPptPdf)}
+                      onKeyDown={e => {
+                        if (e.key === ' ' || e.key === 'Enter') {
+                          e.preventDefault()
+                          setAutoExportPptPdf(!autoExportPptPdf)
+                        }
+                      }}
                       className={`flex items-center justify-between gap-3 rounded-xl border p-3 cursor-pointer transition-all select-none ${
                         autoExportPptPdf
                           ? 'border-accent bg-accent/10 shadow-2xs'
@@ -670,6 +684,12 @@ export function SetupWizardModal({
                       aria-checked={canvasExportSrt}
                       tabIndex={0}
                       onClick={() => setCanvasExportSrt(!canvasExportSrt)}
+                      onKeyDown={e => {
+                        if (e.key === ' ' || e.key === 'Enter') {
+                          e.preventDefault()
+                          setCanvasExportSrt(!canvasExportSrt)
+                        }
+                      }}
                       className={`flex items-center justify-between gap-3 rounded-xl border p-3 cursor-pointer transition-all select-none ${
                         canvasExportSrt
                           ? 'border-accent bg-accent/10 shadow-2xs'
@@ -709,6 +729,12 @@ export function SetupWizardModal({
                       aria-checked={canvasExportMarkdown}
                       tabIndex={0}
                       onClick={() => setCanvasExportMarkdown(!canvasExportMarkdown)}
+                      onKeyDown={e => {
+                        if (e.key === ' ' || e.key === 'Enter') {
+                          e.preventDefault()
+                          setCanvasExportMarkdown(!canvasExportMarkdown)
+                        }
+                      }}
                       className={`flex items-center justify-between gap-3 rounded-xl border p-3 cursor-pointer transition-all select-none ${
                         canvasExportMarkdown
                           ? 'border-accent bg-accent/10 shadow-2xs'

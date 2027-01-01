@@ -5,7 +5,7 @@
 // TriState / triStateFromCount 与视觉无关但被两侧引用，落在 widgets.tsx 并在此
 // re-export，保持 DownloadUI barrel 的既有导出面。
 
-import { useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { DownloadProgress, DownloadState, CnmoocResourceFilter } from '@shared/types'
 import { Segmented, type SegmentedOption } from './Segmented'
 import { Spinner } from './Spinner'
@@ -110,28 +110,42 @@ export function CtrlIcon({ kind, size = 14 }: { kind: 'pause' | 'resume' | 'canc
 }
 
 export function ProgressBar({ p }: { p: DownloadProgress }) {
-  const prevRef = useRef<{ t: number; r: number; speed: number }>({ t: 0, r: 0, speed: 0 })
+  const prevRef = useRef<{ taskId: string; t: number; r: number; speed: number }>({
+    taskId: p.taskId,
+    t: 0,
+    r: 0,
+    speed: 0
+  })
+  const [speed, setSpeed] = useState(0)
 
-  // 仅字节单位任务计算速度；count 单位（HLS 切片数）不算速度（切片/秒会被误格式化为字节/秒）
-  if (p.state === 'downloading' && p.unit !== 'count') {
-    if (p.received > prevRef.current.r) {
-      const now = Date.now()
-      if (prevRef.current.t > 0) {
-        const dt = (now - prevRef.current.t) / 1000
-        const db = p.received - prevRef.current.r
-        if (dt > 0.1) {
-          const inst = db / dt
-          // EMA 平滑，避免数字跳动
-          prevRef.current.speed =
-            prevRef.current.speed === 0 ? inst : prevRef.current.speed * 0.6 + inst * 0.4
-        }
-      }
-      prevRef.current.t = now
-      prevRef.current.r = p.received
+  // 仅字节单位下载任务计算 EMA 速度；置于 useEffect 中避免 StrictMode 双渲染污染 ref，并在 taskId 切换时重置
+  useEffect(() => {
+    if (prevRef.current.taskId !== p.taskId) {
+      prevRef.current = { taskId: p.taskId, t: 0, r: 0, speed: 0 }
+      setSpeed(0)
     }
-  } else {
-    prevRef.current = { t: 0, r: 0, speed: 0 }
-  }
+    if (p.state === 'downloading' && p.unit !== 'count') {
+      if (p.received > prevRef.current.r) {
+        const now = Date.now()
+        if (prevRef.current.t > 0) {
+          const dt = (now - prevRef.current.t) / 1000
+          const db = p.received - prevRef.current.r
+          if (dt > 0.1) {
+            const inst = db / dt
+            const nextSpeed =
+              prevRef.current.speed === 0 ? inst : prevRef.current.speed * 0.6 + inst * 0.4
+            prevRef.current.speed = nextSpeed
+            setSpeed(nextSpeed)
+          }
+        }
+        prevRef.current.t = now
+        prevRef.current.r = p.received
+      }
+    } else {
+      prevRef.current = { taskId: p.taskId, t: 0, r: 0, speed: 0 }
+      setSpeed(0)
+    }
+  }, [p.taskId, p.state, p.unit, p.received])
 
   const pct =
     p.total > 0
@@ -193,8 +207,8 @@ export function ProgressBar({ p }: { p: DownloadProgress }) {
               )}
               <span className="ml-2 font-medium text-text-1">{pct}%</span>
             </span>
-            {p.unit !== 'count' && prevRef.current.speed > 0 && (
-              <span className="text-text-3">{formatBytes(prevRef.current.speed)}/s</span>
+            {p.unit !== 'count' && speed > 0 && (
+              <span className="text-text-3">{formatBytes(speed)}/s</span>
             )}
           </>
         ) : (

@@ -72,25 +72,62 @@ function renderLatexSafely(expr: string, displayMode: boolean): string {
   }
 }
 
+function createPlaceholderNonce(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID().replace(/-/g, '')
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 仅在 HTML 标签之外的纯文本段替换占位符，彻底杜绝占位符出现在属性引号内时引发属性逃逸。
+ */
+function replacePlaceholdersOutsideTags(
+  html: string,
+  pattern: RegExp,
+  replacer: (index: number) => string
+): string {
+  return html
+    .split(/(<[^>]*>)/)
+    .map((segment, i) => {
+      if (i % 2 === 1) return segment
+      return segment.replace(pattern, (_m, idxStr: string) => replacer(Number(idxStr)))
+    })
+    .join('')
+}
+
 /**
  * 将 Markdown + LaTeX（`$...$`、`$$...$$`、`\(...\)`、`\[...\]`）编译为安全 HTML：
- * 1. 先隔离代码块与公式，防止 Markdown 解析器破坏 LaTeX 中的 `_`、`*`、`\\`；
+ * 1. 使用单次随机 nonce 隔离代码块与公式，防止 Markdown 解析器破坏 LaTeX 中的 `_`、`*`、`\\` 或与字面量碰撞；
  * 2. 用 `marked`（GFM 表格/换行）生成 HTML 并给每个表格套上可键盘横向滚动的 `.md-table-wrapper`；
- * 3. 对所有非信任 Markdown HTML 执行严格白名单净化（DOMPurify），再回填 `trust: false` 的 KaTeX 输出。
+ * 3. 对所有非信任 Markdown HTML 执行严格白名单净化（DOMPurify），再仅在文本节点内回填 `trust: false` 的 KaTeX 输出。
  */
 export function renderMarkdownToSafeHtml(markdown: string): string {
   if (!markdown || !markdown.trim()) return ''
 
+  const nonce = createPlaceholderNonce()
+  const codePrefix = `MDCODE${nonce}X`
+  const mathBlockPrefix = `MDMATHB${nonce}X`
+  const mathInlinePrefix = `MDMATHI${nonce}X`
+  const codeSlotRe = new RegExp(`${escapeRegExp(codePrefix)}(\\d+)END`, 'g')
+  const mathBlockParaRe = new RegExp(`<p>\\s*${escapeRegExp(mathBlockPrefix)}(\\d+)END\\s*</p>`, 'g')
+  const mathBlockTextRe = new RegExp(`${escapeRegExp(mathBlockPrefix)}(\\d+)END`, 'g')
+  const mathInlineTextRe = new RegExp(`${escapeRegExp(mathInlinePrefix)}(\\d+)END`, 'g')
+
   const codeSlots: string[] = []
   const withProtectedCode = markdown.replace(/```[\s\S]*?```|`[^`\n]+`/g, match => {
     const idx = codeSlots.push(match) - 1
-    return `@@CODE_SLOT_${idx}@@`
+    return `${codePrefix}${idx}END`
   })
 
   const mathSlots: Array<{ expr: string; display: boolean }> = []
   const pushMath = (expr: string, display: boolean): string => {
     const idx = mathSlots.push({ expr, display }) - 1
-    return display ? `\n\n@@MATH_BLOCK_${idx}@@\n\n` : `@@MATH_INLINE_${idx}@@`
+    return display ? `\n\n${mathBlockPrefix}${idx}END\n\n` : `${mathInlinePrefix}${idx}END`
   }
 
   let withProtectedMath = withProtectedCode
@@ -108,7 +145,7 @@ export function renderMarkdownToSafeHtml(markdown: string): string {
 
   // 还原代码块占位符后交由 marked 编译
   withProtectedMath = withProtectedMath.replace(
-    /@@CODE_SLOT_(\d+)@@/g,
+    codeSlotRe,
     (_m, idxStr: string) => codeSlots[Number(idxStr)] ?? ''
   )
 
@@ -133,16 +170,29 @@ export function renderMarkdownToSafeHtml(markdown: string): string {
 
   const sanitized = sanitizeMarkdownHtml(enhanced)
 
-  // 回填 KaTeX 渲染结果（trust: false 保证不会产生脚本或外链注入）
-  return sanitized
-    .replace(/(?:<p>)?@@MATH_BLOCK_(\d+)@@(?:<\/p>)?/g, (_m, idxStr: string) => {
-      const slot = mathSlots[Number(idxStr)]
+  // 先将整段仅包含独立公式占位符的 <p> 节点替换为公式块容器（仅匹配闭合 <p>...</p>，不会命中属性引号内内容）
+  const withBlocks = sanitized.replace(mathBlockParaRe, (_m, idxStr: string) => {
+    const slot = mathSlots[Number(idxStr)]
+    return slot ? `<div class="md-math-block">${renderLatexSafely(slot.expr, true)}</div>` : ''
+  })
+
+  // 再仅在 HTML 标签外的纯文本段中回填剩余 KaTeX 渲染结果（trust: false 保证不会产生脚本或外链注入）
+  const withRemainingBlocks = replacePlaceholdersOutsideTags(
+    withBlocks,
+    mathBlockTextRe,
+    idx => {
+      const slot = mathSlots[idx]
       return slot ? `<div class="md-math-block">${renderLatexSafely(slot.expr, true)}</div>` : ''
-    })
-    .replace(/@@MATH_INLINE_(\d+)@@/g, (_m, idxStr: string) => {
-      const slot = mathSlots[Number(idxStr)]
+    }
+  )
+  return replacePlaceholdersOutsideTags(
+    withRemainingBlocks,
+    mathInlineTextRe,
+    idx => {
+      const slot = mathSlots[idx]
       return slot ? renderLatexSafely(slot.expr, false) : ''
-    })
+    }
+  )
 }
 
 /** 将 Markdown 讲义清洗为干净易粘贴的纯文本（适合直接贴入 Word / 微信 / 笔记软件） */

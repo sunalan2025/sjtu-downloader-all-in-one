@@ -13,6 +13,7 @@ import {
   type CanvasModule
 } from '../../shared/types'
 import { safeFetch, sanitizeForLog } from './safe-fetch'
+import { calculateBackoffMs } from '../download-engine/domain-guard'
 import { sanitizeFsName } from '../../shared/utils'
 
 export { sanitizeFsName }
@@ -39,15 +40,23 @@ export function isForbiddenError(err: unknown): boolean {
 
 const CANVAS_ACCEPT = 'application/json+canvas-string-ids, application/json'
 
-/** 自动翻页的 Canvas API 请求。返回所有页的合并结果。 */
+const CANVAS_MAX_PAGES = 50
+
+/** 自动翻页的 Canvas API 请求。返回所有页的合并结果（防循环与跨域重定向泄露）。 */
 export async function canvasFetchAll<T>(
   ses: Electron.Session,
   path: string,
-  params?: Record<string, string>
+  params?: Record<string, string>,
+  maxPages = CANVAS_MAX_PAGES
 ): Promise<T[]> {
   const results: T[] = []
+  const seenUrls = new Set<string>()
   let url: string | null = buildUrl(path, params)
-  while (url) {
+  let pages = 0
+  while (url && pages < maxPages) {
+    if (seenUrls.has(url)) break
+    seenUrls.add(url)
+    pages++
     const resp = await canvasFetchWithRetry(ses, url, { method: 'GET', headers: { Accept: CANVAS_ACCEPT } })
     if (!resp.ok) {
       const text = await resp.text()
@@ -59,7 +68,7 @@ export async function canvasFetchAll<T>(
     } else {
       results.push(data as T)
     }
-    // 跟 Link: <url>; rel="next" 翻页
+    // 跟 Link: <url>; rel="next" 翻页（校验同源防 Cookie 泄露）
     url = getNextUrl(resp.headers.get('link'))
   }
   return results
@@ -95,28 +104,22 @@ async function canvasFetchWithRetry(
   url: string,
   init: RequestInit
 ): Promise<Response> {
+  const method = (init.method || 'GET').toUpperCase()
+  const isIdempotent = method === 'GET' || method === 'HEAD'
   let attempt = 0
   for (;;) {
     try {
       // [P2-01 Fix] 外层已统一负责 429 指数退避，此处传 maxRetries=0 避免 5×5=25 次双重放大限流
       const resp = await safeFetch(ses, url, init, 0)
       if (resp.status !== 429) return resp
-      // 已读消费 body 会被丢，但 429 通常无有用 body，直接关闭
       try { await resp.text() } catch { /* ignore */ }
       if (attempt >= CANVAS_MAX_RATE_LIMIT_RETRIES) return resp
-      // Retry-After 可能是秒数或 HTTP 日期，这里只处理秒数；缺省用指数退避
-      const ra = resp.headers.get('retry-after')
-      let delayMs: number
-      if (ra && /^\d+$/.test(ra.trim())) {
-        delayMs = Math.min(Number(ra.trim()) * 1000, 30_000)
-      } else {
-        delayMs = Math.min(Math.pow(2, attempt) * 1000, 16_000)
-      }
+      const delayMs = calculateBackoffMs(resp.headers.get('retry-after'), attempt + 1)
       await new Promise<void>(r => setTimeout(r, delayMs))
       attempt++
     } catch (err) {
       const isTimeout = err instanceof Error && err.message.includes('请求超时')
-      if (isTimeout && attempt < 2) {
+      if (isIdempotent && isTimeout && attempt < 2) {
         attempt++
         console.warn(`[canvas] 请求超时，正在进行第 ${attempt} 次重试: ${sanitizeForLog(url)}`)
         await new Promise<void>(r => setTimeout(r, 1000 * attempt))
@@ -131,14 +134,29 @@ function buildUrl(path: string, params?: Record<string, string>): string {
   const base = path.startsWith('http') ? path : `${CANVAS_API_BASE}${path}`
   if (!params || Object.keys(params).length === 0) return base
   const qs = new URLSearchParams(params).toString()
-  return `${base}?${qs}`
+  return `${base}${base.includes('?') ? '&' : '?'}${qs}`
 }
 
-/** Canvas 用 Link: <url>; rel="next" 做分页 */
-function getNextUrl(linkHeader: string | null): string | null {
+/** Canvas 用 Link: <url>; rel="next" 做分页；强制校验同源以防会话 Cookie 外泄。 */
+export function getNextUrl(linkHeader: string | null, expectedOrigin = CANVAS_BASE_URL): string | null {
   if (!linkHeader) return null
-  const m = /<([^>]+)>;\s*rel="next"/.exec(linkHeader)
-  return m?.[1] ?? null
+  let expected: string
+  try {
+    expected = new URL(expectedOrigin).origin.toLowerCase()
+  } catch {
+    return null
+  }
+  for (const part of linkHeader.split(',')) {
+    const m = /<([^>]+)>;\s*rel="next"/i.exec(part)
+    if (!m?.[1]) continue
+    try {
+      const next = new URL(m[1], expectedOrigin)
+      if (next.origin.toLowerCase() === expected) return next.toString()
+    } catch {
+      continue
+    }
+  }
+  return null
 }
 
 // ─── 课程列表 ────────────────────────────────────────────────
@@ -351,7 +369,7 @@ export async function fetchPageBody(
 ): Promise<string> {
   const data = await canvasFetch<Record<string, unknown>>(
     ses,
-    `/courses/${courseId}/pages/${pageUrl}`
+    `/courses/${courseId}/pages/${encodeURIComponent(pageUrl)}`
   )
   return (data.body as string) || ''
 }

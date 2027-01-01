@@ -7,7 +7,10 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin({ exclude: ['@electron-toolkit/utils', 'cheerio', 'pdf-lib'] })],
     build: {
       rollupOptions: {
-        input: { index: resolve(__dirname, 'src/main/index.ts') }
+        input: {
+          index: resolve(__dirname, 'src/main/index.ts'),
+          'pdf-extract-worker': resolve(__dirname, 'src/main/ai/pdf-extract-worker.ts')
+        }
       }
     }
   },

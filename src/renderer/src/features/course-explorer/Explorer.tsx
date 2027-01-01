@@ -1,13 +1,13 @@
 import { useToast } from '../../hooks/useToast'
 import { Toast } from '../../components/Toast'
-import { memo, useMemo, useEffect, useRef, useState, useCallback } from 'react'
+import { cloneElement, memo, useMemo, useEffect, useRef, useState, useCallback, type ReactElement } from 'react'
 import { useShallow } from 'zustand/shallow'
 import { NetdiskViewModeSwitch } from '../../components/DownloadUI'
 import { Toolbar } from '../../components/ui'
 import { IconArrowLeft, IconArrowRight, IconArrowUp } from '../../components/Icons'
 import { useAppStore } from '../../store/app'
 import { estimateResourceSize, getDownloadActionLabels } from '@shared/utils'
-import { FloatingCommandIsland, type VideoPerspective, type CategorySelectionState } from '../../components/FloatingCommandIsland'
+import { FloatingCommandIsland, type FloatingCommandIslandProps, type VideoPerspective, type CategorySelectionState } from '../../components/FloatingCommandIsland'
 import { computeBatchStats } from '../../download/progress'
 import { collectDeduplicatedSummaryTargets, runBatchAiSummaries } from '../../download/batch-ai-summary'
 import { NetdiskCourseExplorerProps, resolveCategoryChipKey, type NetdiskFileItem } from './model'
@@ -20,11 +20,43 @@ import { GridView } from './GridView'
 import { useVisibleCourses } from './useVisibleCourses'
 import { CourseMenuContext, type CourseMenuEntry } from './Selection'
 import type { MenuAction } from '../file-manager/ContextMenu'
-import { copyFileText, matchesFile, type FileInfo, type FileKind } from '../file-manager/files'
+import { copyFileText, isAudioFile, matchesFile, type FileInfo, type FileKind } from '../file-manager/files'
 import { fileKindOptions } from '../file-manager/DirectoryFilter'
 import { PropertiesDialog } from '../file-manager/PropertiesDialog'
 import { useNavigationHistory } from '../file-manager/useNavigationHistory'
 import { useClickOutside } from '../../hooks/useClickOutside'
+
+const courseNameCollator = new Intl.Collator('zh-CN', { numeric: true })
+
+export function shouldConsumeJumpTarget(
+  target: { tab?: string; courseId?: number | string; query?: string } | null | undefined,
+  activeTab: string,
+  navCourseId?: number | string
+): boolean {
+  if (!target?.query) return false
+  if (target.tab && target.tab !== activeTab) return false
+  if (target.courseId !== undefined && String(target.courseId) !== String(navCourseId)) return false
+  return true
+}
+
+function ExplorerFloatingIsland({
+  hasSelectedItems,
+  children
+}: {
+  hasSelectedItems: boolean
+  children: ReactElement<FloatingCommandIslandProps>
+}) {
+  const storeDownloading = useAppStore(s => s.downloading)
+  const batchProgress = useAppStore(
+    useShallow(s => {
+      if (!s.downloading || s.batchTaskIds.length === 0) return undefined
+      const isBoth = s.downloadMode === 'both'
+      return computeBatchStats(s.batchTaskIds, s.progress, s.cloudLinkedIds, isBoth)
+    })
+  )
+  if (!hasSelectedItems && !storeDownloading) return null
+  return cloneElement(children, { batchProgress })
+}
 
 const sortOptions: Array<{ value: 'name' | 'size' | 'modified'; label: string }> = [
   { value: 'name', label: '按名称' },
@@ -83,14 +115,6 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   const [toolbarMoreOpen, setToolbarMoreOpen] = useState(false)
   const toolbarMoreRef = useRef<HTMLDivElement>(null)
   useClickOutside(toolbarMoreRef, () => setToolbarMoreOpen(false), { enabled: toolbarMoreOpen })
-  useEffect(() => {
-    if (!toolbarMoreOpen) return
-    const onEsc = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') setToolbarMoreOpen(false)
-    }
-    window.addEventListener('keydown', onEsc)
-    return () => window.removeEventListener('keydown', onEsc)
-  }, [toolbarMoreOpen])
 
   const courses = useMemo(() => sourceCourses.map(course => {
     const isTargetCourse = String(course.id) === String(navState.courseId)
@@ -113,12 +137,20 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       })
       .map(category => {
         if (!isTargetCourse || category.id !== navState.categoryId) return category
+        const filtered = category.items.filter(item => matchesFile({ ...item, modified: item.date }, query, kind, fileExtraText(item)))
+        const dir = descending ? -1 : 1
+        const sortedItems = sort === 'modified'
+          ? filtered
+              .map(item => ({ item, ts: Date.parse(item.date ?? '') || 0 }))
+              .sort((a, b) => ((a.ts - b.ts) || courseNameCollator.compare(a.item.name, b.item.name)) * dir)
+              .map(entry => entry.item)
+          : filtered.sort((a, b) => {
+              const difference = sort === 'size' ? (a.size ?? 0) - (b.size ?? 0) : courseNameCollator.compare(a.name, b.name)
+              return (difference || courseNameCollator.compare(a.name, b.name)) * dir
+            })
         return {
           ...category,
-          items: category.items.filter(item => matchesFile({ ...item, modified: item.date }, query, kind, fileExtraText(item))).sort((a, b) => {
-            const difference = sort === 'size' ? (a.size ?? 0) - (b.size ?? 0) : sort === 'modified' ? (Date.parse(a.date ?? '') || 0) - (Date.parse(b.date ?? '') || 0) : a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
-            return (difference || a.name.localeCompare(b.name, 'zh-CN', { numeric: true })) * (descending ? -1 : 1)
-          })
+          items: sortedItems
         }
       })
     return { ...course, categories: nextCategories }
@@ -127,10 +159,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
   const pendingJumpTarget = useAppStore(s => s.pendingJumpTarget)
   const setPendingJumpTarget = useAppStore(s => s.setPendingJumpTarget)
   useEffect(() => {
-    if (!pendingJumpTarget?.query) return
-    if (pendingJumpTarget.courseId !== undefined && String(pendingJumpTarget.courseId) !== String(navState.courseId)) {
-      return
-    }
+    if (!shouldConsumeJumpTarget(pendingJumpTarget, activeTab, navState.courseId) || !pendingJumpTarget?.query) return
     const qLower = pendingJumpTarget.query.trim().toLowerCase()
     const matchedCourse = sourceCourses.find(c => String(c.id) === String(navState.courseId))
     if (matchedCourse && qLower && ((viewMode !== 'column' && navState.level === 'course') || (viewMode === 'column' && !navState.categoryId))) {
@@ -143,7 +172,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
     }
     setGlobalSearchQuery(pendingJumpTarget.query)
     setPendingJumpTarget(null)
-  }, [pendingJumpTarget, navState.courseId, navState.level, navState.categoryId, sourceCourses, viewMode, navigateTo, setGlobalSearchQuery, setPendingJumpTarget])
+  }, [pendingJumpTarget, activeTab, navState.courseId, navState.level, navState.categoryId, sourceCourses, viewMode, navigateTo, setGlobalSearchQuery, setPendingJumpTarget])
   const onNavigate: NetdiskCourseExplorerProps['onNavigate'] = next => {
     setDetailFile(null)
     setPreviewTarget(null)
@@ -153,7 +182,8 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
     setKind('all')
     navigateTo(next)
   }
-  const history = useNavigationHistory(navState, onNavigate, JSON.stringify(sourceCourses.map(course => course.id)))
+  const historyScope = useMemo(() => JSON.stringify(sourceCourses.map(course => course.id)), [sourceCourses])
+  const history = useNavigationHistory(navState, onNavigate, historyScope)
   const filterChanged = () => {
     setDetailFile(null)
     setPreviewTarget(null)
@@ -414,16 +444,6 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       .finally(() => setBatchSummarizing(false))
   }, [batchSummarizing, selectedStats.summaryTargets, showToast])
 
-  // ── 本轮批量下载进度（供岛的进度环）：复用领域层 computeBatchStats 统一口径 ──
-  const storeDownloading = useAppStore(s => s.downloading)
-  const batchProgress = useAppStore(
-    useShallow(s => {
-      if (!s.downloading || s.batchTaskIds.length === 0) return undefined
-      const isBoth = s.downloadMode === 'both'
-      return computeBatchStats(s.batchTaskIds, s.progress, s.cloudLinkedIds, isBoth)
-    })
-  )
-
   const handleStartDownload = useCallback(() => {
     const shouldAlsoRunAi =
       includeAiSummary &&
@@ -471,7 +491,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       const category = entry.kind === 'file' ? owner?.categories.find(category => category.items.some(item => item.id === entry.item.id)) : undefined
       return { name: entry.item.name, path: `课程资源:/${[owner?.term, owner?.name, category?.name, entry.kind !== 'course' ? entry.item.name : null].filter(Boolean).join('/')}`, directory: entry.kind !== 'file', size: entry.kind === 'file' ? entry.item.size : undefined, modified: entry.kind === 'file' ? entry.item.date : undefined }
     })
-    const copy = (text: string) => { void copyFileText(text).then(() => showToast('已复制')).catch(() => showToast('复制失败，请检查剪贴板权限')) }
+    const copy = (text: string) => { void copyFileText(text).then(() => showToast('已复制')).catch(() => showToast('复制失败，请检查剪贴板权限', 'error')) }
     return [{ id: 'download', label: `${currentDownloadMode === 'cloud' ? '转存到云盘' : labels.verb}${entries.length > 1 ? `（${entries.length} 项）` : ''}`, run: () => {
       if (entries.length === 1 && entries[0].kind === 'file') {
         const file = entries[0].item
@@ -496,6 +516,13 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
         }
         if (onDownloadEntries && resolvedFiles.length > 0) {
           onDownloadEntries(resolvedFiles)
+        } else if (entries.length === 1 && entries[0].kind === 'course') {
+          const targetCourse = entries[0].item
+          if (targetCourse.onDownload) targetCourse.onDownload()
+          else if (onDownloadCourse) onDownloadCourse(targetCourse)
+          else showToast('该课程暂无可下载资源', 'info')
+        } else if (resolvedFiles.length === 0) {
+          showToast('所选项目暂无可下载资源', 'info')
         } else {
           handleStartDownload()
         }
@@ -634,10 +661,25 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
                       intervalMinutes: 30
                     })
                     if (res.ok) {
+                      if (!st.librarySearchEntries.some(e => e.courseKey === subCourseKey)) {
+                        st.setLibrarySearchEntries([
+                          ...st.librarySearchEntries,
+                          {
+                            key: subCourseKey,
+                            courseKey: subCourseKey,
+                            courseName: targetCourseForBar.name,
+                            platform: activeTab,
+                            itemCount: targetCourseForBar.itemCount || 0,
+                            hasUpdates: false
+                          }
+                        ])
+                      }
                       showToast('已加入资源库自动同步')
                     } else {
-                      showToast(res.error || '加入资源库失败')
+                      showToast(res.error || '加入资源库失败', 'error')
                     }
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : '加入资源库失败', 'error')
                   } finally {
                     setSubscribingCourse(false)
                   }
@@ -846,9 +888,8 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
       </div>
 
       {/* 底部浮动命令动作岛 (选中项 > 0 或本轮批量下载进行中)。
-          batchProgress 基于 batchTaskIds 实时聚合进度（both 模式区分下载中/上传中），
-          让批量进度在岛上以进度环实时可见。 */}
-      {(selectedStats.totalItems > 0 || storeDownloading) && (
+          batchProgress 订阅下沉至 ExplorerFloatingIsland，避免高频进度帧重绘整个 Explorer。 */}
+      <ExplorerFloatingIsland hasSelectedItems={selectedStats.totalItems > 0}>
         <FloatingCommandIsland
           selectedSummary={{
             courseCount: selectedStats.courseCount,
@@ -872,13 +913,12 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
           summarizableCount={selectedStats.summaryTargets.length}
           batchSummarizing={batchSummarizing}
           onBatchAiSummarize={triggerBatchAiSummaries}
-          batchProgress={batchProgress}
           downloadMode={currentDownloadMode}
         />
-      )}
+      </ExplorerFloatingIsland>
 
       {/* Toast 提示浮条 */}
-      {detailFile && <Dialog title="课件详情" onClose={() => setDetailFile(null)}>
+      {detailFile && <Dialog title={detailFile.academicDetail ? (currentCategory?.name || '详情') : '课件详情'} onClose={() => setDetailFile(null)}>
         <FileDetailInspector
           item={currentCategory?.items.find(item => item.id === detailFile.id) ?? detailFile}
           course={currentCourse}
@@ -889,7 +929,10 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
           inDialog
           onOpenPreview={target => {
             setDetailFile(null)
-            setPreviewTarget({ item: target })
+            setPreviewTarget({
+              item: target,
+              initialTab: target.lecturePreview?.platform === 'audited' ? 'ai' : undefined
+            })
           }}
         />
       </Dialog>}
@@ -898,7 +941,7 @@ export const NetdiskCourseExplorer = memo(function NetdiskCourseExplorer({
         onClose={() => setPreviewTarget(null)}
         title={previewTarget?.item.name || ''}
         preview={previewTarget?.item.lecturePreview}
-        isAudio={previewTarget?.item.type === 'M4A' || previewTarget?.item.type === 'MP3'}
+        isAudio={previewTarget ? isAudioFile(previewTarget.item) : false}
         initialTab={previewTarget?.initialTab}
         onTriggerDownload={
           previewTarget && !previewTarget.item.disabled

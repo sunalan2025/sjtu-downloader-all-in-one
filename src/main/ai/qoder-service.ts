@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { createServer } from 'node:net'
 import { dirname, join } from 'node:path'
 import type {
+  McpAccessMode,
   QoderQuotaBucket,
   QoderQuotaPool,
   QoderQuotaSnapshot,
@@ -18,6 +19,7 @@ import { sjtuSession } from '../session'
 import {
   getLocalProtocolProxyPort,
   setLocalProxyMcpEnabled,
+  setLocalProxyMcpMode,
   startLocalProtocolProxy,
   stopLocalProtocolProxy,
   updateLocalProtocolProxyUpstream
@@ -53,6 +55,7 @@ interface QoderDataFile {
 interface QoderPrefsFile {
   enabled: boolean
   mcpEnabled?: boolean
+  mcpMode?: McpAccessMode
   managedApiKey?: string
   managedAdminPassword?: string
   lastPatCreatedAtByAccount?: Record<string, number>
@@ -73,6 +76,7 @@ let startPromiseEpoch = 0
 let startPromise: Promise<{ ok: boolean; baseUrl?: string; apiKey?: string; error?: string }> | null = null
 let quotaWarmupPromise: Promise<{ ok: boolean; error?: string }> | null = null
 let quotaFetchPromise: Promise<QoderQuotaSnapshot> | null = null
+let quotaFetchEpoch = 0
 let invalidPatFingerprint: string | null = null
 const failedWarmupUntilByFp = new Map<string, number>()
 let authoringFlagGetter: () => boolean = () => false
@@ -509,6 +513,7 @@ function readQoderPrefs(): QoderPrefsFile {
     return {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
       mcpEnabled: parsed.mcpEnabled === true,
+      mcpMode: parsed.mcpMode === 'full' ? 'full' : 'readonly',
       managedApiKey: typeof parsed.managedApiKey === 'string' && parsed.managedApiKey.trim() ? parsed.managedApiKey.trim() : undefined,
       managedAdminPassword:
         typeof parsed.managedAdminPassword === 'string' && parsed.managedAdminPassword.trim()
@@ -546,17 +551,33 @@ export function isQoderServiceEnabled(): boolean {
   return readQoderPrefs().enabled
 }
 
-/** 读取用户是否主动开放本机只读 MCP 工具接口（默认关闭） */
+/** 读取用户是否主动开放本机 MCP 工具接口（默认关闭） */
 export function isQoderMcpEnabled(): boolean {
   return readQoderPrefs().mcpEnabled === true
 }
 
-/** 开启或关闭本机只读 MCP 接口（仅开放 L0 只读工具） */
+/** 读取本机 MCP 权限档位（默认 readonly 仅查询） */
+export function getQoderMcpMode(): McpAccessMode {
+  return readQoderPrefs().mcpMode === 'full' ? 'full' : 'readonly'
+}
+
+/** 开启或关闭本机 MCP 接口 */
 export async function setQoderMcpEnabled(enabled: boolean): Promise<QoderServiceStatus> {
   const prefs = readQoderPrefs()
   prefs.mcpEnabled = Boolean(enabled)
   writeQoderPrefs(prefs)
   setLocalProxyMcpEnabled(Boolean(enabled))
+  setLocalProxyMcpMode(prefs.mcpMode === 'full' ? 'full' : 'readonly')
+  return getQoderServiceStatus()
+}
+
+/** 切换本机 MCP 权限档位（readonly 仅查询 / full 全功能） */
+export async function setQoderMcpMode(mode: McpAccessMode): Promise<QoderServiceStatus> {
+  const normalized: McpAccessMode = mode === 'full' ? 'full' : 'readonly'
+  const prefs = readQoderPrefs()
+  prefs.mcpMode = normalized
+  writeQoderPrefs(prefs)
+  setLocalProxyMcpMode(normalized)
   return getQoderServiceStatus()
 }
 
@@ -1093,6 +1114,8 @@ export async function ensureManagedQoderRunning(): Promise<{
         return { ok: false, error: 'Qoder 服务已被停止或注销，已清理运行实例' }
       }
       if (getLocalProtocolProxyPort() !== managedPort) {
+        setLocalProxyMcpEnabled(isQoderMcpEnabled())
+        setLocalProxyMcpMode(getQoderMcpMode())
         const proxyRes = await startLocalProtocolProxy({
           port: managedPort,
           upstreamBaseUrl: internalBaseUrl,
@@ -1164,7 +1187,7 @@ export async function ensureManagedQoderRunning(): Promise<{
       }
 
       const child = spawn(binPath, [], {
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['ignore', 'ignore', 'pipe'],
         windowsHide: true,
         env: {
           ...process.env,
@@ -1227,6 +1250,7 @@ export async function ensureManagedQoderRunning(): Promise<{
             return { ok: false, error: managedLastError }
           }
           setLocalProxyMcpEnabled(isQoderMcpEnabled())
+          setLocalProxyMcpMode(getQoderMcpMode())
           const proxyRes = await startLocalProtocolProxy({
             port: publicPort,
             upstreamBaseUrl: internalBaseUrl,
@@ -1366,6 +1390,8 @@ export async function applyQoderPat(pat: string): Promise<{ ok: boolean; error?:
   setQoderAccountExplicitlyLoggedOut(accountKey, false)
   writeQoderServiceEnabled(true)
   invalidPatFingerprint = null
+  quotaFetchEpoch += 1
+  quotaFetchPromise = null
   failedWarmupUntilByFp.delete(patFingerprint(trimmed))
   managedLastError = null
 
@@ -1402,6 +1428,9 @@ export async function applyQoderPat(pat: string): Promise<{ ok: boolean; error?:
  */
 export async function suspendQoderForLogout(): Promise<void> {
   lifecycleEpoch += 1
+  quotaFetchEpoch += 1
+  quotaFetchPromise = null
+  failedWarmupUntilByFp.clear()
   await purgeRunningV2Accounts().catch(() => undefined)
   await stopManagedQoderService()
   adminCookieByBase.clear()
@@ -1414,6 +1443,9 @@ export async function suspendQoderForLogout(): Promise<void> {
 /** 用户主动点击「退出授权」时调用：停止本地服务并删除当前交大账号保存的加密令牌 */
 export async function clearQoderAuthData(): Promise<void> {
   lifecycleEpoch += 1
+  quotaFetchEpoch += 1
+  quotaFetchPromise = null
+  failedWarmupUntilByFp.clear()
   const accountKey = resolveActiveSjtuAccountKey()
   await purgeRunningV2Accounts().catch(() => undefined)
   await stopManagedQoderService()
@@ -1449,6 +1481,7 @@ export async function getQoderServiceStatus(): Promise<QoderServiceStatus> {
     port,
     apiKey,
     mcpEnabled: isQoderMcpEnabled(),
+    mcpMode: getQoderMcpMode(),
     mcpUrl: `${baseUrl}/mcp`,
     lastError: managedLastError
   }
@@ -1761,7 +1794,9 @@ async function runMinimalQuotaHandshake(
 /** 获取交大 Teams 实时额度快照（v2 优先 0-token 账号探测 + /admin/api/accounts，v1 走 /admin/api/stats + 网页兜底/极简握手） */
 export async function fetchQoderQuota(): Promise<QoderQuotaSnapshot> {
   if (quotaFetchPromise) return quotaFetchPromise
-  quotaFetchPromise = (async (): Promise<QoderQuotaSnapshot> => {
+  const myQuotaEpoch = quotaFetchEpoch
+  let job: Promise<QoderQuotaSnapshot> | null = null
+  job = (async (): Promise<QoderQuotaSnapshot> => {
     const conn = await resolveQoderRuntimeConnection()
     if (!conn.ok || !conn.baseUrl) {
       return { ok: false, error: conn.error || '交大 AI 服务尚未就绪' }
@@ -1885,10 +1920,17 @@ export async function fetchQoderQuota(): Promise<QoderQuotaSnapshot> {
     }
     return parsed
   })()
+  quotaFetchPromise = job
 
   try {
-    return await quotaFetchPromise
+    const res = await job
+    if (myQuotaEpoch !== quotaFetchEpoch) {
+      return { ok: false, error: '账号或授权状态已切换，请重新查询额度' }
+    }
+    return res
   } finally {
-    quotaFetchPromise = null
+    if (quotaFetchPromise === job) {
+      quotaFetchPromise = null
+    }
   }
 }

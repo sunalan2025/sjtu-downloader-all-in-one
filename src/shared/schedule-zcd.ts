@@ -22,7 +22,7 @@ const PERIOD_CLOCK_MAP: Record<number, { start: string; end: string }> = {
 /** 判定给定教学周是否落在周次描述字符串中（如 "1-16周", "1-15周(单)", "2-16周(双)", "第12周"） */
 export function isWeekInZcd(weekNum: number, zcd: string): boolean {
   if (!zcd) return true
-  const parts = zcd.split(',')
+  const parts = zcd.split(/[,，]/)
   for (const rawPart of parts) {
     const part = rawPart.trim()
     if (!part) continue
@@ -76,13 +76,37 @@ export function parseWeekNumber(weekStr: string, weekEn?: string): number | null
   const chMatch = weekStr.match(/第([一二三四五六七八九十]+)周/)
   const token = chMatch ? chMatch[1] : weekStr
 
-  const chMap: Record<string, number> = {
-    二十: 20, 十九: 19, 十八: 18, 十七: 17, 十六: 16, 十五: 15, 十四: 14, 十三: 13, 十二: 12, 十一: 11,
-    十: 10, 九: 9, 八: 8, 七: 7, 六: 6, 五: 5, 四: 4, 三: 3, 二: 2, 一: 1
+  const digitCharMap: Record<string, number> = {
+    一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9
+  }
+  const parseChineseNum = (raw: string): number | null => {
+    if (!raw) return null
+    if (raw === '十') return 10
+    if (raw === '二十') return 20
+    if (raw === '三十') return 30
+    const mTwenty = raw.match(/^二十([一二三四五六七八九])$/)
+    if (mTwenty) return 20 + digitCharMap[mTwenty[1]]
+    const mTen = raw.match(/^十([一二三四五六七八九])$/)
+    if (mTen) return 10 + digitCharMap[mTen[1]]
+    const mThirty = raw.match(/^三十([一二三四五六七八九])$/)
+    if (mThirty) return 30 + digitCharMap[mThirty[1]]
+    if (digitCharMap[raw]) return digitCharMap[raw]
+    return null
   }
 
-  if (token && chMap[token]) {
-    return chMap[token]
+  const parsedToken = parseChineseNum(token.trim())
+  if (parsedToken !== null) {
+    return parsedToken
+  }
+
+  const chMap: Record<string, number> = {
+    三十: 30, 二十: 20, 十九: 19, 十八: 18, 十七: 17, 十六: 16, 十五: 15, 十四: 14, 十三: 13, 十二: 12, 十一: 11,
+    十: 10, 九: 9, 八: 8, 七: 7, 六: 6, 五: 5, 四: 4, 三: 3, 二: 2, 一: 1
+  }
+  const embedded = weekStr.match(/(?:二十|三十|十)[一二三四五六七八九]|[二三]十|十[一二三四五六七八九]|[一二三四五六七八九十]/)
+  if (embedded) {
+    const val = parseChineseNum(embedded[0])
+    if (val !== null) return val
   }
 
   for (const [ch, num] of Object.entries(chMap)) {

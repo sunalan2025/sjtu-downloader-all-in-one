@@ -5,7 +5,8 @@ import type { SemesterCourseDetail } from '../schedule-types'
 import {
   getAssignmentStatusInfo,
   getEventDateStr,
-  formatEventTime
+  formatEventTime,
+  openExternalSafe
 } from '../schedule-helpers'
 import { LockDeadlineBadge, AssignmentStatusBadge } from './ScheduleBadges'
 
@@ -238,7 +239,7 @@ export function CourseDetailModal({ course: propCourse, onClose }: CourseDetailM
                           <button
                             type="button"
                             onClick={() => {
-                              if (ddl.htmlUrl) void window.api.openExternal(ddl.htmlUrl)
+                              if (ddl.htmlUrl) openExternalSafe(ddl.htmlUrl)
                             }}
                             className="rounded-lg border border-bd px-2.5 py-1 text-3xs font-medium text-accent hover:border-accent cursor-pointer transition-all shadow-2xs"
                             title="在默认浏览器中打开该作业"

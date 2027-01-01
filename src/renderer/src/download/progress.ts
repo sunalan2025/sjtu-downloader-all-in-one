@@ -156,10 +156,11 @@ export function computeBatchStats(
     const local = progress[id]
     const ls = local?.state
     const cloudId = cloudLinkedIds[id]
-    const usePair = effectiveIsBoth && Boolean(cloudId)
-    if (effectiveIsBoth || usePair) {
+    if (effectiveIsBoth) {
       const cloud = cloudId ? progress[cloudId] : undefined
       const cs = cloud?.state
+      // 未启动且无云端条目的任务不计入 done/failed/active（避免选中未开始课程误报活跃任务）
+      if (ls === undefined && cs === undefined) continue
       const localDone = !!ls && DONE_STATES.has(ls)
       const cloudDone = !cloudId || cs === 'done' || cs === 'skipped' || cs === 'cancelled'
       const localFinal = localDone || ls === 'error' || ls === 'cancelled'

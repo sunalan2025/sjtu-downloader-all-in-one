@@ -45,6 +45,19 @@ export function FeedbackModalDialog({ open, prefill, onClose: closeFeedbackModal
   } | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const readerRef = useRef<FileReader | null>(null)
+
+  const abortActiveReader = (): void => {
+    if (readerRef.current) {
+      try {
+        readerRef.current.abort()
+      } catch {
+        /* ignore */
+      }
+      readerRef.current = null
+    }
+  }
 
   useEffect(() => {
     if (!open) return
@@ -69,13 +82,17 @@ export function FeedbackModalDialog({ open, prefill, onClose: closeFeedbackModal
       .catch(() => undefined)
     return () => {
       cancelled = true
+      abortActiveReader()
     }
   }, [open, prefill])
 
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') closeFeedbackModal()
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]')
+      if (dialogs.length > 0 && dialogs[dialogs.length - 1] !== dialogRef.current) return
+      closeFeedbackModal()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -106,13 +123,23 @@ export function FeedbackModalDialog({ open, prefill, onClose: closeFeedbackModal
       setStatusBanner({ kind: 'error', text: '截图不能超过 3MB，请裁剪或压缩后重试。' })
       return
     }
+    abortActiveReader()
     const reader = new FileReader()
+    readerRef.current = reader
     reader.onload = () => {
+      if (readerRef.current !== reader) return
+      readerRef.current = null
       if (typeof reader.result === 'string') {
         setScreenshotName(file.name)
         setScreenshotDataUrl(reader.result)
         setStatusBanner(null)
       }
+    }
+    reader.onerror = () => {
+      if (readerRef.current === reader) readerRef.current = null
+    }
+    reader.onabort = () => {
+      if (readerRef.current === reader) readerRef.current = null
     }
     reader.readAsDataURL(file)
   }
@@ -182,6 +209,7 @@ export function FeedbackModalDialog({ open, prefill, onClose: closeFeedbackModal
       onClick={closeFeedbackModal}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="提交反馈与建议"

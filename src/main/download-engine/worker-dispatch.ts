@@ -9,8 +9,9 @@
  */
 
 import type { DownloadMode, DownloadTaskSpec, PrivateWorkerConfig, DownloadState, PrivateWorkerTaskPayload } from '../../shared/types'
-import { registerTaskMeta, emitProgress, getDownloadSnapshot } from './progress'
+import { registerTaskMeta, emitProgress, getTaskSnapshot } from './progress'
 import { effectiveCourseName, resolveDirectUrl, activeWorkerIds } from './shared'
+import { isAllowedSjtuUrl } from './domain-guard'
 import { DEFAULT_NAMING_TEMPLATE, formatPathFromTemplate, resolveSpecArchiveVars } from '../../shared/utils'
 import { sjtuSession } from '../session'
 import { CANVAS_BASE_URL } from '../../shared/types'
@@ -114,6 +115,13 @@ export function cancelWorkerTask(taskId: string): void {
   if (wasPending || tracker) {
     cancelledWorkerIds.add(taskId)
     activeWorkerIds.delete(taskId)
+    if (cancelledWorkerIds.size > 500) {
+      for (const staleId of cancelledWorkerIds) {
+        if (!pendingWorkerBatchIds.has(staleId) && !activeWorkerTrackers.has(staleId)) {
+          cancelledWorkerIds.delete(staleId)
+        }
+      }
+    }
   }
   if (tracker) {
     tracker.abort()
@@ -148,6 +156,9 @@ async function fetchWorkerTaskState(
   if (peerIds.length > 1 && !batchUnsupportedUrls.has(workerUrl)) {
     const cacheKey = `${workerUrl}::${authToken || ''}`
     const now = Date.now()
+    for (const [k, v] of batchPollCache.entries()) {
+      if (v.expiresAt <= now) batchPollCache.delete(k)
+    }
     let cached = batchPollCache.get(cacheKey)
     if (!cached || cached.expiresAt <= now) {
       const promise = queryPrivateWorkerTasksBatch(workerUrl, peerIds, authToken).then(res => {
@@ -216,7 +227,12 @@ export async function resolveDirectCanvasUrl(rawUrl: string): Promise<string> {
         5000
       )
       const location = res.headers.get('location')
-      if (location && /^https?:\/\//i.test(location) && !isCampusCookieGatedUrl(location)) {
+      if (
+        location &&
+        /^https?:\/\//i.test(location) &&
+        isAllowedSjtuUrl(location) &&
+        !isCampusCookieGatedUrl(location)
+      ) {
         return location
       }
       return ''
@@ -280,7 +296,7 @@ export async function pollWorkerTaskProgress(
         aborted ||
         activeWorkerTrackers.get(taskId) !== tracker ||
         cancelledWorkerIds.has(taskId) ||
-        getDownloadSnapshot().some(st => st.taskId === taskId && st.state === 'cancelled')
+        getTaskSnapshot(taskId)?.state === 'cancelled'
       ) {
         break
       }
@@ -367,7 +383,7 @@ export async function pollWorkerTaskProgress(
     }
 
     if (aborted) {
-      const current = getDownloadSnapshot().find(st => st.taskId === taskId)
+      const current = getTaskSnapshot(taskId)
       if (current?.state === 'cancelled') {
         return
       }
@@ -398,6 +414,7 @@ export async function pollWorkerTaskProgress(
   } finally {
     activeWorkerTrackers.delete(taskId)
     activeWorkerIds.delete(taskId)
+    cancelledWorkerIds.delete(taskId)
   }
 }
 
@@ -476,7 +493,7 @@ export async function dispatchWorkerBatch(
     let nextIndex = 0
     const isTaskCancelled = (taskId: string): boolean =>
       cancelledWorkerIds.has(taskId) ||
-      getDownloadSnapshot().some(st => st.taskId === taskId && st.state === 'cancelled')
+      getTaskSnapshot(taskId)?.state === 'cancelled'
 
     const runWorkerSlot = async (): Promise<void> => {
       while (nextIndex < admissions.length) {
@@ -642,7 +659,7 @@ export async function dispatchWorkerBatch(
       }
     }
 
-    const slots = Array.from({ length: Math.min(concurrency, specs.length) }, () => runWorkerSlot())
+    const slots = Array.from({ length: Math.min(concurrency, admissions.length) }, () => runWorkerSlot())
     await Promise.all(slots)
   })()
 

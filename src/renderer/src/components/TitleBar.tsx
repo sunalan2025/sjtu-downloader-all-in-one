@@ -1,5 +1,5 @@
 import { useClickOutside } from '../hooks/useClickOutside'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/shallow'
 import { useAppStore, type Theme } from '../store/app'
 import { Segmented, type SegmentedOption } from './Segmented'
@@ -60,10 +60,31 @@ function TransferStatusCapsule({
       let done = 0
       let totalBytes = 0
       let receivedBytes = 0
+      const seenBaseIds = new Set<string>()
       for (const p of Object.values(s.progress)) {
-        if (p.taskId.endsWith('_cloud') || p.taskId.includes('_scan_')) continue
-        const cloudId = s.cloudLinkedIds[p.taskId]
-        const agg = aggregateTaskState(p, cloudId ? s.progress[cloudId] : undefined)
+        if (p.taskId.includes('_scan_')) continue
+        const isCloud = p.taskId.endsWith('_cloud')
+        const baseId = isCloud ? p.taskId.slice(0, -'_cloud'.length) : p.taskId
+        // 若本地记录存在则由本地条目聚合双端；仅当本地缺失（孤立云端任务）时单独计入
+        if (isCloud && s.progress[baseId]) continue
+        if (seenBaseIds.has(baseId)) continue
+        seenBaseIds.add(baseId)
+        const cloudId = isCloud ? p.taskId : s.cloudLinkedIds[p.taskId]
+        const localEntry = isCloud ? undefined : p
+        const cloudEntry = cloudId ? s.progress[cloudId] : undefined
+        const agg = aggregateTaskState(localEntry, cloudEntry)
+        if (!localEntry && cloudEntry) {
+          if (cloudEntry.state === 'downloading' || cloudEntry.state === 'pending' || cloudEntry.state === 'paused') {
+            active++
+            if (cloudEntry.total > 0) {
+              totalBytes += cloudEntry.total
+              receivedBytes += cloudEntry.received
+            }
+          } else if (cloudEntry.state === 'done' || cloudEntry.state === 'skipped') {
+            done++
+          }
+          continue
+        }
         if (agg.state === 'downloading' || agg.state === 'pending' || agg.state === 'paused') {
           active++
           if (agg.total > 0) {
@@ -165,13 +186,18 @@ export function TitleBar({
   const setActiveTab = useAppStore(s => s.setActiveTab)
   const cloudUserToken = useAppStore(s => s.cloudUserToken)
   const cloudConnStatus = useAppStore(s => s.cloudConnStatus)
-  const urgentTodoCount = useAppStore(
-    useShallow(s => {
-      if (s.stage !== 'browser') return 0
-      const merged = buildMergedTodoItems(s.scheduleEventsCache, s.manualTodos, s.todoCompletedIds)
-      return getUrgentTodoCount(merged, 48)
-    })
+  const { scheduleEventsCache, manualTodos, todoCompletedIds } = useAppStore(
+    useShallow(s => ({
+      scheduleEventsCache: s.scheduleEventsCache,
+      manualTodos: s.manualTodos,
+      todoCompletedIds: s.todoCompletedIds
+    }))
   )
+  const urgentTodoCount = useMemo(() => {
+    if (stage !== 'browser') return 0
+    const merged = buildMergedTodoItems(scheduleEventsCache, manualTodos, todoCompletedIds)
+    return getUrgentTodoCount(merged, 48)
+  }, [stage, scheduleEventsCache, manualTodos, todoCompletedIds])
 
   const [recoverableCount, setRecoverableCount] = useState(0)
   const [updateCourseCount, setUpdateCourseCount] = useState(0)
@@ -404,10 +430,30 @@ function WindowsCaptionButtons() {
   const [maximized, setMaximized] = useState(false)
 
   useEffect(() => {
-    const sync = (): void => { void window.api.window.isMaximized().then(r => setMaximized(r.maximized)) }
+    let mounted = true
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const sync = (): void => {
+      void window.api.window
+        .isMaximized()
+        .then(r => {
+          if (mounted) setMaximized(r.maximized)
+        })
+        .catch(() => undefined)
+    }
+    const onResize = (): void => {
+      if (timer !== null) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = null
+        sync()
+      }, 120)
+    }
     sync()
-    window.addEventListener('resize', sync)
-    return () => window.removeEventListener('resize', sync)
+    window.addEventListener('resize', onResize)
+    return () => {
+      mounted = false
+      if (timer !== null) clearTimeout(timer)
+      window.removeEventListener('resize', onResize)
+    }
   }, [])
 
   return (
@@ -576,7 +622,7 @@ function UpdateBadge() {
         {badgeText}
       </button>
       {open && (
-        <div className="animate-fadeIn absolute left-0 top-full z-50 mt-2 w-72 rounded-xl border border-bd-strong bg-surface-1 p-4 text-xs leading-relaxed text-text-2 shadow-2xl">
+        <div className="animate-fadeIn absolute right-0 top-full z-50 mt-2 w-72 rounded-xl border border-bd-strong bg-surface-1 p-4 text-xs leading-relaxed text-text-2 shadow-2xl">
           <div className="mb-1 text-sm font-semibold text-text-1">发现新版本</div>
           <div className="mb-2 text-text-3">
             v{info.currentVersion} → <span className="font-medium text-accent-light">v{info.latestVersion}</span>
@@ -643,7 +689,19 @@ function UpdateBadge() {
               )}
               <button
                 type="button"
-                onClick={() => { if (info.releaseUrl) void window.api.openExternal(info.releaseUrl) }}
+                onClick={() => {
+                  if (!info.releaseUrl) return
+                  void window.api.openExternal(info.releaseUrl).then(res => {
+                    if (res && !res.ok) {
+                      setUpdateRuntime({ updatePhase: 'failed', updateError: '打开外部链接失败' })
+                    }
+                  }).catch(err => {
+                    setUpdateRuntime({
+                      updatePhase: 'failed',
+                      updateError: err instanceof Error ? err.message : '打开外部链接失败'
+                    })
+                  })
+                }}
                 className="mt-2 inline-flex h-7 w-full items-center justify-center gap-1.5 text-2xs text-text-4 transition-colors hover:text-text-2"
               >
                 前往发布页手动下载
@@ -656,8 +714,14 @@ function UpdateBadge() {
             <button
               type="button"
               onClick={() => {
-                void window.api.cancelUpdate()
-                setUpdateRuntime({ updatePhase: 'idle', updateProgress: null })
+                void window.api.cancelUpdate().then(() => {
+                  setUpdateRuntime({ updatePhase: 'idle', updateProgress: null })
+                }).catch(err => {
+                  setUpdateRuntime({
+                    updatePhase: 'failed',
+                    updateError: err instanceof Error ? err.message : '取消下载失败'
+                  })
+                })
               }}
               className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl border border-bd bg-surface-2 px-3 text-xs font-medium text-text-2 transition-all hover:bg-surface-3"
             >
@@ -669,7 +733,18 @@ function UpdateBadge() {
           {phase === 'ready' && (
             <button
               type="button"
-              onClick={() => { void window.api.installUpdate() }}
+              onClick={() => {
+                void window.api.installUpdate().then(res => {
+                  if (res && !res.ok && res.error) {
+                    setUpdateRuntime({ updatePhase: 'failed', updateError: res.error })
+                  }
+                }).catch(err => {
+                  setUpdateRuntime({
+                    updatePhase: 'failed',
+                    updateError: err instanceof Error ? err.message : '安装更新失败'
+                  })
+                })
+              }}
               className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs font-semibold text-white shadow-glow-sm transition-all hover:bg-accent-light active:scale-[0.98]"
             >
               安装并重启
@@ -689,7 +764,19 @@ function UpdateBadge() {
               </button>
               <button
                 type="button"
-                onClick={() => { if (info.releaseUrl) void window.api.openExternal(info.releaseUrl) }}
+                onClick={() => {
+                  if (!info.releaseUrl) return
+                  void window.api.openExternal(info.releaseUrl).then(res => {
+                    if (res && !res.ok) {
+                      setUpdateRuntime({ updatePhase: 'failed', updateError: '打开外部链接失败' })
+                    }
+                  }).catch(err => {
+                    setUpdateRuntime({
+                      updatePhase: 'failed',
+                      updateError: err instanceof Error ? err.message : '打开外部链接失败'
+                    })
+                  })
+                }}
                 className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-bd bg-surface-2 px-3 text-xs font-medium text-text-2 transition-all hover:bg-surface-3"
               >
                 前往下载

@@ -20,7 +20,10 @@ import {
   getEventDateStr,
   formatEventTime,
   buildScheduleEventSearchText,
-  matchesMultiTermQuery
+  matchesMultiTermQuery,
+  normalizeCourseMatchName,
+  getCurrentAcademicSemester,
+  parseScheduleDate
 } from './schedule/schedule-helpers'
 
 export { LockDeadlineBadge, AssignmentStatusBadge } from './schedule/components/ScheduleBadges'
@@ -32,20 +35,84 @@ import { WeekScheduleView } from './schedule/components/WeekScheduleView'
 import { SemesterScheduleView } from './schedule/components/SemesterScheduleView'
 import { TodoBoardView } from './schedule/components/TodoBoardView'
 import { JournalBoardView } from './schedule/components/JournalBoardView'
-import { QuickAddTodoFab } from './schedule/components/QuickAddTodoFab'
+import { type ScheduleGranularity } from './schedule/components/CalendarPrimitives'
 import { hasJournalContent } from '@shared/planner-utils'
-import { getTodayLocalDateKey } from './schedule/calendar-utils'
+import { getTodayLocalDateKey, mergeCalendarEvents, pad2 } from './schedule/calendar-utils'
 import { buildMergedTodoItems, getUrgentTodoCount } from './schedule/todo-utils'
 import { useScheduleWeekGrid, useScheduleSemesterGrid } from './schedule/useScheduleGridData'
 
+function resolveInitialSelectedWeekKey(
+  rawWeeks: ScheduleWeek[],
+  cWeek?: string,
+  semesterTitle?: string
+): string {
+  if (cWeek) {
+    const matched =
+      rawWeeks.find(w => w.week === cWeek && (!semesterTitle || w.title === semesterTitle)) ||
+      rawWeeks.find(w => w.week === cWeek) ||
+      rawWeeks[0]
+    if (matched) return `${matched.title || ''}_${matched.week}`
+  }
+  if (rawWeeks.length > 0) {
+    return `${rawWeeks[0].title || ''}_${rawWeeks[0].week}`
+  }
+  return ''
+}
+
+export function shouldBlockScheduleInitialLoad(params: {
+  viewMode: 'week' | 'semester' | 'todo' | 'journal'
+  isCurrentMode: boolean
+  loading: boolean
+  eventsCount: number
+  weeksCount: number
+  jiaowuLoading: boolean
+  hasJiaowuResult: boolean
+}): boolean {
+  // 日记与日历与待办拥有本地内容与四季台历，绝不被外部同步全屏锁死
+  if (params.viewMode !== 'week' && params.viewMode !== 'semester') return false
+  if (params.isCurrentMode) {
+    return params.loading && params.eventsCount === 0 && params.weeksCount === 0
+  }
+  return params.jiaowuLoading && !params.hasJiaowuResult
+}
+
+export function resolveScheduleHeaderSyncHint(params: {
+  isCurrentMode: boolean
+  syncStage: 'idle' | 'fast' | 'background' | 'partial'
+  isBlockingInitialLoad: boolean
+  jiaowuLoading: boolean
+}): string | null {
+  if (params.isCurrentMode) {
+    if (params.syncStage === 'background') return '同步作业与考试…'
+    if (params.syncStage === 'fast' && !params.isBlockingInitialLoad) return '同步课表与校历…'
+    return null
+  }
+  if (params.jiaowuLoading && !params.isBlockingInitialLoad) return '同步教务课表…'
+  return null
+}
+
 export function ScheduleBrowser() {
-  const [loading, setLoading] = useState(true)
+  const initialSnapshot = useAppStore.getState().scheduleSnapshot
+  const hasInitialSnapshot = Boolean(
+    initialSnapshot && (initialSnapshot.events.length > 0 || initialSnapshot.weeks.length > 0)
+  )
+
+  const [loading, setLoading] = useState(!hasInitialSnapshot)
   const [refreshing, setRefreshing] = useState(false)
-  const [events, setEvents] = useState<ScheduleEvent[]>([])
-  const [weeks, setWeeks] = useState<ScheduleWeek[]>([])
-  const [currentWeek, setCurrentWeek] = useState<string>('')
-  const [selectedWeekKey, setSelectedWeekKey] = useState<string>('')
-  const [semesterTitle, setSemesterTitle] = useState<string>('')
+  const [syncStage, setSyncStage] = useState<'idle' | 'fast' | 'background' | 'partial'>('idle')
+  const [events, setEvents] = useState<ScheduleEvent[]>(() => initialSnapshot?.events ?? [])
+  const [weeks, setWeeks] = useState<ScheduleWeek[]>(() => initialSnapshot?.weeks ?? [])
+  const [currentWeek, setCurrentWeek] = useState<string>(() => initialSnapshot?.currentWeek ?? '')
+  const [selectedWeekKey, setSelectedWeekKey] = useState<string>(() =>
+    initialSnapshot
+      ? resolveInitialSelectedWeekKey(
+          initialSnapshot.weeks,
+          initialSnapshot.currentWeek,
+          initialSnapshot.semesterTitle
+        )
+      : ''
+  )
+  const [semesterTitle, setSemesterTitle] = useState<string>(() => initialSnapshot?.semesterTitle ?? '')
   const [error, setError] = useState<string | null>(null)
   const [scheduleRefreshNonce, setScheduleRefreshNonce] = useState(0)
   const handleRelogin = useRelogin()
@@ -55,15 +122,41 @@ export function ScheduleBrowser() {
   const setSelectedSemesterKey = useAppStore(s => s.setScheduleSelectedSemesterKey)
   const [jiaowuCache, setJiaowuCache] = useState<Record<string, JiaowuScheduleResult>>({})
   const [jiaowuLoading, setJiaowuLoading] = useState(false)
-  const [selectedJiaowuWeek, setSelectedJiaowuWeek] = useState<number>(5)
+  const [selectedJiaowuWeek, setSelectedJiaowuWeek] = useState<number>(() => {
+    const m = initialSnapshot?.currentWeek?.match(/\d+/)
+    return m ? parseInt(m[0], 10) : 5
+  })
   const [enrollmentYear, setEnrollmentYear] = useState<number>(2025)
 
-  // 视图模式：'week' (周视图) | 'semester' (学期总览)（已持久化）
+  // 视图模式：'week' | 'semester' | 'todo' | 'journal'（已持久化）；todo 内部细分 'month' | 'year'
   const viewMode = useAppStore(s => s.scheduleViewMode)
   const setViewMode = useAppStore(s => s.setScheduleViewMode)
+  const [calendarScale, setCalendarScale] = useState<'month' | 'year'>('month')
+
+  const activeGranularity: ScheduleGranularity =
+    viewMode === 'week'
+      ? 'week'
+      : viewMode === 'semester'
+        ? 'semester'
+        : calendarScale
+
+  const handleSelectGranularity = useCallback(
+    (next: ScheduleGranularity) => {
+      if (next === 'week') {
+        setViewMode('week')
+      } else if (next === 'semester') {
+        setViewMode('semester')
+      } else {
+        setCalendarScale(next)
+        setViewMode('todo')
+      }
+    },
+    [setViewMode]
+  )
   const expandNoonSlot = useAppStore(s => s.scheduleExpandNoonSlot)
   const setExpandNoonSlot = useAppStore(s => s.setScheduleExpandNoonSlot)
   const setScheduleEventsCache = useAppStore(s => s.setScheduleEventsCache)
+  const setScheduleSnapshot = useAppStore(s => s.setScheduleSnapshot)
   const manualTodos = useAppStore(s => s.manualTodos)
   const todoCompletedIds = useAppStore(s => s.todoCompletedIds)
   const journalByDate = useAppStore(s => s.journalByDate)
@@ -121,6 +214,27 @@ export function ScheduleBrowser() {
     rect: DOMRect
   } | null>(null)
   const hoverTimerRef = useRef<NodeJS.Timeout | null>(null)
+  const mountedRef = useRef(true)
+  const scheduleReqIdRef = useRef(0)
+  const jiaowuReqIdRef = useRef(0)
+  const jiaowuCacheRef = useRef<Record<string, JiaowuScheduleResult>>(jiaowuCache)
+  jiaowuCacheRef.current = jiaowuCache
+  const eventsCountRef = useRef(events.length)
+  eventsCountRef.current = events.length
+  const weeksCountRef = useRef(weeks.length)
+  weeksCountRef.current = weeks.length
+  const currentTerm = useMemo(() => getCurrentAcademicSemester(), [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (hoverTimerRef.current) {
+        clearTimeout(hoverTimerRef.current)
+        hoverTimerRef.current = null
+      }
+    }
+  }, [])
 
   const handleCardMouseEnter = useCallback((item: ScheduleEvent, e: React.MouseEvent<HTMLElement>) => {
     const rect = e.currentTarget.getBoundingClientRect()
@@ -152,95 +266,171 @@ export function ScheduleBrowser() {
   const [exportCount, setExportCount] = useState<number>(0)
   const [showExportModal, setShowExportModal] = useState(false)
 
-  // 加载当前学期（交我办 + Canvas）
-  const loadSchedule = useCallback(async (isRefresh = false) => {
-    if (isRefresh) {
-      setRefreshing(true)
-      setScheduleRefreshNonce(n => n + 1)
-    } else {
-      setLoading(true)
+  const applyWeeksAndSelection = useCallback(
+    (rawWeeks: ScheduleWeek[], cWeek?: string, title?: string) => {
+      if (rawWeeks.length > 0) setWeeks(rawWeeks)
+      if (title) setSemesterTitle(title)
+      if (cWeek) {
+        setCurrentWeek(cWeek)
+        const numMatch = cWeek.match(/\d+/)
+        if (numMatch) {
+          setSelectedJiaowuWeek(parseInt(numMatch[0], 10))
+        }
+      }
+      const nextKey = resolveInitialSelectedWeekKey(rawWeeks, cWeek, title)
+      if (nextKey) {
+        setSelectedWeekKey(prev => prev || nextKey)
+      }
+    },
+    []
+  )
+
+  // 加载当前学期（交我办 + Canvas + 考试）：支持本地快照秒开与两阶段渐进上屏，绝不因单个慢接口阻塞整页
+  const loadSchedule = useCallback(
+    async (isRefresh = false) => {
+      const reqId = ++scheduleReqIdRef.current
+      const requestId = `main_${reqId}_${Date.now()}`
+      const hasVisibleData = eventsCountRef.current > 0 || weeksCountRef.current > 0
+      if (isRefresh) {
+        setRefreshing(true)
+        setScheduleRefreshNonce(n => n + 1)
+      } else if (!hasVisibleData) {
+        setLoading(true)
+      }
+      setSyncStage(hasVisibleData ? 'background' : 'fast')
+      setError(null)
+
+      let fastEvents: ScheduleEvent[] = []
+      let ddlEventsAcc: ScheduleEvent[] = []
+      let examEventsAcc: ScheduleEvent[] = []
+      let sawFast = false
+
+      const unsubscribe =
+        typeof window !== 'undefined' && typeof window.api?.schedule?.onEventsProgress === 'function'
+          ? window.api.schedule.onEventsProgress(payload => {
+              if (!mountedRef.current || reqId !== scheduleReqIdRef.current) return
+              if (payload.requestId !== requestId) return
+
+              if (payload.stage === 'fast') {
+                sawFast = true
+                fastEvents = payload.events || []
+                const merged = mergeCalendarEvents(fastEvents, [...ddlEventsAcc, ...examEventsAcc])
+                if (merged.length > 0 || !hasVisibleData) {
+                  setEvents(merged)
+                  setScheduleEventsCache(merged)
+                }
+                applyWeeksAndSelection(payload.weeks || [], payload.currentWeek, payload.semesterTitle)
+                setLoading(false)
+                setSyncStage('background')
+              } else if (payload.stage === 'assignments') {
+                ddlEventsAcc = payload.events || []
+                if (sawFast) {
+                  const merged = mergeCalendarEvents(fastEvents, [...ddlEventsAcc, ...examEventsAcc])
+                  setEvents(merged)
+                  setScheduleEventsCache(merged)
+                }
+              } else if (payload.stage === 'exams') {
+                examEventsAcc = payload.events || []
+                if (sawFast) {
+                  const merged = mergeCalendarEvents(fastEvents, [...ddlEventsAcc, ...examEventsAcc])
+                  setEvents(merged)
+                  setScheduleEventsCache(merged)
+                }
+              }
+            })
+          : undefined
+
+      try {
+        const res = await window.api.schedule.fetchEvents({ requestId })
+        if (!mountedRef.current || reqId !== scheduleReqIdRef.current) return
+        if (!res.ok) {
+          if (res.error === 'NEED_LOGIN') {
+            setError('jAccount 登录已过期，请重新登录后再同步课表')
+            setSyncStage('idle')
+          } else if (hasVisibleData || sawFast) {
+            setSyncStage('partial')
+          } else {
+            setError(res.error || '拉取课表数据失败')
+            setSyncStage('idle')
+          }
+        } else {
+          const fetched = res.events || []
+          const rawWeeks = res.weeks || []
+          const shouldKeepExisting =
+            fetched.length === 0 && rawWeeks.length === 0 && Boolean(res.partial) && hasVisibleData
+          if (!shouldKeepExisting) {
+            setEvents(fetched)
+            setScheduleEventsCache(fetched)
+            applyWeeksAndSelection(rawWeeks, res.currentWeek, res.semesterTitle)
+            if (fetched.length > 0 || rawWeeks.length > 0) {
+              setScheduleSnapshot({
+                events: fetched,
+                weeks: rawWeeks,
+                currentWeek: res.currentWeek,
+                semesterTitle: res.semesterTitle,
+                savedAt: Date.now()
+              })
+            }
+          }
+          setSyncStage(res.partial ? 'partial' : 'idle')
+        }
+      } catch (err) {
+        if (!mountedRef.current || reqId !== scheduleReqIdRef.current) return
+        if (hasVisibleData || sawFast) {
+          setSyncStage('partial')
+        } else {
+          setError(err instanceof Error ? err.message : '拉取课表数据失败')
+          setSyncStage('idle')
+        }
+      } finally {
+        unsubscribe?.()
+        if (mountedRef.current && reqId === scheduleReqIdRef.current) {
+          setLoading(false)
+          setRefreshing(false)
+        }
+      }
+    },
+    [applyWeeksAndSelection, setScheduleEventsCache, setScheduleSnapshot]
+  )
+
+  // 加载教务系统历年课表
+  const loadJiaowuSemester = useCallback(async (key: string, force = false) => {
+    if (!force && jiaowuCacheRef.current[key]) {
+      return
     }
+    const [xnm, xqm] = key.split('_')
+    if (!xnm || !xqm) return
+
+    const reqId = ++jiaowuReqIdRef.current
+    setJiaowuLoading(true)
     setError(null)
     try {
-      const res = await window.api.schedule.fetchEvents()
+      const res = await window.api.schedule.fetchJiaowu(xnm, xqm)
+      if (!mountedRef.current || reqId !== jiaowuReqIdRef.current) return
       if (!res.ok) {
         if (res.error === 'NEED_LOGIN') {
-          setError('jAccount 登录已过期，请重新登录后再同步课表')
+          setError('jAccount 登录已过期，请重新登录后查询教务课表')
         } else {
-          setError(res.error || '拉取课表数据失败')
+          setError(res.error || '查询历年课表失败')
         }
       } else {
-        const fetched = res.events || []
-        setEvents(fetched)
-        setScheduleEventsCache(fetched)
-        const rawWeeks = res.weeks || []
-        setWeeks(rawWeeks)
-        if (res.semesterTitle) setSemesterTitle(res.semesterTitle)
-
-        // 默认定位当前周
-        const cWeek = res.currentWeek
-        if (cWeek) {
-          setCurrentWeek(cWeek)
-          const matched =
-            rawWeeks.find(w => w.week === cWeek && (!res.semesterTitle || w.title === res.semesterTitle)) ||
-            rawWeeks.find(w => w.week === cWeek) ||
-            rawWeeks[0]
-          if (matched) {
-            setSelectedWeekKey(`${matched.title || ''}_${matched.week}`)
+        setJiaowuCache(prev => ({ ...prev, [key]: res }))
+        if (res.studentGrade) {
+          const y = parseInt(res.studentGrade, 10)
+          if (!isNaN(y) && y >= 2000 && y <= 2035) {
+            setEnrollmentYear(y)
           }
-          // 同步提取数字供教务周次参考
-          const numMatch = cWeek.match(/\d+/)
-          if (numMatch) {
-            setSelectedJiaowuWeek(parseInt(numMatch[0], 10))
-          }
-        } else if (rawWeeks.length > 0) {
-          setSelectedWeekKey(`${rawWeeks[0].title || ''}_${rawWeeks[0].week}`)
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '拉取课表数据失败')
+      if (!mountedRef.current || reqId !== jiaowuReqIdRef.current) return
+      setError(err instanceof Error ? err.message : '查询历年课表失败')
     } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [setScheduleEventsCache])
-
-  // 加载教务系统历年课表
-  const loadJiaowuSemester = useCallback(
-    async (key: string, force = false) => {
-      if (!force && jiaowuCache[key]) {
-        return
-      }
-      const [xnm, xqm] = key.split('_')
-      if (!xnm || !xqm) return
-
-      setJiaowuLoading(true)
-      setError(null)
-      try {
-        const res = await window.api.schedule.fetchJiaowu(xnm, xqm)
-        if (!res.ok) {
-          if (res.error === 'NEED_LOGIN') {
-            setError('jAccount 登录已过期，请重新登录后查询教务课表')
-          } else {
-            setError(res.error || '查询历年课表失败')
-          }
-        } else {
-          setJiaowuCache(prev => ({ ...prev, [key]: res }))
-          if (res.studentGrade) {
-            const y = parseInt(res.studentGrade, 10)
-            if (!isNaN(y) && y >= 2000 && y <= 2035) {
-              setEnrollmentYear(y)
-            }
-          }
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '查询历年课表失败')
-      } finally {
+      if (mountedRef.current && reqId === jiaowuReqIdRef.current) {
         setJiaowuLoading(false)
       }
-    },
-    [jiaowuCache]
-  )
+    }
+  }, [])
 
   const loadJiaowuSemesterRef = useRef(loadJiaowuSemester)
   loadJiaowuSemesterRef.current = loadJiaowuSemester
@@ -254,11 +444,13 @@ export function ScheduleBrowser() {
       return
     }
     // 静默预提取学籍与教务当前学期课表（不打扰主视图错误状态）
+    const prefetchKey = `${currentTerm.xnm}_${currentTerm.xqm}`
     window.api.schedule
-      .fetchJiaowu('2026', '3')
+      .fetchJiaowu(String(currentTerm.xnm), currentTerm.xqm)
       .then(res => {
+        if (!mountedRef.current) return
         if (res && res.ok) {
-          setJiaowuCache(prev => ({ ...prev, '2026_3': res }))
+          setJiaowuCache(prev => ({ ...prev, [prefetchKey]: res }))
           if (res.studentGrade) {
             const y = parseInt(res.studentGrade, 10)
             if (!isNaN(y) && y >= 2000 && y <= 2035) {
@@ -268,7 +460,7 @@ export function ScheduleBrowser() {
         }
       })
       .catch(() => {})
-  }, [loadSchedule])
+  }, [loadSchedule, currentTerm.xnm, currentTerm.xqm])
 
   // 监听教务系统返回的学籍信息自动提取入学年份 (例如 "2025")
   useEffect(() => {
@@ -299,10 +491,16 @@ export function ScheduleBrowser() {
 
   // 根据入学年份（如 2025 级）动态生成学期列表，只展示入学以来的学期，彻底隐藏入学前的空学期
   const dynamicJiaowuSemesters = useMemo(() => {
-    const currentXnm = 2026
+    const currentXnm = currentTerm.xnm
     const list: Array<{ key: string; label: string }> = []
     for (let y = currentXnm; y >= enrollmentYear; y--) {
       if (y === currentXnm) {
+        if (currentTerm.xqm === '16') {
+          list.push({ key: `${y}_16`, label: `${y}-${y + 1} 夏季小学期` })
+        }
+        if (currentTerm.xqm === '16' || currentTerm.xqm === '12') {
+          list.push({ key: `${y}_12`, label: `${y}-${y + 1} 春季学期` })
+        }
         list.push({ key: `${y}_3`, label: `${y}-${y + 1} 秋季学期` })
       } else {
         list.push({ key: `${y}_16`, label: `${y}-${y + 1} 夏季小学期` })
@@ -314,11 +512,14 @@ export function ScheduleBrowser() {
       }
     }
     return list
-  }, [enrollmentYear])
+  }, [enrollmentYear, currentTerm.xnm, currentTerm.xqm])
 
   const handleSemesterChange = (key: string) => {
     setSelectedSemesterKey(key)
-    if (key !== 'current') {
+    if (key === 'current') {
+      jiaowuReqIdRef.current++
+      setJiaowuLoading(false)
+    } else {
       void loadJiaowuSemester(key)
     }
   }
@@ -371,8 +572,9 @@ export function ScheduleBrowser() {
   // 周视图 7 天列数据构建
   const weekDays = useMemo(() => {
     let baseMonday: Date
-    if (isCurrentMode && selectedWeekObj?.startTime) {
-      baseMonday = new Date(selectedWeekObj.startTime.replace(/-/g, '/'))
+    const parsedWeekStart = isCurrentMode ? parseScheduleDate(selectedWeekObj?.startTime) : null
+    if (parsedWeekStart) {
+      baseMonday = parsedWeekStart
     } else {
       const now = new Date()
       const day = (now.getDay() + 6) % 7 // Monday = 0
@@ -381,11 +583,10 @@ export function ScheduleBrowser() {
 
     const todayStr = getTodayLocalDateKey()
     const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
-    const pad = (n: number) => String(n).padStart(2, '0')
 
     return dayNames.map((name, i) => {
       const cur = new Date(baseMonday.getTime() + i * 86400000)
-      const dateStr = `${cur.getFullYear()}-${pad(cur.getMonth() + 1)}-${pad(cur.getDate())}`
+      const dateStr = `${cur.getFullYear()}-${pad2(cur.getMonth() + 1)}-${pad2(cur.getDate())}`
       return {
         dayIndex: i, // 0..6 (周一至周日)
         dayLabel: name,
@@ -479,9 +680,6 @@ export function ScheduleBrowser() {
       }
       item.events.push(e)
     }
-
-    const normalizeCourseMatchName = (name: string): string =>
-      name.trim().toLowerCase().replace(/\s+/g, '')
 
     for (const a of ddlEvents) {
       const rawMatchName = (a.courseName || '').trim()
@@ -594,10 +792,30 @@ export function ScheduleBrowser() {
     (courseName: string) => {
       handleCardMouseLeave()
       if (isCurrentMode) {
-        const matchedEvents = courseEvents.filter(e => e.title === courseName)
-        const matchedDdl = ddlEvents.filter(d => d.courseName === courseName)
+        const normTarget = normalizeCourseMatchName(courseName)
+        const matchesCourseName = (candidate?: string): boolean => {
+          if (!candidate) return false
+          const normCand = normalizeCourseMatchName(candidate)
+          if (!normCand || !normTarget) return false
+          return normCand === normTarget || normCand.includes(normTarget) || normTarget.includes(normCand)
+        }
+        const exactEvents = courseEvents.filter(e => e.title === courseName)
+        const matchedEvents =
+          exactEvents.length > 0
+            ? exactEvents
+            : courseEvents.filter(e => matchesCourseName(e.title) || matchesCourseName(e.courseName))
+        const matchedDdl = ddlEvents.filter(
+          d =>
+            d.courseName === courseName ||
+            matchesCourseName(d.courseName) ||
+            matchedEvents.some(ev => matchesCourseName(ev.title) && normalizeCourseMatchName(d.courseName || '') === normalizeCourseMatchName(ev.title))
+        )
         const matchedExams = examEvents.filter(
-          e => e.title === courseName || (e.courseName && e.courseName === courseName)
+          e =>
+            e.title === courseName ||
+            e.courseName === courseName ||
+            matchesCourseName(e.courseName) ||
+            matchesCourseName(e.title)
         )
 
         if (matchedEvents.length === 0 && matchedExams.length > 0) {
@@ -677,7 +895,6 @@ export function ScheduleBrowser() {
 
   // 导出 ICS 日历
   const handleExport = async () => {
-    const journalCount = Object.keys(journalByDate).length
     if (
       events.length === 0 &&
       !(includePersonalTodos && manualTodos.length > 0) &&
@@ -720,7 +937,6 @@ export function ScheduleBrowser() {
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : '导出日历失败，请检查保存路径或权限'
-      setError(msg)
       window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: msg, type: 'error' } }))
     } finally {
       setExporting(false)
@@ -728,6 +944,7 @@ export function ScheduleBrowser() {
   }
 
   const handleExportJournals = async (opts: Omit<JournalExportOptions, 'scheduleEvents'>) => {
+    setExportedPath(null)
     try {
       const res = await window.api.planner.exportJournals({
         ...opts,
@@ -783,6 +1000,23 @@ export function ScheduleBrowser() {
     ).length
   }, [ddlEvents])
 
+  const isBlockingInitialLoad = shouldBlockScheduleInitialLoad({
+    viewMode,
+    isCurrentMode,
+    loading,
+    eventsCount: events.length,
+    weeksCount: weeks.length,
+    jiaowuLoading,
+    hasJiaowuResult: Boolean(currentJiaowuResult)
+  })
+
+  const headerSyncHint = resolveScheduleHeaderSyncHint({
+    isCurrentMode,
+    syncStage,
+    isBlockingInitialLoad,
+    jiaowuLoading
+  })
+
   return (
     <div className="ui-page">
       <ScheduleHeaderBar
@@ -791,11 +1025,15 @@ export function ScheduleBrowser() {
         semesters={dynamicJiaowuSemesters}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
+        activeGranularity={activeGranularity}
+        onSelectGranularity={handleSelectGranularity}
         pendingTodoCount={pendingTodoCount}
         journalCount={journalCount}
         isCurrentMode={isCurrentMode}
+        semesterTitle={semesterTitle}
         studentName={currentJiaowuResult?.studentName}
         studentId={currentJiaowuResult?.studentId}
+        selectedDateKey={selectedScheduleDate}
         onOpenExportModal={() => setShowExportModal(true)}
         onRefresh={() => {
           if (isCurrentMode) {
@@ -807,22 +1045,24 @@ export function ScheduleBrowser() {
         loading={loading}
         refreshing={refreshing}
         jiaowuLoading={jiaowuLoading}
+        syncHint={headerSyncHint}
+        hasPartialSync={isCurrentMode && syncStage === 'partial'}
       />
 
       {/* ─── 主体区（日记视图采用全铺无外框两栏布局） ─── */}
       <div
         className={
-          viewMode === 'journal' && !loading && !jiaowuLoading && !error
+          viewMode === 'journal' && !error
             ? 'min-h-0 min-w-0 flex-1 overflow-hidden flex flex-col'
             : 'ui-content space-y-4'
         }
       >
-        {loading || jiaowuLoading ? (
+        {isBlockingInitialLoad ? (
           <div className="flex h-72 flex-col items-center justify-center gap-3 text-text-3">
             <Spinner className="h-8 w-8 text-accent" />
             <span className="text-sm font-medium">
               {isCurrentMode
-                ? '正在智能同步交我办排课、校历与全量 Canvas 作业…'
+                ? '正在同步交我办课表与校历…'
                 : '正在连接交大教学信息服务网查询官方课表…'}
             </span>
           </div>
@@ -887,6 +1127,8 @@ export function ScheduleBrowser() {
             weeks={weeks}
             searchQuery={searchQuery}
             refreshNonce={scheduleRefreshNonce}
+            calendarScale={calendarScale}
+            onCalendarScaleChange={setCalendarScale}
             handleOpenCourseModal={handleOpenCourseModal}
           />
         ) : viewMode === 'journal' ? (
@@ -938,12 +1180,10 @@ export function ScheduleBrowser() {
         )}
       </div>
 
-      {/* ─── 右下角快捷添加日程浮钮（仅在课程与待办视图显示，避免与日记页直写入口争宠） ─── */}
-      {viewMode !== 'journal' && <QuickAddTodoFab />}
-
-      {/* ─── 导出日历配置弹窗 ─── */}
+      {/* ─── 导出日历 / 手账配置弹窗（按当前所在模块直接对应） ─── */}
       <ScheduleExportModal
         isOpen={showExportModal}
+        mode={viewMode === 'journal' ? 'journal' : 'ics'}
         onClose={() => setShowExportModal(false)}
         includeCourses={includeCourses}
         setIncludeCourses={setIncludeCourses}
@@ -962,7 +1202,7 @@ export function ScheduleBrowser() {
         ddlEventsCount={ddlEvents.length}
         examEventsCount={examEvents.length}
         personalTodosCount={manualTodos.length}
-        journalCount={Object.keys(journalByDate).length}
+        journalCount={journalCount}
         alarmMinutesBefore={alarmMinutesBefore}
         setAlarmMinutesBefore={setAlarmMinutesBefore}
         alarmDdlHoursBefore={alarmDdlHoursBefore}

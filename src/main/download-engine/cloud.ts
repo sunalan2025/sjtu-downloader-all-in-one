@@ -4,6 +4,9 @@
 // 本模块通过 import 直接操作同一引用。与 local 调度器通过 concurrency 的 reschedule 回调联动。
 // COS 分片 4MB，边下边传内存恒定；断点续传用 UploadSessionState 保存已传分片。
 
+import { createWriteStream, mkdirSync, rmSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { ClientRequest, IncomingMessage } from 'node:http'
 import { type DownloadState, type DownloadTaskSpec } from '../../shared/types'
 import { globalSpeedLimiter } from '../../shared/utils'
@@ -19,6 +22,7 @@ import {
   cloudFullRetries,
   CLOUD_MAX_FULL_RETRIES,
   conflictStrategyByTask,
+  clearTaskCookies,
   CLOUD_ROOT_FOLDER,
   CLOUD_CANVAS_ROOT_FOLDER,
   CLOUD_CNMOOC_ROOT_FOLDER,
@@ -54,6 +58,8 @@ import {
 } from '../backup/runtime'
 import { emitProgress, registerTaskMeta } from './progress'
 import { notifyConcurrencySlotAvailable } from '../canvas/orchestrator'
+import { downloadHlsVideo, extractAudioFromVideo } from '../canvas/hls-download'
+import { sjtuSession } from '../session'
 import { sanitizeForLog } from '../canvas/safe-fetch'
 import { sanitizeFsName, buildCloudRemoteSegments, formatPathFromTemplate, resolveSpecArchiveVars } from '../../shared/utils'
 import {
@@ -303,6 +309,9 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
   }
 
   const isLocalSource = Boolean(t.spec.localSourcePath)
+  const needsAudioExtraction = Boolean(
+    !isLocalSource && (t.spec.extractAudio || t.spec.fileName.toLowerCase().endsWith('.m4a'))
+  )
   if (!isLocalSource) {
     // 按需解析直链（lazy resolution，与 runTask 共用；含 cancel 竞态守卫）
     if (!await resolveDirectUrl(t, true)) return
@@ -321,9 +330,10 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
   }
 
   // 替换模式：上传前先删除云盘上已存在的同名文件，避免 startChunkedUpload
-  // 的 HEAD 检查抛 FileExistsError。断点续传（uploaderState 非空）时跳过——
-  // 那是上次未完成的上传，应继续而非删了重来。
-  if (!isLocalSource && strategy === 'overwrite' && !t.uploaderState && t.spec.cloudUserToken) {
+  // 的 HEAD 检查抛 FileExistsError。断点续传（uploaderState 非空）或仅音频提取分支
+  // （由 cloudDownloadExtractAudioAndUpload 内部提取完成后再删旧）时跳过，
+  // 防止 ffmpeg 提取失败时把云盘原有成品提前删掉。
+  if (!isLocalSource && !needsAudioExtraction && strategy === 'overwrite' && !t.uploaderState && t.spec.cloudUserToken) {
     try {
       await deleteCloudFile(t.spec.cloudUserToken, cloudRemotePath(t.spec))
     } catch (err) {
@@ -368,6 +378,8 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
   try {
     if (isLocalSource) {
       await cloudUploadLocalSource(t)
+    } else if (needsAudioExtraction) {
+      await cloudDownloadExtractAudioAndUpload(t)
     } else {
       await cloudDownloadAndUpload(t)
     }
@@ -430,6 +442,7 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
     }
 
     t.state = 'error'
+    clearTaskCookies(t.spec.taskId)
     cloudFullRetries.delete(t.spec.taskId)
     if (t.uploader) {
       t.uploaderState = t.uploader.getState()
@@ -446,6 +459,235 @@ async function cloudRunTask(t: CloudTaskRuntime): Promise<void> {
         ? `重试 ${CLOUD_MAX_FULL_RETRIES} 次仍失败：${msg.slice(0, 180)}`
         : msg.slice(0, 240)
     })
+  }
+}
+
+/** 云端仅音频提取链路：先拉流/HLS 落到系统临时目录并提取 AAC .m4a，再上传云盘并清理临时文件。
+ *  避免 cloudDownloadAndUpload 直接把原始 MP4 字节流写入 .m4a 远端文件名。 */
+async function cloudDownloadExtractAudioAndUpload(t: CloudTaskRuntime): Promise<void> {
+  const userToken = t.spec.cloudUserToken
+  if (!userToken) throw new Error('cloudUserToken is required')
+
+  const strategy = conflictStrategyByTask.get(t.spec.taskId) ?? 'skip'
+  const remotePath = cloudRemotePath(t.spec).replace(/\.(mp4|ts)$/i, '.m4a')
+  const meta = cloudTaskProgressMeta(t.spec)
+  const abortController = new AbortController()
+  t.cancel = () => {
+    abortController.abort()
+    try {
+      t.uploader?.abort()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const tempDir = join(tmpdir(), `sjtu-cloud-audio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  mkdirSync(tempDir, { recursive: true })
+  const tempBase = sanitizeFsName(t.spec.fileName.replace(/\.[^.]+$/, '') || 'audio')
+  const tempMp4Path = join(tempDir, `${tempBase}.mp4`)
+  const tempM4aPath = join(tempDir, `${tempBase}.m4a`)
+
+  try {
+    const isHls = t.spec.isHls === true || /\.m3u8(?:[?#]|$)/i.test(t.spec.url || '')
+    let uploadSourcePath = tempM4aPath
+
+    if (isHls) {
+      const hlsRes = await downloadHlsVideo(t.spec.url, tempM4aPath, {
+        session: sjtuSession(),
+        isAudioOnly: true,
+        signal: abortController.signal,
+        onProgress: p => {
+          if ((t.state as DownloadState) === 'paused' || (t.state as DownloadState) === 'cancelled') return
+          t.received = p.bytesWritten || p.segmentsDone
+          t.total = p.segmentsTotal || 0
+          emitProgress({
+            taskId: t.spec.taskId,
+            state: 'downloading',
+            received: t.received,
+            total: t.total,
+            unit: p.bytesWritten ? 'bytes' : 'count',
+            ...meta,
+            message: p.message || '正在下载并提取纯音频 (AAC .m4a)…'
+          })
+        }
+      })
+      uploadSourcePath = hlsRes.path
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false
+        const fail = (err: Error): void => {
+          if (settled) return
+          settled = true
+          reject(err)
+        }
+        const ok = (): void => {
+          if (settled) return
+          settled = true
+          resolve()
+        }
+        const onAbort = (): void => {
+          try { t.resp?.destroy() } catch { /* ignore */ }
+          try { t.req?.destroy(new Error('cancelled')) } catch { /* ignore */ }
+          fail(new Error('cancelled'))
+        }
+        abortController.signal.addEventListener('abort', onAbort, { once: true })
+
+        const rlRetries = { count: 0 }
+        const ctx: CdnFetchContext = {
+          taskId: t.spec.taskId,
+          get state() { return t.state },
+          retryTimers: t.retryTimers,
+          get received() { return t.received },
+          get total() { return t.total },
+          getRangeFrom: () => 0
+        }
+        let ws: import('node:fs').WriteStream | undefined
+        cdnFetchOnce(t.spec.url, 0, rlRetries, ctx, {
+          fail: err => {
+            abortController.signal.removeEventListener('abort', onAbort)
+            try { ws?.destroy() } catch { /* ignore */ }
+            fail(err)
+          },
+          onHeaders: () => true,
+          onResponse: (resp, total) => {
+            noteNetworkRecovery()
+            t.total = total
+            t.received = 0
+            ws = createWriteStream(tempMp4Path)
+            ws.on('error', err => {
+              abortController.signal.removeEventListener('abort', onAbort)
+              fail(err)
+            })
+            let lastEmit = 0
+            resp.on('data', (chunk: Buffer) => {
+              if (settled || abortController.signal.aborted) {
+                try { resp.destroy() } catch { /* ignore */ }
+                return
+              }
+              t.received += chunk.length
+              noteDownloadBytes(chunk.length)
+              if (!ws!.write(chunk)) {
+                resp.pause()
+                ws!.once('drain', () => {
+                  if (!settled && !resp.destroyed && !abortController.signal.aborted) resp.resume()
+                })
+              }
+              const now = Date.now()
+              if (now - lastEmit > 250) {
+                lastEmit = now
+                emitProgress({
+                  taskId: t.spec.taskId,
+                  state: 'downloading',
+                  received: t.received,
+                  total: t.total,
+                  ...meta,
+                  message: '正在下载视频以提取纯音频…'
+                })
+              }
+            })
+            resp.on('end', () => {
+              if (resp.destroyed || settled) return
+              if (resp.complete === false || (t.total > 0 && t.received < t.total)) {
+                abortController.signal.removeEventListener('abort', onAbort)
+                try { ws?.destroy() } catch { /* ignore */ }
+                fail(new Error(`远端流提前中断（${t.received}/${t.total} 字节）`))
+                return
+              }
+              ws!.end(() => {
+                abortController.signal.removeEventListener('abort', onAbort)
+                ok()
+              })
+            })
+            resp.on('error', err => {
+              abortController.signal.removeEventListener('abort', onAbort)
+              try { ws?.destroy() } catch { /* ignore */ }
+              fail(err)
+            })
+          },
+          onRequest: req => {
+            t.req = req
+            req.setTimeout(60_000, () => req.destroy(new Error('请求超时（60s）')))
+            req.on('error', err => {
+              abortController.signal.removeEventListener('abort', onAbort)
+              try { ws?.destroy() } catch { /* ignore */ }
+              fail(err)
+            })
+          },
+          onRespAttached: resp => {
+            t.resp = resp
+          }
+        })
+      })
+
+      if (abortController.signal.aborted || (t.state as DownloadState) === 'paused' || (t.state as DownloadState) === 'cancelled') {
+        throw new Error('cancelled')
+      }
+
+      emitProgress({
+        taskId: t.spec.taskId,
+        state: 'downloading',
+        received: t.received,
+        total: t.total,
+        ...meta,
+        message: '正在提取纯音频 (AAC .m4a)…'
+      })
+      const extracted = await extractAudioFromVideo(tempMp4Path, tempM4aPath, undefined, abortController.signal)
+      if (!extracted) {
+        throw new Error('音频提取失败，未能生成纯音频文件')
+      }
+      uploadSourcePath = tempM4aPath
+    }
+
+    if (abortController.signal.aborted || (t.state as DownloadState) === 'paused' || (t.state as DownloadState) === 'cancelled') {
+      throw new Error('cancelled')
+    }
+
+    if (strategy === 'overwrite' && t.spec.cloudUserToken) {
+      await deleteCloudFile(t.spec.cloudUserToken, remotePath).catch(err => {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!/404|NoSuchKey|NotFound|不存在/i.test(msg)) throw err
+      })
+    }
+
+    let lastReported = 0
+    let lastEmit = 0
+    await uploadLocalFileToCloud(
+      userToken,
+      uploadSourcePath,
+      remotePath,
+      strategy,
+      (received, total) => {
+        if ((t.state as DownloadState) === 'paused' || (t.state as DownloadState) === 'cancelled') return
+        const delta = Math.max(0, received - lastReported)
+        lastReported = received
+        if (delta > 0) noteUploadBytes(delta)
+        t.received = received
+        t.total = total
+        const now = Date.now()
+        if (now - lastEmit > 250 || received >= total) {
+          lastEmit = now
+          emitProgress({
+            taskId: t.spec.taskId,
+            state: 'downloading',
+            received,
+            total,
+            ...meta,
+            message: '正在将纯音频上传至交大云盘…'
+          })
+        }
+      },
+      undefined,
+      {
+        signal: abortController.signal,
+        onUploaderReady: u => {
+          t.uploader = u
+        }
+      }
+    )
+  } finally {
+    try { unlinkSync(tempMp4Path) } catch { /* ignore */ }
+    try { unlinkSync(tempM4aPath) } catch { /* ignore */ }
+    try { rmSync(tempDir, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 }
 
@@ -489,6 +731,9 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
     const rlRetries = { count: 0 }
 
     const doFetch = (): void => {
+      // 重试拉流时会丢弃未上传缓冲chunks并从 uploader.bytesReceived 重新发 Range，
+      // 必须同步回退 t.received，避免重复计数导致提前中断的流误通过 EOF 校验
+      t.received = uploader.bytesReceived
       // 按块收集，仅在拼满 CHUNK_SIZE 时才 Buffer.concat，避免 O(n²) 逐块复制
       let chunks: Buffer[] = []
       let chunksLen = 0
@@ -612,7 +857,10 @@ function cloudDownloadAndUpload(t: CloudTaskRuntime): Promise<void> {
         void ensureFolderPath(userToken, ...cloudFolderSegments(t.spec))
           .then(() => startChunkedUpload(userToken, remotePath, strategy))
           .then(u2 => {
-            if (settled) return
+            if (settled) {
+              try { u2.abort() } catch { /* ignore */ }
+              return
+            }
             uploader = u2
             t.uploader = u2
             retryCount = 0

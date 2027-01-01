@@ -16,6 +16,51 @@ import {
 
 const MAX_MANUAL_TODOS = 300
 const MAX_JOURNAL_CONTENT_CHARS = 50_000
+const MAX_TOMBSTONES = 200
+const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000
+
+function sanitizeTombstones(
+  raw: unknown,
+  keyValidator?: (k: string) => boolean,
+  nowMs = Date.now()
+): Record<string, number> {
+  if (!raw || typeof raw !== 'object') return {}
+  const entries: Array<[string, number]> = []
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim().slice(0, 120)
+    if (!key) continue
+    if (keyValidator && !keyValidator(key)) continue
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue
+    if (nowMs - v > TOMBSTONE_TTL_MS) continue
+    entries.push([key, v])
+  }
+  entries.sort((a, b) => b[1] - a[1])
+  const out: Record<string, number> = {}
+  for (const [k, ts] of entries.slice(0, MAX_TOMBSTONES)) {
+    out[k] = ts
+  }
+  return out
+}
+
+function mergeTombstoneMaps(
+  localMap?: Record<string, number>,
+  incomingMap?: Record<string, number>,
+  keyValidator?: (k: string) => boolean,
+  nowMs = Date.now()
+): { merged: Record<string, number>; changed: boolean } {
+  const merged: Record<string, number> = {}
+  let changed = false
+  for (const [k, ts] of Object.entries(sanitizeTombstones(localMap, keyValidator, nowMs))) {
+    merged[k] = ts
+  }
+  for (const [k, ts] of Object.entries(sanitizeTombstones(incomingMap, keyValidator, nowMs))) {
+    if (!merged[k] || ts > merged[k]) {
+      merged[k] = ts
+      changed = true
+    }
+  }
+  return { merged: sanitizeTombstones(merged, keyValidator, nowMs), changed }
+}
 
 function sanitizeTodoItem(raw: unknown): TodoItem | null {
   if (!raw || typeof raw !== 'object') return null
@@ -104,6 +149,9 @@ export function sanitizePlannerSnapshot(raw: unknown): PersonalPlannerSnapshot {
     if (clean) journals[clean.dateKey] = clean
   }
 
+  const deletedTodoIds = sanitizeTombstones(r.deletedTodoIds)
+  const deletedJournalDates = sanitizeTombstones(r.deletedJournalDates, isValidDateKey)
+
   return {
     version: 1,
     manualTodos,
@@ -112,16 +160,23 @@ export function sanitizePlannerSnapshot(raw: unknown): PersonalPlannerSnapshot {
     updatedAt: typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : Date.now(),
     ...(typeof r.lastCloudSyncAt === 'number' && Number.isFinite(r.lastCloudSyncAt)
       ? { lastCloudSyncAt: r.lastCloudSyncAt }
-      : {})
+      : {}),
+    ...(Object.keys(deletedTodoIds).length > 0 ? { deletedTodoIds } : {}),
+    ...(Object.keys(deletedJournalDates).length > 0 ? { deletedJournalDates } : {})
   }
 }
 
-/** 将两个快照按条目更新时间与 ID 幂等合并（保护新建记录与较新修改不被旧快照覆盖） */
+/** 将两个快照按条目更新时间与 ID 幂等合并（保护新建记录与较新修改不被旧快照覆盖，并尊重删除墓碑） */
 export function mergePlannerSnapshots(
   localSnap: PersonalPlannerSnapshot,
   incomingSnap: PersonalPlannerSnapshot
 ): { merged: PersonalPlannerSnapshot; changed: boolean } {
   let changed = false
+  const todoTombsRes = mergeTombstoneMaps(localSnap.deletedTodoIds, incomingSnap.deletedTodoIds)
+  const journalTombsRes = mergeTombstoneMaps(localSnap.deletedJournalDates, incomingSnap.deletedJournalDates, isValidDateKey)
+  const deletedTodoIds = todoTombsRes.merged
+  const deletedJournalDates = journalTombsRes.merged
+  if (todoTombsRes.changed || journalTombsRes.changed) changed = true
 
   const todoMap = new Map<string, TodoItem>()
   for (const t of localSnap.manualTodos) {
@@ -139,6 +194,19 @@ export function mergePlannerSnapshots(
         todoMap.set(inc.id, inc)
         changed = true
       }
+    }
+  }
+  // 墓碑仲裁：若删除时间 >= 条目更新时间，删除生效；否则视为之后重新创建/更新，清除墓碑
+  for (const [id, item] of Array.from(todoMap.entries())) {
+    const tombTs = deletedTodoIds[id]
+    if (!tombTs) continue
+    const itemTs = item.updatedAt ?? item.completedAt ?? item.createdAt
+    if (tombTs >= itemTs) {
+      todoMap.delete(id)
+      changed = true
+    } else {
+      delete deletedTodoIds[id]
+      changed = true
     }
   }
   const mergedTodos = Array.from(todoMap.values())
@@ -161,15 +229,29 @@ export function mergePlannerSnapshots(
       changed = true
     }
   }
+  for (const [dk, entry] of Object.entries(journals)) {
+    const tombTs = deletedJournalDates[dk]
+    if (!tombTs) continue
+    if (tombTs >= entry.updatedAt) {
+      delete journals[dk]
+      changed = true
+    } else {
+      delete deletedJournalDates[dk]
+      changed = true
+    }
+  }
 
-  const maxCloudSync = Math.max(localSnap.lastCloudSyncAt ?? 0, incomingSnap.lastCloudSyncAt ?? 0)
+  // 保留本地 Markdown 上传水位，避免被远端设备的较新 lastCloudSyncAt 顶高而跳过本机未上传日记
+  const localCloudSync = localSnap.lastCloudSyncAt ?? 0
   const merged: PersonalPlannerSnapshot = {
     version: 1,
     manualTodos: mergedTodos,
     todoCompletedIds,
     journals,
     updatedAt: changed ? Date.now() : Math.max(localSnap.updatedAt, incomingSnap.updatedAt),
-    ...(maxCloudSync > 0 ? { lastCloudSyncAt: maxCloudSync } : {})
+    ...(localCloudSync > 0 ? { lastCloudSyncAt: localCloudSync } : {}),
+    ...(Object.keys(deletedTodoIds).length > 0 ? { deletedTodoIds } : {}),
+    ...(Object.keys(deletedJournalDates).length > 0 ? { deletedJournalDates } : {})
   }
   return { merged, changed }
 }
@@ -191,7 +273,14 @@ export class PlannerStore {
         return this.cached
       }
     } catch (err) {
-      console.warn('[planner-store] 读取个人日程与日记文件失败，已回退为空快照:', err)
+      console.warn('[planner-store] 读取个人日程与日记文件失败，已备份损坏文件并回退为空快照:', err)
+      try {
+        if (existsSync(this.filePath)) {
+          renameSync(this.filePath, `${this.filePath}.corrupt_${Date.now()}`)
+        }
+      } catch {
+        /* ignore backup error */
+      }
     }
     this.cached = createEmptyPlannerSnapshot()
     return this.cached
@@ -255,14 +344,18 @@ export class PlannerStore {
     }
 
     const nextJournals = { ...current.journals }
+    const nextDeletedJournals = { ...(current.deletedJournalDates || {}) }
     if (hasJournalContent(candidate)) {
       nextJournals[input.dateKey] = candidate
+      delete nextDeletedJournals[input.dateKey]
     } else {
       delete nextJournals[input.dateKey]
+      nextDeletedJournals[input.dateKey] = now
     }
     return this.save({
       ...current,
       journals: nextJournals,
+      deletedJournalDates: nextDeletedJournals,
       updatedAt: now
     })
   }
@@ -302,12 +395,18 @@ export class PlannerStore {
   deleteJournal(dateKey: string): PersonalPlannerSnapshot {
     const current = this.getSnapshot()
     if (!current.journals[dateKey]) return current
+    const now = Date.now()
     const nextJournals = { ...current.journals }
     delete nextJournals[dateKey]
+    const nextDeletedJournals = { ...(current.deletedJournalDates || {}) }
+    if (isValidDateKey(dateKey)) {
+      nextDeletedJournals[dateKey] = now
+    }
     return this.save({
       ...current,
       journals: nextJournals,
-      updatedAt: Date.now()
+      deletedJournalDates: nextDeletedJournals,
+      updatedAt: now
     })
   }
 
@@ -338,8 +437,10 @@ export class PlannerStore {
           updatedAt: now
         }
         const nextTodos = current.manualTodos.map(t => (t.id === prev.id ? updated : t))
+        const nextDeletedTodos = { ...(current.deletedTodoIds || {}) }
+        delete nextDeletedTodos[prev.id]
         return {
-          snapshot: this.save({ ...current, manualTodos: nextTodos, updatedAt: now }),
+          snapshot: this.save({ ...current, manualTodos: nextTodos, deletedTodoIds: nextDeletedTodos, updatedAt: now }),
           todo: updated
         }
       }
@@ -394,7 +495,18 @@ export class PlannerStore {
     const current = this.getSnapshot()
     const nextTodos = current.manualTodos.filter(t => t.id !== id)
     if (nextTodos.length === current.manualTodos.length) return current
-    return this.save({ ...current, manualTodos: nextTodos, updatedAt: Date.now() })
+    const now = Date.now()
+    const nextDeletedTodos = { ...(current.deletedTodoIds || {}), [id]: now }
+    return this.save({ ...current, manualTodos: nextTodos, deletedTodoIds: nextDeletedTodos, updatedAt: now })
+  }
+
+  /** 仅更新本地云同步水位线（不回合并旧快照，防止覆盖同步期间产生的新增/删除） */
+  setLastCloudSyncAt(cloudSyncTs: number): PersonalPlannerSnapshot {
+    const current = this.getSnapshot()
+    return this.save({
+      ...current,
+      lastCloudSyncAt: cloudSyncTs
+    })
   }
 
   queryJournals(opts?: {

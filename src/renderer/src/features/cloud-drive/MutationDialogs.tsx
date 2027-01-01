@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { validateCloudPath, type CloudEntry } from '@shared/cloud-drive'
 import { Button, Dialog } from '../../components/ui'
 
@@ -13,6 +13,13 @@ export function NameDialog({ target, onClose, onDone }: { target: NameTarget; on
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const lock = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const save = async () => {
     if (lock.current) return
     lock.current = true
@@ -25,13 +32,14 @@ export function NameDialog({ target, onClose, onDone }: { target: NameTarget; on
         ? await window.api.cloudpan.createFolder([...target.path, clean])
         : await window.api.cloudpan.renameItem(target.path, clean, target.type === 'dir')
       if (!result.ok) throw new Error(result.error || '保存失败')
+      if (!mountedRef.current) return
       onDone(clean)
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      if (mountedRef.current) setError(err instanceof Error ? err.message : '保存失败')
     } finally {
       lock.current = false
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
   return (
@@ -89,6 +97,13 @@ export function DeleteDialog({
 }) {
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const remove = async () => {
     if (lock.current) return
     lock.current = true
@@ -96,24 +111,30 @@ export function DeleteDialog({
     const errors: string[] = []
     const deletedEntries: CloudEntry[] = []
     let done = 0
-    // The token is not sent back through IPC; it only detects switching accounts between requests.
-    const owner = await window.api.cloudpan.getCachedToken().catch(() => null)
-    for (const entry of entries) {
-      try {
-        if (!owner || (await window.api.cloudpan.getCachedToken()) !== owner) {
-          errors.push('云盘账号已切换，其余删除未执行')
-          break
+    try {
+      // The token is not sent back through IPC; it only detects switching accounts between requests.
+      const owner = await window.api.cloudpan.getCachedToken().catch(() => null)
+      for (const entry of entries) {
+        try {
+          if (!owner || (await window.api.cloudpan.getCachedToken()) !== owner) {
+            errors.push('云盘账号已切换，其余删除未执行')
+            break
+          }
+          const res = await window.api.cloudpan.deleteItem(entry.path, entry.type === 'dir')
+          if (!res.ok) throw new Error(res.error || '删除失败')
+          deletedEntries.push(entry)
+          done++
+        } catch (err) {
+          errors.push(`${entry.path.at(-1)}：${err instanceof Error ? err.message : '删除失败'}`)
         }
-        const res = await window.api.cloudpan.deleteItem(entry.path, entry.type === 'dir')
-        if (!res.ok) throw new Error(res.error || '删除失败')
-        deletedEntries.push(entry)
-        done++
-      } catch (err) {
-        errors.push(`${entry.path.at(-1)}：${err instanceof Error ? err.message : '删除失败'}`)
       }
+      if (!mountedRef.current) return
+      onDone(`已删除 ${done} 项。${errors.join('；')}`, !!errors.length, deletedEntries)
+      onClose()
+    } finally {
+      lock.current = false
+      if (mountedRef.current) setBusy(false)
     }
-    onDone(`已删除 ${done} 项。${errors.join('；')}`, !!errors.length, deletedEntries)
-    onClose()
   }
   return (
     <Dialog

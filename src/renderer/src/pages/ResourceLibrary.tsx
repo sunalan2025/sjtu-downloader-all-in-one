@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { BackupCourse, BackupResult, BackupSnapshot, BackupSource, CourseSubscription, DownloadOptions } from '@shared/backup'
+import type { BackupCourse, BackupResource, BackupResult, BackupSnapshot, BackupSource, CourseSubscription, DownloadOptions } from '@shared/backup'
 import { useAppStore } from '../store/app'
 import { DropdownSelect, TriCheckbox, type DropdownOption } from '../components/DownloadUI'
 import { pendingSubscriptionResources } from '@shared/backup'
+import { formatDate, sanitizeLocalDestRootPreference } from '@shared/utils'
 import { Button, Dialog } from '../components/ui'
 import { IconLibrary } from '../components/Icons'
+import { useToast } from '../hooks/useToast'
+import { Toast } from '../components/Toast'
 
 const sourceOptions: DropdownOption<BackupSource>[] = [
   { value: 'canvas', label: 'Canvas' },
@@ -26,7 +29,7 @@ function currentOptions(): DownloadOptions {
   const s = useAppStore.getState()
   return {
     mode: s.downloadMode,
-    localDestRoot: s.localDestRoot,
+    localDestRoot: sanitizeLocalDestRootPreference(s.localDestRoot),
     cloudDestRoot: s.cloudDestRoot,
     namingTemplate: s.namingTemplate,
     conflictStrategy: 'skip',
@@ -43,7 +46,7 @@ function destination(options: DownloadOptions): string {
 }
 function destinationPaths(options: DownloadOptions): string {
   const paths: string[] = []
-  if (options.mode !== 'cloud') paths.push(options.localDestRoot || '系统默认下载目录')
+  if (options.mode !== 'cloud') paths.push(sanitizeLocalDestRootPreference(options.localDestRoot) || '系统默认下载目录')
   if (options.mode !== 'local')
     paths.push(
       options.privateWorker?.enabled && options.privateWorker.storageMode === 'server_local'
@@ -53,7 +56,7 @@ function destinationPaths(options: DownloadOptions): string {
   return paths.join(' · ')
 }
 function time(value?: number): string {
-  return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '尚未检查'
+  return value ? formatDate(value) : '尚未检查'
 }
 
 export function ResourceLibrary() {
@@ -62,10 +65,11 @@ export function ResourceLibrary() {
   const setLibrarySearchEntries = useAppStore(s => s.setLibrarySearchEntries)
   const searchQuery = activeTab === 'library' ? globalSearchQuery : ''
   const [data, setData] = useState<BackupSnapshot>(empty)
-  const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null)
+  const { toast, showToast, hideToast } = useToast(4000)
   const [working, setWorking] = useState(false)
   const [showForm, setShowForm] = useState(false)
   const [editingId, setEditingId] = useState<string>()
+  const editingSubRef = useRef<CourseSubscription | null>(null)
   const [formEnabled, setFormEnabled] = useState(true)
   const [source, setSource] = useState<BackupSource>('canvas')
   const [courses, setCourses] = useState<BackupCourse[]>([])
@@ -90,9 +94,9 @@ export function ResourceLibrary() {
       if (!Array.isArray(snapshot.resources)) throw Error((snapshot as unknown as BackupResult).error || '资源库读取失败')
       if (mounted.current && request === latestRequest.current) setData(snapshot)
     } catch (error) {
-      if (mounted.current && request === latestRequest.current) setNotice({ error: true, text: error instanceof Error ? error.message : '资源库读取失败' })
+      if (mounted.current && request === latestRequest.current) showToast(error instanceof Error ? error.message : '资源库读取失败', 'error', 4500)
     }
-  }, [])
+  }, [showToast])
   useEffect(() => {
     mounted.current = true
     void refresh()
@@ -106,14 +110,13 @@ export function ResourceLibrary() {
   }, [refresh])
   const run = async (action: () => Promise<BackupResult>, success: string): Promise<void> => {
     setWorking(true)
-    setNotice(null)
     try {
       const result = await action()
       if (!result.ok) throw Error(result.error || '操作未完成')
-      if (mounted.current) setNotice({ error: false, text: `${success}${result.count !== undefined ? `（${result.count} 项）` : ''}` })
+      if (mounted.current) showToast(`${success}${result.count !== undefined ? `（${result.count} 项）` : ''}`, 'success', 3500)
       await refresh()
     } catch (error) {
-      if (mounted.current) setNotice({ error: true, text: error instanceof Error ? error.message : '操作失败' })
+      if (mounted.current) showToast(error instanceof Error ? error.message : '操作失败', 'error', 4500)
     } finally {
       if (mounted.current) setWorking(false)
     }
@@ -131,19 +134,21 @@ export function ResourceLibrary() {
   const save = (): void => {
     const course = courses.find(c => c.id === courseId)
     if (!course) return
+    const existing = editingId && editingSubRef.current?.id === editingId ? editingSubRef.current : null
     void run(async () => {
       const result = await window.api.backup.saveSubscription({
         id: editingId,
         course,
         selection: { files, videos, perspective },
-        options: currentOptions(),
+        options: existing ? existing.options : currentOptions(),
         enabled: formEnabled,
-        autoDownload: false,
-        intervalMinutes: 30
+        autoDownload: existing ? existing.autoDownload : false,
+        intervalMinutes: existing ? existing.intervalMinutes : 30
       })
       if (result.ok && mounted.current) {
         setShowForm(false)
         setEditingId(undefined)
+        editingSubRef.current = null
       }
       return result
     }, '收藏已保存，可立即检查课程变化')
@@ -152,8 +157,15 @@ export function ResourceLibrary() {
     void run(() => window.api.backup.saveSubscription({ ...subscription, ...change }), '订阅设置已保存')
   }
   const openNewForm = (): void => {
+    editingSubRef.current = null
     setEditingId(undefined)
     setFormEnabled(true)
+    setSource('canvas')
+    setCourses([])
+    setCourseId('')
+    setFiles(true)
+    setVideos(false)
+    setPerspective('teacher')
     setShowForm(true)
   }
 
@@ -161,16 +173,28 @@ export function ResourceLibrary() {
     if (working) return
     setShowForm(false)
     setEditingId(undefined)
+    editingSubRef.current = null
   }
 
   const hasSubscriptions = data.subscriptions.length > 0
 
+  const resourcesByCourseKey = useMemo(() => {
+    const map = new Map<string, BackupResource[]>()
+    for (const r of data.resources) {
+      const list = map.get(r.course.key)
+      if (list) list.push(r)
+      else map.set(r.course.key, [r])
+    }
+    return map
+  }, [data.resources])
+
   useEffect(() => {
     setLibrarySearchEntries(
       data.subscriptions.map(sub => {
-        const resources = data.resources.filter(
-          r => r.course.key === sub.course.key && (!sub.lastCheckedAt || r.lastSeenAt >= sub.lastCheckedAt)
-        )
+        const courseResources = resourcesByCourseKey.get(sub.course.key) ?? []
+        const resources = sub.lastCheckedAt
+          ? courseResources.filter(r => r.lastSeenAt >= sub.lastCheckedAt!)
+          : courseResources
         const pending = pendingSubscriptionResources(sub, resources)
         return {
           key: sub.id,
@@ -183,7 +207,7 @@ export function ResourceLibrary() {
         }
       })
     )
-  }, [data.subscriptions, data.resources, setLibrarySearchEntries])
+  }, [data.subscriptions, resourcesByCourseKey, setLibrarySearchEntries])
 
   const filteredSubscriptions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -192,14 +216,14 @@ export function ResourceLibrary() {
       if (sub.course.name.toLowerCase().includes(q)) return true
       if (sources[sub.course.source].toLowerCase().includes(q)) return true
       if (sub.course.term && sub.course.term.toLowerCase().includes(q)) return true
-      return data.resources.some(
-        r => r.course.key === sub.course.key && (
+      const courseResources = resourcesByCourseKey.get(sub.course.key) ?? []
+      return courseResources.some(
+        r =>
           r.spec.fileName.toLowerCase().includes(q) ||
           Boolean(r.spec.category && r.spec.category.toLowerCase().includes(q))
-        )
       )
     })
-  }, [data.subscriptions, data.resources, searchQuery])
+  }, [data.subscriptions, resourcesByCourseKey, searchQuery])
 
   return (
     <div className="ui-page">
@@ -229,20 +253,6 @@ export function ResourceLibrary() {
       )}
 
       <div className={`ui-content ${!hasSubscriptions ? 'flex flex-col' : ''}`}>
-        {data.storageError && (
-          <div role="alert" className="mb-4 rounded-xl border border-danger bg-danger-bg p-4 text-sm text-danger">
-            {data.storageError}
-          </div>
-        )}
-        {notice && (
-          <div
-            role={notice.error ? 'alert' : 'status'}
-            className={`mb-4 rounded-xl border border-bd p-3 text-sm ${notice.error ? 'bg-danger-bg text-danger' : 'bg-surface-2 text-text-1'}`}
-          >
-            {notice.text}
-          </div>
-        )}
-
         {!hasSubscriptions ? (
           <div
             data-testid="resource-library-empty"
@@ -265,9 +275,10 @@ export function ResourceLibrary() {
             )}
             {filteredSubscriptions.map(sub => {
               const blocked = working || data.busySubscriptionIds.includes(sub.id)
-              const resources = data.resources.filter(
-                r => r.course.key === sub.course.key && (!sub.lastCheckedAt || r.lastSeenAt >= sub.lastCheckedAt)
-              )
+              const courseResources = resourcesByCourseKey.get(sub.course.key) ?? []
+              const resources = sub.lastCheckedAt
+                ? courseResources.filter(r => r.lastSeenAt >= sub.lastCheckedAt!)
+                : courseResources
               const pending = pendingSubscriptionResources(sub, resources)
               return (
                 <article key={sub.id} className="ui-panel ui-reveal">
@@ -329,6 +340,7 @@ export function ResourceLibrary() {
                       className={button}
                       disabled={blocked}
                       onClick={() => {
+                        editingSubRef.current = sub
                         setEditingId(sub.id)
                         setFormEnabled(sub.enabled)
                         setSource(sub.course.source)
@@ -372,7 +384,9 @@ export function ResourceLibrary() {
                 disabled={working}
                 onClick={() => {
                   closeForm()
-                  useAppStore.getState().setActiveTab('settings')
+                  const st = useAppStore.getState()
+                  st.setPendingJumpTarget({ tab: 'settings', settingsNav: 'storage', ts: Date.now() })
+                  st.setActiveTab('settings')
                 }}
               >
                 调整保存目录
@@ -467,12 +481,30 @@ export function ResourceLibrary() {
               </fieldset>
             </div>
             <div className="rounded-xl border border-bd bg-surface-2/70 p-3 text-xs leading-relaxed text-text-2">
-              <p>保存目标：{destination(currentOptions())}。保存时使用当前设置中的目录，之后固定此目标；不同版本单独保留。</p>
-              <p className="mt-1 break-all font-mono text-2xs text-text-3">{destinationPaths(currentOptions())}</p>
+              {(() => {
+                const displayOptions =
+                  editingId && editingSubRef.current?.id === editingId ? editingSubRef.current.options : currentOptions()
+                return (
+                  <>
+                    <p>保存目标：{destination(displayOptions)}。保存时使用当前设置中的目录，之后固定此目标；不同版本单独保留。</p>
+                    <p className="mt-1 break-all font-mono text-2xs text-text-3">{destinationPaths(displayOptions)}</p>
+                  </>
+                )
+              })()}
             </div>
           </form>
         </Dialog>
       )}
+
+      {data.storageError && (
+        <div
+          role="alert"
+          className="fixed bottom-6 left-6 z-40 max-w-md rounded-xl border border-danger bg-danger-bg px-4 py-3 text-sm text-danger shadow-lg backdrop-blur"
+        >
+          {data.storageError}
+        </div>
+      )}
+      <Toast toast={toast} onClose={hideToast} />
     </div>
   )
 }

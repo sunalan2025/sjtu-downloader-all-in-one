@@ -280,6 +280,53 @@ function SearchResultsPanel({
   )
 }
 
+interface ConnectedSearchPanelProps {
+  query: string
+  category: GlobalSearchCategory
+  onCategoryChange: (cat: GlobalSearchCategory) => void
+  activeIndex: number
+  onActiveIndexChange: (idx: number) => void
+  onSelectItem: (item: GlobalSearchItem) => void
+  activeRowRef: React.RefObject<HTMLButtonElement | null>
+  resultsRef: React.MutableRefObject<GlobalSearchItem[]>
+  compact?: boolean
+  cloudGlobalSearchItems?: CloudPanGlobalSearchItem[]
+  cloudSearching?: boolean
+}
+
+/** 仅在下拉或弹窗打开时挂载，避免关闭态仍订阅 progress 并高频重建全站索引 */
+function ConnectedSearchResultsPanel({
+  query,
+  category,
+  onCategoryChange,
+  activeIndex,
+  onActiveIndexChange,
+  onSelectItem,
+  activeRowRef,
+  resultsRef,
+  compact = false,
+  cloudGlobalSearchItems = [],
+  cloudSearching = false
+}: ConnectedSearchPanelProps) {
+  const filtered = useUnifiedSearchData(query, category, cloudGlobalSearchItems)
+  resultsRef.current = filtered
+
+  return (
+    <SearchResultsPanel
+      query={query}
+      category={category}
+      onCategoryChange={onCategoryChange}
+      filtered={filtered}
+      activeIndex={activeIndex}
+      onActiveIndexChange={onActiveIndexChange}
+      onSelectItem={onSelectItem}
+      activeRowRef={activeRowRef}
+      compact={compact}
+      cloudSearching={cloudSearching}
+    />
+  )
+}
+
 /** VS Code 式顶栏统一搜索框：直接过滤当前页面，同时在正下方锚定下拉集成当前页与全站结果 */
 export function UnifiedSearchBar() {
   const [dropdownOpen, setDropdownOpen] = useState(false)
@@ -289,6 +336,7 @@ export function UnifiedSearchBar() {
   const containerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const activeRowRef = useRef<HTMLButtonElement>(null)
+  const resultsRef = useRef<GlobalSearchItem[]>([])
 
   const query = useAppStore(s => s.globalSearchQuery)
   const setQuery = useAppStore(s => s.setGlobalSearchQuery)
@@ -303,7 +351,7 @@ export function UnifiedSearchBar() {
 
   useEffect(() => {
     const trimmed = query.trim()
-    if (!cloudUserToken || trimmed.length < 2 || typeof window === 'undefined' || !window.api?.cloudpan?.searchGlobal) {
+    if (!dropdownOpen || !cloudUserToken || trimmed.length < 2 || typeof window === 'undefined' || !window.api?.cloudpan?.searchGlobal) {
       setCloudGlobalItems([])
       setCloudSearching(false)
       return
@@ -332,14 +380,13 @@ export function UnifiedSearchBar() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [query, cloudUserToken])
-
-  const filtered = useUnifiedSearchData(query, category, cloudGlobalItems)
+  }, [dropdownOpen, query, cloudUserToken])
 
   const closeDropdown = useCallback(() => {
     setDropdownOpen(false)
     setCategory('all')
     setActiveIndex(0)
+    resultsRef.current = []
   }, [])
 
   useClickOutside(containerRef, closeDropdown, { enabled: dropdownOpen })
@@ -466,15 +513,18 @@ export function UnifiedSearchBar() {
             } else if (e.key === 'ArrowDown') {
               e.preventDefault()
               if (!dropdownOpen) setDropdownOpen(true)
-              setActiveIndex(i => (filtered.length > 0 ? (i + 1) % filtered.length : 0))
+              const len = resultsRef.current.length
+              setActiveIndex(i => (len > 0 ? (i + 1) % len : 0))
             } else if (e.key === 'ArrowUp') {
               e.preventDefault()
               if (!dropdownOpen) setDropdownOpen(true)
-              setActiveIndex(i => (filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0))
+              const len = resultsRef.current.length
+              setActiveIndex(i => (len > 0 ? (i - 1 + len) % len : 0))
             } else if (e.key === 'Enter') {
-              if (dropdownOpen && filtered[activeIndex]) {
+              const target = resultsRef.current[activeIndex]
+              if (dropdownOpen && target) {
                 e.preventDefault()
-                triggerSelect(filtered[activeIndex])
+                triggerSelect(target)
               }
             }
           }}
@@ -502,16 +552,17 @@ export function UnifiedSearchBar() {
           aria-label="全局快捷搜索列表"
           className="absolute left-0 right-0 top-full z-50 mt-1.5 overflow-hidden rounded-xl border border-bd-strong bg-surface-1/98 shadow-2xl backdrop-blur-xl animate-fadeIn"
         >
-          <SearchResultsPanel
+          <ConnectedSearchResultsPanel
             query={query}
             category={category}
             onCategoryChange={setCategory}
-            filtered={filtered}
             activeIndex={activeIndex}
             onActiveIndexChange={setActiveIndex}
             onSelectItem={triggerSelect}
             activeRowRef={activeRowRef}
+            resultsRef={resultsRef}
             compact
+            cloudGlobalSearchItems={cloudGlobalItems}
             cloudSearching={cloudSearching}
           />
         </div>
@@ -528,6 +579,11 @@ export interface CommandPaletteModalProps {
 
 /** 兼容旧调用与单元测试的独立搜索浮窗组件 */
 export function CommandPaletteModal({ open, onClose, onSelectTarget }: CommandPaletteModalProps) {
+  if (!open) return null
+  return <CommandPaletteModalBody onClose={onClose} onSelectTarget={onSelectTarget} />
+}
+
+function CommandPaletteModalBody({ onClose, onSelectTarget }: Omit<CommandPaletteModalProps, 'open'>) {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<GlobalSearchCategory>('all')
   const [activeIndex, setActiveIndex] = useState(0)
@@ -537,26 +593,19 @@ export function CommandPaletteModal({ open, onClose, onSelectTarget }: CommandPa
   const filtered = useUnifiedSearchData(query, category)
 
   useEffect(() => {
-    if (!open) return
-    setQuery('')
-    setCategory('all')
-    setActiveIndex(0)
     const timer = setTimeout(() => inputRef.current?.focus(), 20)
     return () => clearTimeout(timer)
-  }, [open])
+  }, [])
 
   useEffect(() => {
     setActiveIndex(0)
   }, [query, category])
 
   useEffect(() => {
-    if (!open) return
     if (typeof activeRowRef.current?.scrollIntoView === 'function') {
       activeRowRef.current.scrollIntoView({ block: 'nearest' })
     }
-  }, [activeIndex, open])
-
-  if (!open) return null
+  }, [activeIndex])
 
   const triggerSelect = (item?: GlobalSearchItem): void => {
     if (!item) return

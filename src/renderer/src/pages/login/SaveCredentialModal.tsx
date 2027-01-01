@@ -75,6 +75,7 @@ export function SaveCredentialModal({
             maxLength={30}
             autoFocus
             onKeyDown={e => {
+              if (isSavingCred) return
               if (e.key === 'Enter') void onConfirm()
               if (e.key === 'Escape') onSkip()
             }}

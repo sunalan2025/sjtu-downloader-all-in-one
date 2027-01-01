@@ -25,6 +25,7 @@ export type UpdatePhase = 'idle' | 'downloading' | 'ready' | 'failed'
 
 export interface SettingsSlice {
   theme: Theme
+  calendarArtworkEnabled: boolean
   courseViewMode: CourseViewMode
   windowCloseAction: WindowCloseAction
   exitWhenDownloading: ExitWhenDownloadingPolicy
@@ -76,6 +77,7 @@ export interface SettingsSlice {
   updateError: string | null
 
   setTheme: (t: Theme) => void
+  setCalendarArtworkEnabled: (enabled: boolean) => void
   setCourseViewMode: (mode: CourseViewMode) => void
   setWindowCloseAction: (action: WindowCloseAction) => void
   setExitWhenDownloading: (policy: ExitWhenDownloadingPolicy) => void
@@ -144,6 +146,7 @@ export interface SettingsSlice {
 
 export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> = set => ({
   theme: 'system',
+  calendarArtworkEnabled: true,
   courseViewMode: APP_DEFAULTS.courseViewMode,
   windowCloseAction: APP_DEFAULTS.windowCloseAction,
   exitWhenDownloading: APP_DEFAULTS.exitWhenDownloadingPolicy,
@@ -194,6 +197,7 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
   updateError: null,
 
   setTheme: theme => set({ theme }),
+  setCalendarArtworkEnabled: calendarArtworkEnabled => set({ calendarArtworkEnabled }),
   setCourseViewMode: courseViewMode => set({ courseViewMode }),
   setWindowCloseAction: windowCloseAction => set({ windowCloseAction }),
   setExitWhenDownloading: exitWhenDownloading => set({ exitWhenDownloading }),

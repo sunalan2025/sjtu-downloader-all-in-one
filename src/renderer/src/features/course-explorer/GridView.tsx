@@ -1,6 +1,7 @@
 import { TriCheckbox, formatBytes, MacOSFolderIcon, MacOSDocumentIcon, MacOSCircleCheckbox } from '../../components/DownloadUI'
 import { Spinner } from '../../components/Spinner'
 import type { DownloadMode } from '@shared/types'
+import { formatDate } from '@shared/utils'
 import { type VideoPerspective } from '../../components/FloatingCommandIsland'
 import { NetdiskCourseItem, NetdiskNavState, NetdiskCategoryItem, NetdiskFileItem } from './model'
 import { useCategoryViewLogic, getTermTriState, toggleTermCourses } from './shared'
@@ -124,7 +125,7 @@ export function GridView({
   // 根目录：展示课程大文件夹网格
   if (navState.level === 'root' || !currentCourse) {
     return (
-      <CourseSelectionSurface key={courses.map(course => course.id).join(',')} label="课程网格" items={selectableCourses(termGroups ? termGroups.flatMap(group => group.items) : courses)}
+      <CourseSelectionSurface key={JSON.stringify(courses.map(course => String(course.id)))} label="课程网格" items={selectableCourses(termGroups ? termGroups.flatMap(group => group.items) : courses)}
         onOpen={id => { const course = courses.find(c => String(c.id) === id); if (course) { course.onEnter?.(); onNavigate({ level: 'course', courseId: course.id }) } }}
         className={`h-full overflow-y-auto px-2 py-1.5 ${isSelected ? 'pb-28' : 'pb-6'}`}>
         {termGroups ? (
@@ -137,9 +138,15 @@ export function GridView({
                     <div className="flex items-center gap-2.5">
                       <span
                         role="checkbox"
-                        aria-checked={termState === 'all'}
+                        aria-checked={termState === 'some' ? 'mixed' : termState === 'all'}
                         tabIndex={0}
                         onClick={() => toggleTermCourses(group.items, termState)}
+                        onKeyDown={e => {
+                          if (e.key === ' ' || e.key === 'Enter') {
+                            e.preventDefault()
+                            toggleTermCourses(group.items, termState)
+                          }
+                        }}
                         className="cursor-pointer shrink-0"
                         title={termState === 'all' ? '取消本学期全选' : '全选本学期课程'}
                       >
@@ -184,7 +191,11 @@ export function GridView({
   if (navState.level === 'course' || !currentCategory) {
     return (
       <CourseSelectionSurface label="课程分类网格" items={selectableCategories(currentCourse.categories)}
-        onOpen={id => onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: id })}
+        onOpen={id => {
+          const cat = currentCourse.categories.find(c => c.id === id)
+          cat?.onEnter?.()
+          onNavigate({ level: 'category', courseId: currentCourse.id, categoryId: id })
+        }}
         className={`h-full overflow-y-auto px-2 py-1.5 ${isSelected ? 'pb-28' : 'pb-4'}`}>
         {currentCourse.categories.length === 0 ? (
           <div className="py-12 text-center text-xs text-text-3 flex items-center justify-center gap-2">
@@ -217,20 +228,22 @@ export function GridView({
                   }`}
                   title={`${cat.name} · 单击切换整章勾选 · 双击进入查看`}
                 >
-                  {/* macOS 风格圆圈复选框 (左上角) */}
-                  <div
-                    data-selection-ignore className="absolute top-2 left-2 z-10"
-                    onClick={e => {
-                      e.stopPropagation()
-                      cat.onToggle()
-                    }}
-                  >
-                    <MacOSCircleCheckbox
-                      state={cat.state}
-                      size="sm"
-                      className={isCatSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}
-                    />
-                  </div>
+                  {/* macOS 风格圆圈复选框 (左上角；只读学业分组不显示下载复选框) */}
+                  {!cat.readOnly && (
+                    <div
+                      data-selection-ignore className="absolute top-2 left-2 z-10"
+                      onClick={e => {
+                        e.stopPropagation()
+                        cat.onToggle()
+                      }}
+                    >
+                      <MacOSCircleCheckbox
+                        state={cat.state}
+                        size="sm"
+                        className={isCatSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}
+                      />
+                    </div>
+                  )}
 
                   {/* 居中大文件夹图标 (64px) */}
                   <div className="flex h-16 w-16 items-center justify-center transition-transform duration-150 group-hover:scale-105 shrink-0">
@@ -260,7 +273,12 @@ export function GridView({
   // 三级分类目录：对齐云盘 drive-grid / drive-card
   return (
     <CourseSelectionSurface label="课件网格" items={selectableFiles(displayedItems)}
-      onOpen={id => { const item = displayedItems.find(item => item.id === id); if (item) onInspectFile?.(item) }}
+      onOpen={id => {
+        const item = displayedItems.find(item => item.id === id)
+        if (!item || item.disabled) return
+        if (item.lecturePreview && onPreviewLecture) onPreviewLecture(item)
+        else onInspectFile?.(item)
+      }}
       className={`h-full overflow-y-auto px-2 py-1.5 ${isSelected ? 'pb-28' : 'pb-4'}`}>
       {displayedItems.length === 0 ? (
         <div className="py-12 text-center text-xs text-text-3 flex items-center justify-center gap-2">
@@ -282,6 +300,10 @@ export function GridView({
               tabIndex={-1}
               onClick={() => {
                 if (item.disabled) return
+                if (item.academicDetail) {
+                  onInspectFile?.(item)
+                  return
+                }
                 item.onToggle()
               }}
               onDoubleClick={() => {
@@ -301,28 +323,32 @@ export function GridView({
               title={
                 item.disabled
                   ? item.disabledReason
-                  : item.assignmentMeta
-                    ? `${item.name}\n作业全量归档（含题目说明与评语.md、题目附件${item.assignmentMeta.teacherAttachmentCount > 0 ? ` [${item.assignmentMeta.teacherAttachmentCount}个]` : ''}、本人提交原件${item.assignmentMeta.submissionFileCount > 0 ? ` [${item.assignmentMeta.submissionFileCount}个]` : ''}）\n${item.assignmentMeta.hasSubmission ? (item.assignmentMeta.submissionScore !== undefined ? `得分: ${item.assignmentMeta.submissionScore}分` : '已提交待批改') : '未提交'}${item.assignmentMeta.dueAt ? `\n截止时间: ${item.assignmentMeta.dueAt.slice(0, 16).replace('T', ' ')}` : ''}`
-                    : `${item.name} · 单击切换勾选 · 双击查看详情`
+                  : item.academicDetail
+                    ? `${item.name} · 点击查看内容`
+                    : item.assignmentMeta
+                      ? `${item.name}\n作业全量归档（含题目说明与评语.md、题目附件${item.assignmentMeta.teacherAttachmentCount > 0 ? ` [${item.assignmentMeta.teacherAttachmentCount}个]` : ''}、本人提交原件${item.assignmentMeta.submissionFileCount > 0 ? ` [${item.assignmentMeta.submissionFileCount}个]` : ''}）\n${item.assignmentMeta.hasSubmission ? (item.assignmentMeta.submissionScore !== undefined ? `得分: ${item.assignmentMeta.submissionScore}分` : '已提交待批改') : '未提交'}${item.assignmentMeta.dueAt ? `\n截止时间: ${formatDate(item.assignmentMeta.dueAt)}` : ''}`
+                      : `${item.name} · 单击切换勾选 · 双击查看详情`
               }
             >
-              {/* macOS 风格圆圈复选框 (左上角) */}
-              <div
-                data-selection-ignore className="absolute top-2 left-2 z-10"
-                onClick={e => {
-                  e.stopPropagation()
-                  if (!item.disabled) item.onToggle()
-                }}
-              >
-                <MacOSCircleCheckbox
-                  checked={item.selected}
-                  size="sm"
-                  className={item.selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}
-                />
-              </div>
+              {/* macOS 风格圆圈复选框 (左上角；只读学业条目不显示下载复选框) */}
+              {!item.academicDetail && (
+                <div
+                  data-selection-ignore className="absolute top-2 left-2 z-10"
+                  onClick={e => {
+                    e.stopPropagation()
+                    if (!item.disabled) item.onToggle()
+                  }}
+                >
+                  <MacOSCircleCheckbox
+                    checked={item.selected}
+                    size="sm"
+                    className={item.selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}
+                  />
+                </div>
+              )}
 
-              {/* 悬停即现快捷操作（右上角：AI 总结/预览 + 下载） */}
-              {!item.disabled && (
+              {/* 悬停即现快捷操作（右上角：AI 总结/预览 + 下载；学业条目仅显示查看内容） */}
+              {!item.disabled && !item.academicDetail && (
                 <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-all absolute top-2 right-2 z-10 flex items-center gap-1">
                   {item.lecturePreview && onPreviewLecture && (
                     <button

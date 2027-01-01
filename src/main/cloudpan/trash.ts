@@ -1,22 +1,23 @@
 import type { CloudTrashItem } from '../../shared/cloud-drive'
-import { PAN_BASE, ensureCred, requestJson, createdFolderPaths } from './client'
+import { PAN_BASE, ensureCred, withCredRetry, requestJson, createdFolderPaths } from './client'
 
 export async function listCloudTrash(token: string, page = 1): Promise<{ contents: CloudTrashItem[]; totalNum: number }> {
   if (!Number.isInteger(page) || page < 1) throw new Error('无效的分页参数')
-  const cred = await ensureCred(token)
-  const { data } = await requestJson<{
-    totalNum?: number
-    contents?: Array<{
-      recycledItemId: number | string
-      name: string
-      type: string
-      originalPath?: string[]
-      size?: string | number
-      removalTime?: string
-      authorityList?: { canRestore?: boolean; canDelete?: boolean }
-    }>
-  }>(
-    `${PAN_BASE}/api/v1/recycled/${cred.libraryId}/${cred.spaceId}?page=${page}&page_size=100&order_by=removalTime&order_by_type=desc&access_token=${encodeURIComponent(cred.accessToken)}`
+  const { data } = await withCredRetry(token, cred =>
+    requestJson<{
+      totalNum?: number
+      contents?: Array<{
+        recycledItemId: number | string
+        name: string
+        type: string
+        originalPath?: string[]
+        size?: string | number
+        removalTime?: string
+        authorityList?: { canRestore?: boolean; canDelete?: boolean }
+      }>
+    }>(
+      `${PAN_BASE}/api/v1/recycled/${cred.libraryId}/${cred.spaceId}?page=${page}&page_size=100&order_by=removalTime&order_by_type=desc&access_token=${encodeURIComponent(cred.accessToken)}`
+    )
   )
   return {
     totalNum: data.totalNum ?? data.contents?.length ?? 0,

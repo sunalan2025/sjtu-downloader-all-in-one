@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import type { ScheduleEvent, ScheduleWeek, JiaowuScheduleResult } from '@shared/types'
+import { cleanParenthesesInTitle } from '@shared/utils'
 import type { PlacedEvent, DayEventCluster } from './schedule-types'
 import {
   getSlotRangeFromJc,
@@ -9,8 +10,51 @@ import {
   parseWeekNumber,
   formatWeeksRange,
   getEventDateStr,
-  formatEventTime
+  formatEventTime,
+  normalizeCourseMatchName,
+  parseScheduleDate
 } from './schedule-helpers'
+
+/** 对单日周视图内完全重合的同名排课条目去重合并（兼容历史缓存快照与教务双师/合班课） */
+function dedupePlacedDayCourses(list: PlacedEvent[]): PlacedEvent[] {
+  if (list.length <= 1) return list
+  const out: PlacedEvent[] = []
+  const courseIdxByKey = new Map<string, number>()
+
+  for (const item of list) {
+    if (item.type !== 'course') {
+      out.push(item)
+      continue
+    }
+    const titleKey = normalizeCourseMatchName(
+      cleanParenthesesInTitle(item.courseName || item.title || '')
+    )
+    const startClock = formatEventTime(item.startTime) || item.startTime.trim()
+    const endClock = formatEventTime(item.endTime || '') || (item.endTime || '').trim()
+    const key = `${titleKey}|${item.startSlot}|${item.endSlot}|${startClock}|${endClock}`
+    const existingIdx = courseIdxByKey.get(key)
+    if (existingIdx !== undefined) {
+      const prev = out[existingIdx]
+      const mergedTeacher =
+        prev.teacher && item.teacher && !prev.teacher.includes(item.teacher)
+          ? `${prev.teacher} / ${item.teacher}`
+          : prev.teacher || item.teacher
+      out[existingIdx] = {
+        ...prev,
+        location: prev.location || item.location,
+        teacher: mergedTeacher,
+        description: prev.description || item.description,
+        xf: prev.xf || item.xf,
+        jxbmc: prev.jxbmc || item.jxbmc
+      }
+      continue
+    }
+    courseIdxByKey.set(key, out.length)
+    out.push(item)
+  }
+
+  return out
+}
 
 export interface WeekGridDayInfo {
   dayIndex: number
@@ -96,7 +140,7 @@ export function useScheduleWeekGrid(
     const occupied = new Set<string>()
 
     for (let i = 0; i < 7; i++) {
-      const list = dayEventMap.get(i) || []
+      const list = dedupePlacedDayCourses(dayEventMap.get(i) || [])
       const clusters = clusterDayEvents(list)
       clustersMap.set(i, clusters)
 
@@ -138,12 +182,13 @@ export function useScheduleSemesterGrid(
 
     if (isCurrentMode) {
       // 锁定当前活跃学期教学周（剔除假期与跨学期周次，杜绝春季预选课混入秋季学期）
+      const todayMs = Date.now()
       const activeTitle =
         weeks.find(w => {
-          if (w.title && (w.title.includes('假') || !w.startTime || !w.endTime)) return false
-          const todayMs = Date.now()
-          const s = new Date(w.startTime.replace(/-/g, '/')).getTime()
-          const e = new Date(w.endTime.replace(/-/g, '/')).getTime()
+          if ((w.title && w.title.includes('假')) || !w.startTime || !w.endTime) return false
+          const s = parseScheduleDate(w.startTime)?.getTime()
+          const e = parseScheduleDate(w.endTime)?.getTime()
+          if (s === undefined || e === undefined) return false
           return todayMs >= s && todayMs <= e
         })?.title ||
         weeks.find(w => w.title && !w.title.includes('假'))?.title
@@ -184,7 +229,8 @@ export function useScheduleSemesterGrid(
           if (!matchedWeek) continue
         }
 
-        const d = new Date(e.startTime.replace(/-/g, '/'))
+        const d = parseScheduleDate(e.startTime)
+        if (!d) continue
         const dayOfWeek = (d.getDay() + 6) % 7 // Monday = 0
         const range = getSlotRangeFromTime(e.startTime, e.endTime)
         const key = `${e.title}_${dayOfWeek}_${range.startSlot}_${range.endSlot}`
@@ -235,7 +281,8 @@ export function useScheduleSemesterGrid(
           description: weekRangeStr
         }
 
-        dayEventMap.get(entry.dayOfWeek)!.push(placed)
+        const bucket = dayEventMap.get(entry.dayOfWeek)
+        if (bucket) bucket.push(placed)
       }
     } else if (currentJiaowuResult?.courses) {
       for (const c of currentJiaowuResult.courses) {
@@ -244,7 +291,7 @@ export function useScheduleSemesterGrid(
         const range = getSlotRangeFromJc(c.jc)
 
         const placed: PlacedEvent = {
-          id: `sem-jw-${c.kch || c.kcmc}-${c.xqj}-${c.jc}`,
+          id: `sem-jw-${c.kch || c.kcmc}-${c.xqj}-${c.jc}-${c.zcd || ''}-${c.xm || ''}`,
           title: c.kcmc,
           location: c.cdmc,
           teacher: c.xm,
@@ -270,7 +317,7 @@ export function useScheduleSemesterGrid(
     const occupied = new Set<string>()
 
     for (let i = 0; i < 7; i++) {
-      const list = dayEventMap.get(i) || []
+      const list = dedupePlacedDayCourses(dayEventMap.get(i) || [])
       const clusters = clusterDayEvents(list)
       clustersMap.set(i, clusters)
 

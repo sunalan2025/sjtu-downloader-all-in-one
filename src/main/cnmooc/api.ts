@@ -63,14 +63,19 @@ export function isCnmoocQuizOrExercise(title: string, itemType?: string): boolea
 
 // ─── 通用重试（指数退避） ──────────────────────────────────────
 
-async function retry<T>(fn: () => Promise<T>, maxAttempts = 3, baseDelay = 1000): Promise<T> {
+async function retry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  baseDelay = 1000,
+  shouldRetry: (err: unknown) => boolean = () => true
+): Promise<T> {
   let lastErr: unknown
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       return await fn()
     } catch (err) {
       lastErr = err
-      if (attempt === maxAttempts) break
+      if (attempt === maxAttempts || !shouldRetry(err)) break
       await new Promise(r => setTimeout(r, baseDelay * Math.pow(2, attempt - 1)))
     }
   }
@@ -113,6 +118,12 @@ export async function isCnmoocSessionValid(ses: Electron.Session): Promise<boole
 
 // ─── 课程列表 ─────────────────────────────────────────────────
 
+function isCnmoocLoginPage(html: string, url?: string): boolean {
+  if (url && url.includes('login.mooc')) return true
+  if (html.includes('/portal/session/index/')) return false
+  return /login\.mooc|使用JAccount|请登录|账号密码登录/i.test(html)
+}
+
 /** 获取「正在学习」课程列表（支持多页扫描与去重）。
  *  优先尝试 safeFetch（适用于测试或服务端已包含卡片场景）；
  *  若为空则使用隐藏 BrowserWindow 异步渲染取 DOM。 */
@@ -125,10 +136,7 @@ export async function fetchCourses(ses: Electron.Session, maxPages = 10): Promis
     const directResp = await safeFetch(ses, CNMOOC_MY_COURSES_URL)
     if (directResp.ok) {
       const directHtml = await directResp.text()
-      if (directResp.url && directResp.url.includes('login.mooc')) {
-        throw new Error('好大学在线会话已过期，需要重新登录 (login.mooc)')
-      }
-      if (/login\.mooc|使用JAccount|请登录|账号密码登录/i.test(directHtml)) {
+      if (isCnmoocLoginPage(directHtml, directResp.url)) {
         throw new Error('好大学在线会话已过期，需要重新登录 (login.mooc)')
       }
       const initial = parseCourseHtml(directHtml)
@@ -136,11 +144,14 @@ export async function fetchCourses(ses: Electron.Session, maxPages = 10): Promis
         for (const c of initial) {
           if (!seen.has(c.courseId)) { seen.add(c.courseId); allCourses.push(c) }
         }
-        // 多页抓取
+        // 多页抓取（每页均校验是否重定向回登录页）
         for (let p = 2; p <= maxPages; p++) {
           const nextResp = await safeFetch(ses, `${CNMOOC_BASE_URL}/portal/myCourseIndex/${p}.mooc`)
           if (!nextResp.ok) break
           const nextHtml = await nextResp.text()
+          if (isCnmoocLoginPage(nextHtml, nextResp.url)) {
+            throw new Error('好大学在线会话已过期，需要重新登录 (login.mooc)')
+          }
           const nextList = parseCourseHtml(nextHtml)
           if (nextList.length === 0) break
           let added = 0
@@ -197,7 +208,7 @@ export async function fetchCourses(ses: Electron.Session, maxPages = 10): Promis
     }
     return allCourses
   } finally {
-    win.destroy()
+    if (!win.isDestroyed()) win.destroy()
   }
 }
 
@@ -258,7 +269,7 @@ export function parseNestedChapterHtml(html: string): CnmoocChapterNode[] {
   let currentChapter: CnmoocChapterNode | null = null
   let currentSection: CnmoocSection | null = null
 
-  $('*').each((_, el) => {
+  $('.chapter-title, [data-type="chapter"], .section-title, [itemid], [data-itemid], [id^="item_"], [id^="item-"]').each((_, el) => {
     const $el = $(el)
     const isChapter = $el.hasClass('chapter-title') || $el.attr('data-type') === 'chapter'
     const isSection = $el.hasClass('section-title')
@@ -383,7 +394,10 @@ export function resolveCnmoocResourceUrl(detail: any): { url: string; type: 'vid
   if (candidateVideoUrl) {
     url = resolveRelative(candidateVideoUrl)
   } else if (node.rsUrl) {
-    url = staticBase + String(node.rsUrl).replace(/^\/+/, '')
+    const rawRs = String(node.rsUrl).trim()
+    url = /^(?:https?:)?\/\//i.test(rawRs)
+      ? resolveRelative(rawRs)
+      : staticBase + rawRs.replace(/^\/+/, '')
   } else {
     throw new Error('detail 响应无可下载 URL')
   }
@@ -453,7 +467,10 @@ export async function fetchCnmoocResourceUrl(
   }
 
   try {
-    return await retry(fn, 3, 1000)
+    return await retry(fn, 3, 1000, err => {
+      const msg = err instanceof Error ? err.message : String(err)
+      return !/NEED_LOGIN|HTTP 401|HTTP 403/i.test(msg)
+    })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     if (/NEED_LOGIN|HTTP 401|HTTP 403/i.test(msg)) {

@@ -1,5 +1,5 @@
 import type Electron from 'electron'
-import { unlinkSync } from 'node:fs'
+import { rmSync, unlinkSync } from 'node:fs'
 import type { PrivateWorkerConfig } from '../../shared/types'
 import { buildCloudRemoteSegments, resolveArchiveFolderSegments, sanitizeFsName } from '../../shared/utils'
 import { isWorkerDelegated, dispatchPrivateWorkerTask, queryPrivateWorkerTask } from '../private-worker'
@@ -98,6 +98,14 @@ export async function runPptLecture(
       current: 0, total: 0, phase: `${lecture.lectureName} · 转存到云盘…`
     })
   }
+  const cleanupTemp = (): void => {
+    if (baseOpts.destRoot) return
+    if (result.tempRoot) {
+      try { rmSync(result.tempRoot, { recursive: true, force: true }) } catch { /* ignore */ }
+    } else if (result.path) {
+      try { unlinkSync(result.path) } catch { /* ignore */ }
+    }
+  }
   try {
     const r = await uploadLocalFileToCloud(
       cloudOpts.cloudUserToken,
@@ -106,21 +114,15 @@ export async function runPptLecture(
       cloudOpts.conflictStrategy ?? 'skip'
     )
     const cloudPath = r.path?.[0] ?? remotePath
-    if (!baseOpts.destRoot) {
-      try { unlinkSync(result.path) } catch { /* ignore */ }
-    }
+    cleanupTemp()
     return { ok: true, path: baseOpts.destRoot ? result.path : undefined, cloudPath }
   } catch (err) {
     if (err instanceof Error && err.name === 'FileExistsError' && (cloudOpts.conflictStrategy ?? 'skip') === 'skip') {
-      if (!baseOpts.destRoot) {
-        try { unlinkSync(result.path) } catch { /* ignore */ }
-      }
+      cleanupTemp()
       return { ok: true, skipped: true, path: baseOpts.destRoot ? result.path : undefined, cloudPath: remotePath }
     }
     const msg = err instanceof Error ? err.message : String(err)
-    if (!baseOpts.destRoot) {
-      try { unlinkSync(result.path) } catch { /* ignore */ }
-    }
+    cleanupTemp()
     return { ok: false, path: baseOpts.destRoot ? result.path : undefined, error: `云盘转存失败: ${msg}` }
   }
 }
@@ -212,7 +214,18 @@ export async function handlePptDownload(opts: {
     }
     return result
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    const msg = err instanceof Error ? err.message : String(err)
+    if (opts.taskId) {
+      emitCanvasTaskSnapshot({
+        taskId: opts.taskId,
+        state: 'error',
+        received: 0,
+        total: 1,
+        unit: 'count',
+        message: msg
+      })
+    }
+    return { ok: false, error: msg }
   }
 }
 
@@ -255,114 +268,164 @@ export async function handlePptDownloadBatch(opts: {
     // 私有中转服务代传接管判定
     if (isWorkerDelegated(opts.cloudUserToken ? 'cloud' : 'local', opts.privateWorker)) {
       const worker = opts.privateWorker!
+      if (taskId) {
+        emitCanvasTaskSnapshot({
+          taskId,
+          state: 'downloading',
+          received: 0,
+          total,
+          unit: 'count',
+          fileName: `${opts.courseName} PPT 课件 (${total}讲)`,
+          courseName: opts.courseName,
+          transferKind: 'course-download',
+          canPause: false,
+          message: '开始中转下载PPT课件…'
+        })
+      }
       for (let i = 0; i < opts.lectures.length; i++) {
         const lecture = opts.lectures[i]
-        if (taskId) {
-          emitToRenderer('canvas:ppt-progress', {
-            taskId, ivsVideoId: 0, current: i, total,
-            phase: `中转解析 ${lecture.lectureName}…`, lectureName: lecture.lectureName
-          })
-        }
-        const realIvsVideoId = source === 'vsjtu'
-          ? (lecture.refId ?? Number(lecture.ivsVideoId))
-          : await resolveIvsVideoId(session, token, lecture.ivsVideoId)
-        if (!realIvsVideoId || !Number.isFinite(realIvsVideoId)) {
-          results.push({ lectureName: lecture.lectureName, ok: true, skipped: true })
-          continue
-        }
-        const slices = source === 'vsjtu'
-          ? await fetchVsjtuPptSliceList(realIvsVideoId)
-          : await fetchPptSliceList(session, token, realIvsVideoId)
-        if (!slices || slices.length === 0) {
-          results.push({ lectureName: lecture.lectureName, ok: true, skipped: true })
-          continue
-        }
-        const fileName = buildPptFileNameForLecture(lecture.lectureName, lecture.videoSession)
-        if (taskId) {
-          emitToRenderer('canvas:ppt-progress', {
-            taskId, ivsVideoId: realIvsVideoId, current: i, total,
-            phase: `中转派发 ${lecture.lectureName} (${slices.length}讲切片)…`, lectureName: lecture.lectureName
-          })
-        }
-        const workerFolderSegs = resolveArchiveFolderSegments(opts.namingTemplate, {
-          term: opts.term,
-          course: opts.courseName,
-          category: 'PPT课件',
-          platform: source === 'vsjtu' ? '旁听课程' : 'Canvas课程'
-        })
-        const destPath = buildCloudRemoteSegments(opts.cloudDestRoot, [...workerFolderSegs, fileName], source === 'vsjtu' ? 'SJTU旁听课程' : 'SJTU Canvas课程').join('/')
-        const subTaskId = `${taskId || 'ppt'}_${realIvsVideoId}`
-        const dispatchRes = await dispatchPrivateWorkerTask(
-          worker.endpointUrl,
-          {
-            taskId: subTaskId,
-            url: slices[0].pptImgUrl,
-            fileName,
-            destPath,
-            cloudUserToken: worker.storageMode === 'server_local' ? undefined : opts.cloudUserToken,
-            conflictStrategy: opts.conflictStrategy,
-            storageMode: worker.storageMode || 'cloudpan',
-            serverDownloadDir: worker.serverDownloadDir || '~/downloads',
-            courseName: opts.courseName,
-            categoryName: '课堂讲义 (PPT)',
-            slices: slices.map(s => ({ url: s.pptImgUrl, createSec: Number(s.createSec) })),
-            saveImages: opts.saveImages
-          },
-          worker.authToken
-        )
-        if (!dispatchRes.ok) {
-          results.push({ lectureName: lecture.lectureName, ok: false, error: dispatchRes.error })
+        try {
           if (taskId) {
+            emitCanvasTaskSnapshot({
+              taskId,
+              state: 'downloading',
+              received: i,
+              total,
+              unit: 'count',
+              message: `中转解析 ${lecture.lectureName}…`
+            })
             emitToRenderer('canvas:ppt-progress', {
-              taskId, ivsVideoId: realIvsVideoId, current: i + 1, total,
-              phase: `${lecture.lectureName} 派发失败`, lectureName: lecture.lectureName
+              taskId, ivsVideoId: 0, current: i, total,
+              phase: `中转解析 ${lecture.lectureName}…`, lectureName: lecture.lectureName
             })
           }
-          continue
-        }
-
-        let isFinished = false
-        const startPoll = Date.now()
-        while (Date.now() - startPoll < 300_000) {
-          await new Promise(r => setTimeout(r, 1000))
-          const q = await queryPrivateWorkerTask(worker.endpointUrl, subTaskId, worker.authToken)
-          if (q.ok && q.task) {
-            if (q.task.status === 'completed') {
-              results.push({
-                lectureName: lecture.lectureName,
-                ok: true,
-                path: worker.storageMode === 'server_local' ? destPath : undefined,
-                cloudPath: worker.storageMode === 'server_local' ? undefined : destPath
-              })
-              isFinished = true
-              break
-            }
-            if (q.task.status === 'failed') {
-              results.push({ lectureName: lecture.lectureName, ok: false, error: q.task.error })
-              isFinished = true
-              break
-            }
+          const realIvsVideoId = source === 'vsjtu'
+            ? (lecture.refId ?? Number(lecture.ivsVideoId))
+            : await resolveIvsVideoId(session, token, lecture.ivsVideoId)
+          if (!realIvsVideoId || !Number.isFinite(realIvsVideoId)) {
+            results.push({ lectureName: lecture.lectureName, ok: true, skipped: true })
+            continue
+          }
+          const slices = source === 'vsjtu'
+            ? await fetchVsjtuPptSliceList(realIvsVideoId)
+            : await fetchPptSliceList(session, token, realIvsVideoId)
+          if (!slices || slices.length === 0) {
+            results.push({ lectureName: lecture.lectureName, ok: true, skipped: true })
+            continue
+          }
+          const fileName = buildPptFileNameForLecture(lecture.lectureName, lecture.videoSession)
+          if (taskId) {
+            emitToRenderer('canvas:ppt-progress', {
+              taskId, ivsVideoId: realIvsVideoId, current: i, total,
+              phase: `中转派发 ${lecture.lectureName} (${slices.length}讲切片)…`, lectureName: lecture.lectureName
+            })
+          }
+          const workerFolderSegs = resolveArchiveFolderSegments(opts.namingTemplate, {
+            term: opts.term,
+            course: opts.courseName,
+            category: 'PPT课件',
+            platform: source === 'vsjtu' ? '旁听课程' : 'Canvas课程'
+          })
+          const destPath = buildCloudRemoteSegments(opts.cloudDestRoot, [...workerFolderSegs, fileName], source === 'vsjtu' ? 'SJTU旁听课程' : 'SJTU Canvas课程').join('/')
+          const subTaskId = `${taskId || 'ppt'}_${realIvsVideoId}`
+          const dispatchRes = await dispatchPrivateWorkerTask(
+            worker.endpointUrl,
+            {
+              taskId: subTaskId,
+              url: slices[0].pptImgUrl,
+              fileName,
+              destPath,
+              cloudUserToken: worker.storageMode === 'server_local' ? undefined : opts.cloudUserToken,
+              conflictStrategy: opts.conflictStrategy,
+              storageMode: worker.storageMode || 'cloudpan',
+              serverDownloadDir: worker.serverDownloadDir || '~/downloads',
+              courseName: opts.courseName,
+              categoryName: '课堂讲义 (PPT)',
+              slices: slices.map(s => ({ url: s.pptImgUrl, createSec: Number(s.createSec) })),
+              saveImages: opts.saveImages
+            },
+            worker.authToken
+          )
+          if (!dispatchRes.ok) {
+            results.push({ lectureName: lecture.lectureName, ok: false, error: dispatchRes.error })
             if (taskId) {
               emitToRenderer('canvas:ppt-progress', {
-                taskId, ivsVideoId: realIvsVideoId, current: i, total,
-                phase: `${lecture.lectureName} 远端合成转存中…`, lectureName: lecture.lectureName
+                taskId, ivsVideoId: realIvsVideoId, current: i + 1, total,
+                phase: `${lecture.lectureName} 派发失败`, lectureName: lecture.lectureName
               })
             }
+            continue
           }
-        }
-        if (!isFinished) {
-          results.push({ lectureName: lecture.lectureName, ok: false, error: '等待远端合成超时' })
-        }
-        if (taskId) {
-          const lastRes = results[results.length - 1]
-          emitToRenderer('canvas:ppt-progress', {
-            taskId, ivsVideoId: realIvsVideoId, current: i + 1, total,
-            phase: lastRes?.ok ? `${lecture.lectureName} 完成` : `${lecture.lectureName} 失败`,
-            lectureName: lecture.lectureName
-          })
+
+          let isFinished = false
+          const startPoll = Date.now()
+          while (Date.now() - startPoll < 300_000) {
+            await new Promise(r => setTimeout(r, 1000))
+            const q = await queryPrivateWorkerTask(worker.endpointUrl, subTaskId, worker.authToken)
+            if (q.ok && q.task) {
+              if (q.task.status === 'completed') {
+                results.push({
+                  lectureName: lecture.lectureName,
+                  ok: true,
+                  path: worker.storageMode === 'server_local' ? destPath : undefined,
+                  cloudPath: worker.storageMode === 'server_local' ? undefined : destPath
+                })
+                isFinished = true
+                break
+              }
+              if (q.task.status === 'failed') {
+                results.push({ lectureName: lecture.lectureName, ok: false, error: q.task.error })
+                isFinished = true
+                break
+              }
+              if (taskId) {
+                emitToRenderer('canvas:ppt-progress', {
+                  taskId, ivsVideoId: realIvsVideoId, current: i, total,
+                  phase: `${lecture.lectureName} 远端合成转存中…`, lectureName: lecture.lectureName
+                })
+              }
+            }
+          }
+          if (!isFinished) {
+            results.push({ lectureName: lecture.lectureName, ok: false, error: '等待远端合成超时' })
+          }
+          if (taskId) {
+            const lastRes = results[results.length - 1]
+            emitCanvasTaskSnapshot({
+              taskId,
+              state: 'downloading',
+              received: i + 1,
+              total,
+              unit: 'count',
+              message: lastRes?.ok ? `${lecture.lectureName} 完成` : `${lecture.lectureName} 失败`
+            })
+            emitToRenderer('canvas:ppt-progress', {
+              taskId, ivsVideoId: realIvsVideoId, current: i + 1, total,
+              phase: lastRes?.ok ? `${lecture.lectureName} 完成` : `${lecture.lectureName} 失败`,
+              lectureName: lecture.lectureName
+            })
+          }
+        } catch (lecErr) {
+          const msg = lecErr instanceof Error ? lecErr.message : String(lecErr)
+          results.push({ lectureName: lecture.lectureName, ok: false, error: msg })
+          if (taskId) {
+            emitToRenderer('canvas:ppt-progress', {
+              taskId, ivsVideoId: 0, current: i + 1, total,
+              phase: `${lecture.lectureName} 失败`, lectureName: lecture.lectureName
+            })
+          }
         }
       }
       if (taskId) {
+        const failedCount = results.filter(r => !r.ok).length
+        emitCanvasTaskSnapshot({
+          taskId,
+          state: failedCount === total && total > 0 ? 'error' : 'done',
+          received: total,
+          total,
+          unit: 'count',
+          message: failedCount > 0 ? `完成 ${total - failedCount}/${total} 讲（${failedCount} 讲失败）` : '中转下载完成'
+        })
         emitToRenderer('canvas:ppt-progress', { taskId, ivsVideoId: 0, current: total, total, phase: '中转下载完成' })
       }
       return { ok: true, results }
@@ -388,31 +451,36 @@ export async function handlePptDownloadBatch(opts: {
       const lecture = opts.lectures[i]
       if (taskId) {
         emitToRenderer('canvas:ppt-progress', {
-          taskId, ivsVideoId: lecture.ivsVideoId, current: i, total,
+          taskId, ivsVideoId: lecture.refId ?? (Number(lecture.ivsVideoId) || 0), current: i, total,
           phase: `下载 ${lecture.lectureName}…`, lectureName: lecture.lectureName
         })
       }
-      const result = await runPptLecture(
-        session, token, lecture,
-        { courseName: opts.courseName, destRoot: opts.destRoot, term: opts.term, saveImages: opts.saveImages, privateWorker: opts.privateWorker, source, namingTemplate: opts.namingTemplate },
-        { cloudUserToken: opts.cloudUserToken, conflictStrategy: opts.conflictStrategy, cloudDestRoot: opts.cloudDestRoot },
-        '', taskId,
-        (imgCurrent, imgTotal, phase) => {
-          if (!taskId) return
-          emitCanvasTaskSnapshot({
-            taskId,
-            state: 'downloading',
-            received: i,
-            total,
-            unit: 'count',
-            message: `${lecture.lectureName} · ${phase} (${imgCurrent}/${imgTotal || 1})`
-          })
-          emitToRenderer('canvas:ppt-progress', {
-            taskId, ivsVideoId: lecture.refId ?? (Number(lecture.ivsVideoId) || 0), current: i, total,
-            phase: `${lecture.lectureName} · ${phase}`, lectureName: lecture.lectureName
-          })
-        }
-      )
+      let result: { ok: boolean; skipped?: boolean; path?: string; cloudPath?: string; error?: string }
+      try {
+        result = await runPptLecture(
+          session, token, lecture,
+          { courseName: opts.courseName, destRoot: opts.destRoot, term: opts.term, saveImages: opts.saveImages, privateWorker: opts.privateWorker, source, namingTemplate: opts.namingTemplate },
+          { cloudUserToken: opts.cloudUserToken, conflictStrategy: opts.conflictStrategy, cloudDestRoot: opts.cloudDestRoot },
+          '', taskId,
+          (imgCurrent, imgTotal, phase) => {
+            if (!taskId) return
+            emitCanvasTaskSnapshot({
+              taskId,
+              state: 'downloading',
+              received: i,
+              total,
+              unit: 'count',
+              message: `${lecture.lectureName} · ${phase} (${imgCurrent}/${imgTotal || 1})`
+            })
+            emitToRenderer('canvas:ppt-progress', {
+              taskId, ivsVideoId: lecture.refId ?? (Number(lecture.ivsVideoId) || 0), current: i, total,
+              phase: `${lecture.lectureName} · ${phase}`, lectureName: lecture.lectureName
+            })
+          }
+        )
+      } catch (lecErr) {
+        result = { ok: false, error: lecErr instanceof Error ? lecErr.message : String(lecErr) }
+      }
       results.push({ lectureName: lecture.lectureName, ...result })
       if (taskId) {
         emitCanvasTaskSnapshot({
@@ -445,6 +513,17 @@ export async function handlePptDownloadBatch(opts: {
     }
     return { ok: true, results }
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    const msg = err instanceof Error ? err.message : String(err)
+    if (opts.taskId) {
+      emitCanvasTaskSnapshot({
+        taskId: opts.taskId,
+        state: 'error',
+        received: 0,
+        total: opts.lectures.length,
+        unit: 'count',
+        message: msg
+      })
+    }
+    return { ok: false, error: msg }
   }
 }

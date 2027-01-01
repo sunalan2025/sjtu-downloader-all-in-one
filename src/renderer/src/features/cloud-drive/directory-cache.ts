@@ -15,6 +15,13 @@ export function createDirectoryCache(load = readDirectory, now = Date.now) {
     pending.clear()
   }
   const peek = (path: string[], next: number): CloudPanItem[] | undefined => {
+    if (next !== revision) return undefined
+    const key = JSON.stringify(path)
+    const cached = entries.get(key)
+    if (!cached || cached.expires <= now()) return undefined
+    return cached.items
+  }
+  const getForRead = (path: string[], next: number): CloudPanItem[] | undefined => {
     prepare(next)
     const key = JSON.stringify(path)
     const cached = entries.get(key)
@@ -27,7 +34,7 @@ export function createDirectoryCache(load = readDirectory, now = Date.now) {
   return {
     peek,
     read(path: string[], next: number): Promise<CloudPanItem[]> {
-      const cached = peek(path, next)
+      const cached = getForRead(path, next)
       if (cached) return Promise.resolve(cached)
       const key = JSON.stringify(path)
       const existing = pending.get(key)

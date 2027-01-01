@@ -50,6 +50,12 @@ export function Settings({
   const { toast, showToast, hideToast } = useToast(3500)
 
   useEffect(() => {
+    setIsCustomTemplate(
+      Boolean(namingTemplate && !(NAMING_TEMPLATE_PRESETS as readonly string[]).includes(namingTemplate))
+    )
+  }, [namingTemplate])
+
+  useEffect(() => {
     let mounted = true
     if (typeof window !== 'undefined' && window.api?.getDefaultDownloadsDir) {
       window.api.getDefaultDownloadsDir().then((p: string) => {
@@ -66,8 +72,12 @@ export function Settings({
   const isDefaultLocalPath = !safeLocalDestRoot
 
   const handleSelectFolder = async (): Promise<void> => {
-    const p = await window.api.selectFolder()
-    if (p) setLocalDestRoot(p)
+    try {
+      const p = await window.api.selectFolder()
+      if (p) setLocalDestRoot(p)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '选择本地保存目录失败，请重试', 'error', 4500)
+    }
   }
 
   const handleResetLocalFolder = (): void => {
@@ -151,8 +161,8 @@ export function Settings({
     try {
       const list = await window.api.credentials.list()
       setCredentials(list)
-    } catch {
-      // 忽略凭据库读取错误
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '读取已保存账号失败，请重试', 'error', 4500)
     } finally {
       setIsLoadingCreds(false)
     }
@@ -162,29 +172,54 @@ export function Settings({
     if (activeNav === 'account') {
       void loadCredentials()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeNav])
 
   const handleSaveLabel = async (id: string): Promise<void> => {
     if (typeof window === 'undefined' || !window.api?.credentials) return
     const trimmed = editingLabel.trim()
-    await window.api.credentials.updateLabel(id, trimmed || undefined)
-    setEditingId(null)
-    setEditingLabel('')
-    await loadCredentials()
+    try {
+      const res = await window.api.credentials.updateLabel(id, trimmed || undefined)
+      if (res && !res.ok) {
+        showToast(res.error || '保存账号别名失败，请重试', 'error', 4500)
+        return
+      }
+      setEditingId(null)
+      setEditingLabel('')
+      await loadCredentials()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存账号别名失败，请重试', 'error', 4500)
+    }
   }
 
   const handleDelete = async (): Promise<void> => {
     if (!credToDelete || typeof window === 'undefined' || !window.api?.credentials) return
-    await window.api.credentials.delete(credToDelete.id)
-    setCredToDelete(null)
-    await loadCredentials()
+    try {
+      const res = await window.api.credentials.delete(credToDelete.id)
+      if (res && !res.ok) {
+        showToast(res.error || '删除账号失败，请重试', 'error', 4500)
+        return
+      }
+      setCredToDelete(null)
+      await loadCredentials()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除账号失败，请重试', 'error', 4500)
+    }
   }
 
   const handleClearAll = async (): Promise<void> => {
     if (typeof window === 'undefined' || !window.api?.credentials) return
-    await window.api.credentials.clearAll()
-    setShowClearModal(false)
-    await loadCredentials()
+    try {
+      const res = await window.api.credentials.clearAll()
+      if (res && !res.ok) {
+        showToast(res.error || '清空已保存账号失败，请重试', 'error', 4500)
+        return
+      }
+      setShowClearModal(false)
+      await loadCredentials()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清空已保存账号失败，请重试', 'error', 4500)
+    }
   }
 
   // --- 更新相关（与顶栏共享全局更新状态，强制刷新不吃失败缓存） ---

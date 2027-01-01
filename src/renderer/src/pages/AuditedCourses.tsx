@@ -3,18 +3,16 @@ import { useAppStore, useDownloadStats, useEffectiveProgress } from '../store/ap
 import { useShallow } from 'zustand/shallow'
 import { Spinner } from '../components/Spinner'
 import { useDownloadCompletion, useRelogin, usePendingCourseJump } from '../hooks/useSharedBrowserHooks'
-import { isAuthSessionError } from '@shared/utils'
+import { formatDate, isAuthSessionError } from '@shared/utils'
 import { submitDownloadBatch } from '../download/submit'
 import { resolveLocalDestination } from '../download/destination'
 import { auditedTaskId, auditedPptItemTaskId, auditedPptPdfBatchTaskId, auditedTranscriptBatchTaskId } from '../download/taskIds'
-import { computeBatchStats } from '../download/progress'
 import { runBatchAiSummaries, type BatchAiSummaryTarget } from '../download/batch-ai-summary'
 import type {
   AuditCourseDetail,
   AuditCourseItem,
   AuditCourseVideo,
   Course,
-  DownloadProgress,
   DownloadTaskSpec,
   VideoTask
 } from '@shared/types'
@@ -32,9 +30,33 @@ import {
   type NetdiskFileItem
 } from '../components/NetdiskCourseExplorer'
 
-// 稳定空数组/空对象：避免缺省时每次渲染都生成新引用，破坏子组件 memo 或触发隐藏页签重渲染
+// 稳定空数组：避免缺省时每次渲染都生成新引用，破坏子组件 memo 或触发隐藏页签重渲染
 const EMPTY_TASKS: VideoTask[] = []
-const EMPTY_PROGRESS: Record<string, DownloadProgress> = {}
+
+const AuditedBatchProgressRow = memo(function AuditedBatchProgressRow({
+  tid
+}: {
+  tid: string
+}) {
+  const p = useEffectiveProgress(tid)
+  if (!p) return null
+  const isDone = p.state === 'done' || p.state === 'skipped'
+  const isErr = p.state === 'error'
+  const isDl = p.state === 'downloading' || p.state === 'pending'
+  const pct = p.total > 0 ? Math.round((p.received / p.total) * 100) : (isDone ? 100 : 0)
+  const barWidth = isDl ? Math.max(pct, 3) : pct
+  const fill = isErr ? 'bg-warning' : isDone ? 'bg-success' : 'bg-gradient-to-r from-accent to-accent-light'
+  const text = p.message || (isErr ? '处理失败' : isDone ? '已完成' : '处理中…')
+  const textColor = isErr ? 'text-warning' : isDone ? 'text-success' : 'text-text-2'
+  return (
+    <div className="space-y-1">
+      <div className="relative h-1.5 overflow-hidden rounded-full bg-surface-2">
+        <div className={`h-full rounded-full transition-[width] duration-300 ${fill}`} style={{ width: `${barWidth}%` }} />
+      </div>
+      <div className={`truncate text-2xs tabular-nums ${textColor}`} title={text}>{text}</div>
+    </div>
+  )
+})
 
 const AuditedItemProgress = memo(function AuditedItemProgress({
   tid,
@@ -66,8 +88,7 @@ const AuditedItemProgress = memo(function AuditedItemProgress({
   )
 })
 
-export function AuditedCourses(props?: { isActive?: boolean }) {
-  const isActiveView = props?.isActive !== false
+export function AuditedCourses(_props?: { isActive?: boolean }) {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const toggleSelect = useCallback((taskId: string) => {
     setSelected(prev => {
@@ -161,19 +182,33 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
 
   // 进入页面自动扫描，防止 strict-mode 双调用用 ref 锁一下
   const scanStartedRef = useRef(false)
+  const isMountedRef = useRef(true)
+  const scanGenRef = useRef(0)
+  const downloadStartLockRef = useRef(false)
+  const cancelRequestedRef = useRef(false)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
   const runScan = useCallback(async (): Promise<void> => {
+    const gen = ++scanGenRef.current
     resetScanResults()
     setScan('scanning', '正在获取课程列表…')
     try {
       const env = await window.api.vsjtu.scanAudit(1, 100)
+      if (!isMountedRef.current || scanGenRef.current !== gen) return
       if (!env?.success) {
         const msg = env?.message || (env as any)?.code || '获取课程列表失败'
+        const codeStr = String((env as any)?.code ?? '')
         const isExpired =
-          msg.includes('未登录') ||
-          msg.includes('登录已过期') ||
-          msg.includes('expired') ||
-          (env as any)?.code === 'auth.authz.jwt.expired' ||
-          (env as any)?.code === '401'
+          isAuthSessionError(msg) ||
+          isAuthSessionError(codeStr) ||
+          msg.toLowerCase().includes('expired') ||
+          codeStr === 'auth.authz.jwt.expired'
 
         if (isExpired) {
           setScan('error', '旁听课程认证凭据已失效，请重试或重新授权登录')
@@ -214,11 +249,13 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
       // [R5] 课程详情分批控制并发（每批 5 个），避免瞬时并发击穿或触发 429
       const BATCH_SIZE = 5
       for (let i = 0; i < list.length; i += BATCH_SIZE) {
+        if (!isMountedRef.current || scanGenRef.current !== gen) return
         const batch = list.slice(i, i + BATCH_SIZE)
         await Promise.all(
           batch.map(async c => {
             try {
               const det = await window.api.vsjtu.auditCourseDetail(c.id)
+              if (!isMountedRef.current || scanGenRef.current !== gen) return
               if (det?.success && det.data) {
                 const tasks = buildTasksForCourse(c, det.data)
                 setTasksForCourse(c.id, tasks)
@@ -226,17 +263,24 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
                 setTasksForCourse(c.id, [])
               }
             } catch {
+              if (!isMountedRef.current || scanGenRef.current !== gen) return
               setTasksForCourse(c.id, [])
             } finally {
               done += 1
-              setScan('scanning', `正在扫描视频…${done} / ${list.length}`)
+              if (isMountedRef.current && scanGenRef.current === gen) {
+                setScan('scanning', `正在扫描视频…${done} / ${list.length}`)
+              }
             }
           })
         )
       }
-      setScan('done')
+      if (isMountedRef.current && scanGenRef.current === gen) {
+        setScan('done')
+      }
     } catch (err) {
-      setScan('error', '扫描出错：' + String(err))
+      if (isMountedRef.current && scanGenRef.current === gen) {
+        setScan('error', '扫描出错：' + String(err))
+      }
     }
   }, [
     resetScanResults,
@@ -285,15 +329,22 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
     toggleSelectMany(ids, on)
   }, [downloading, toggleSelectMany])
 
-  const exportAuditedTranscripts = useCallback(async (videoTasks: VideoTask[]): Promise<void> => {
+  const exportAuditedTranscripts = useCallback(async (
+    videoTasks: VideoTask[],
+    opts?: { preResolvedDestRoot?: string; cancelRef?: { current: boolean } }
+  ): Promise<void> => {
     const snap = useAppStore.getState()
     const exportSrt = snap.canvasExportSrt
     const exportMarkdown = snap.canvasExportMarkdown
     const needsLocal = snap.downloadMode === 'local' || snap.downloadMode === 'both'
     if ((!exportSrt && !exportMarkdown) || !needsLocal || videoTasks.length === 0) return
     if (!window.api?.canvas?.downloadTranscriptBatch) return
+    if (opts?.cancelRef?.current) return
 
-    const localDestRoot = await resolveLocalDestination(snap.downloadMode, snap.localDestRoot)
+    const localDestRoot = opts?.preResolvedDestRoot !== undefined
+      ? opts.preResolvedDestRoot
+      : await resolveLocalDestination(snap.downloadMode, snap.localDestRoot)
+    if (opts?.cancelRef?.current) return
     const isAudioOnly = snap.videoQualityOption === 'audio_only'
     const byCourse = new Map<number, VideoTask[]>()
     for (const t of videoTasks) {
@@ -303,6 +354,18 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
     }
 
     for (const [cid, list] of byCourse) {
+      const transcriptTaskId = auditedTranscriptBatchTaskId(cid)
+      if (opts?.cancelRef?.current) {
+        snap.applyProgress({
+          taskId: transcriptTaskId,
+          state: 'cancelled',
+          received: 0,
+          total: list.length,
+          unit: 'count',
+          message: '已取消'
+        })
+        continue
+      }
       // 同一讲次若同时勾选教师视角与 PPT 视角，优先保留教师视角以便 .srt 与主视频同名挂载
       const sorted = [...list].sort((a, b) => a.angle - b.angle)
       const dedupByRef: VideoTask[] = []
@@ -316,7 +379,6 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
       if (dedupByRef.length === 0) continue
 
       const first = dedupByRef[0]
-      const transcriptTaskId = auditedTranscriptBatchTaskId(cid)
       snap.addBatchTaskIds([transcriptTaskId])
       snap.applyProgress({
         taskId: transcriptTaskId,
@@ -389,7 +451,7 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
 
   const onDownload = async (overrideSelected?: Set<string>): Promise<void> => {
     const activeSelection = overrideSelected ?? selected
-    if (activeSelection.size === 0 || downloading) return
+    if (activeSelection.size === 0 || downloadStartLockRef.current || useAppStore.getState().downloading) return
 
     const curProgress = useAppStore.getState().progress
     const curDownloadMode = useAppStore.getState().downloadMode
@@ -409,10 +471,6 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
         selectedPptByCourse.set(c.id, { course: c, lectures: picked })
       }
     }
-
-    // 清空上一轮 batchTaskIds（不动 progress——progress 的 done 态用于下方跳过已完成），
-    // 避免底部动作岛进度环的 total 跨批次累积。
-    useAppStore.getState().resetBatchTaskIds()
 
     // 按 lecture (videoId) 分组：一次 vod-info 同时解出教师 + PPT 两路
     const byLecture = new Map<number, VideoTask[]>()
@@ -456,23 +514,11 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
     }
 
     if (specs.length === 0 && selectedPptByCourse.size === 0) return
-    setDownloading(true, 'audited')
 
+    downloadStartLockRef.current = true
+    cancelRequestedRef.current = false
     let videoBatchStarted = false
-    if (specs.length > 0) {
-      // [Phase 1] 提交编排收口到领域层 submitDownloadBatch：占位 pending、
-      // batchTaskIds、both 镜像、IPC 启动与失败回滚统一处理。
-      const result = await submitDownloadBatch(specs, {
-        isBothMode: downloadMode === 'both',
-        existingCloudLinkedIds: curLinked
-      })
-      videoBatchStarted = result.ok
-      if (videoBatchStarted && chosen.length > 0) {
-        void exportAuditedTranscripts(chosen)
-      }
-    }
-
-    if (selectedPptByCourse.size > 0) {
+    try {
       const localDestRoot = needsLocal ? await resolveLocalDestination(curDownloadMode, snap.localDestRoot) : ''
       const workerEnabled = Boolean(snap.privateWorkerConfig?.enabled && snap.privateWorkerConfig.endpointUrl?.trim())
       const pptStorageMode = workerEnabled && snap.privateWorkerConfig?.storageMode === 'server_local'
@@ -480,11 +526,17 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
         : curDownloadMode === 'cloud'
           ? 'cloudpan'
           : undefined
+
+      // 在将 downloading 置为 true 前，先清空旧批次并预先入队全部 PPT / 逐字稿任务 ID，
+      // 防止 useDownloadCompletion 在异步 resolveLocalDestination 期间误判提前收尾
+      const st = useAppStore.getState()
+      st.resetBatchTaskIds()
+      const preEnqueueIds: string[] = []
       for (const [cid, { course, lectures }] of selectedPptByCourse) {
         const courseName = [course.name, course.teacher || '未署名'].filter(Boolean).join('-')
         const pptTaskId = auditedPptPdfBatchTaskId(cid)
-        snap.addBatchTaskIds([pptTaskId])
-        snap.applyProgress({
+        preEnqueueIds.push(pptTaskId)
+        st.applyProgress({
           taskId: pptTaskId,
           state: 'pending',
           received: 0,
@@ -495,114 +547,187 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
           transferKind: pptStorageMode === 'server_local' ? 'worker-relay' : curDownloadMode === 'cloud' ? 'cloud-stream' : 'course-download',
           message: `正在获取PPT课件 (${lectures.length} 讲)…`
         })
-        try {
-          if (needsCloud && !snap.cloudUserToken && pptStorageMode !== 'server_local') {
-            throw new Error('请先连接交大云盘')
-          }
-          const r = await window.api.ppt.downloadBatch({
-            source: 'vsjtu',
-            taskId: pptTaskId,
-            lectures: lectures.map(l => ({
-              ivsVideoId: String(l.refId),
-              refId: l.refId,
-              lectureName: `${l.lectureLabel}${l.lectureDate ? ` ${l.lectureDate.slice(0, 10)}` : ''}`
-            })),
-            courseName,
-            destRoot: localDestRoot,
-            cloudUserToken: needsCloud ? snap.cloudUserToken ?? undefined : undefined,
-            conflictStrategy: snap.fileConflictStrategy,
-            term: course.term,
-            saveImages: snap.pptSaveImages,
-            cloudDestRoot: snap.cloudDestRoot,
-            privateWorker: snap.privateWorkerConfig,
-            namingTemplate: snap.namingTemplate
-          })
-          const successCount = r.results?.filter(x => x.ok && !x.skipped).length ?? 0
-          const skippedCount = r.results?.filter(x => x.skipped).length ?? 0
-          const failCount = (r.results?.length ?? 0) - successCount - skippedCount
-          const parts: string[] = []
-          if (successCount > 0) parts.push(`${successCount}成功`)
-          if (skippedCount > 0) parts.push(`${skippedCount}跳过`)
-          if (failCount > 0) parts.push(`${failCount}失败`)
-          snap.applyProgress({
-            taskId: pptTaskId,
-            state: !r.ok || failCount > 0 ? 'error' : 'done',
-            received: successCount,
-            total: lectures.length,
-            fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
-            courseName,
-            filePath: (needsLocal || pptStorageMode === 'server_local') ? r.results?.find(x => x.path)?.path : undefined,
-            cloudPath: r.results?.find(x => x.cloudPath)?.cloudPath,
-            storageMode: pptStorageMode,
-            message: !r.ok ? (r.error || 'PPT获取失败') : `PPT: ${parts.join('，') || '无操作'}`
-          })
-        } catch (err) {
-          snap.applyProgress({
-            taskId: pptTaskId,
-            state: 'error',
+      }
+      const willExportTranscripts = needsLocal
+        && (st.canvasExportSrt || st.canvasExportMarkdown)
+        && Boolean(window.api?.canvas?.downloadTranscriptBatch)
+        && specs.length > 0
+        && chosen.length > 0
+      if (willExportTranscripts) {
+        const transcriptCids = new Set(chosen.map(t => t.courseId))
+        for (const cid of transcriptCids) {
+          const tId = auditedTranscriptBatchTaskId(cid)
+          preEnqueueIds.push(tId)
+          st.applyProgress({
+            taskId: tId,
+            state: 'pending',
             received: 0,
-            total: lectures.length,
-            fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
-            courseName,
-            storageMode: pptStorageMode,
-            message: err instanceof Error ? err.message : 'PPT获取失败'
+            total: chosen.filter(t => t.courseId === cid).length,
+            unit: 'count',
+            message: '排队等待导出 AI 字幕与逐字稿…'
           })
         }
       }
-    }
-
-    if (!videoBatchStarted) {
-      setDownloading(false)
-    }
-
-    // 若用户开启了「下载旁听课程时自动附带 AI 总结 (.md)」，同步对本次已选讲次去重生成 AI 总结
-    if (useAppStore.getState().autoAiSummaryForAudited) {
-      const seenRef = new Set<number>()
-      const autoTargets: BatchAiSummaryTarget[] = []
-      for (const t of chosen) {
-        if (seenRef.has(t.refId)) continue
-        seenRef.add(t.refId)
-        autoTargets.push({
-          title: `${t.courseName} - ${t.lectureLabel}`,
-          preview: {
-            platform: 'audited',
-            previewKind: 'ppt',
-            courseName: t.courseName,
-            term: t.term,
-            categoryName: 'AI课堂总结',
-            taskId: t.taskId,
-            auditedResourceId: t.courseId,
-            auditedRefId: t.refId,
-            auditedVideoId: t.videoId,
-            summaryDedupeKey: `audited_auto_${t.refId}`,
-            candidateFileNames: [t.fileName]
-          }
-        })
+      if (preEnqueueIds.length > 0) {
+        st.addBatchTaskIds(preEnqueueIds)
       }
-      for (const { course, lectures } of selectedPptByCourse.values()) {
-        for (const l of lectures) {
-          if (seenRef.has(l.refId)) continue
-          seenRef.add(l.refId)
+
+      setDownloading(true, 'audited')
+
+      if (specs.length > 0) {
+        // [Phase 1] 提交编排收口到领域层 submitDownloadBatch：占位 pending、
+        // batchTaskIds、both 镜像、IPC 启动与失败回滚统一处理。
+        const result = await submitDownloadBatch(specs, {
+          isBothMode: curDownloadMode === 'both',
+          existingCloudLinkedIds: useAppStore.getState().cloudLinkedIds
+        })
+        videoBatchStarted = result.ok
+        if (videoBatchStarted && chosen.length > 0) {
+          void exportAuditedTranscripts(chosen, { preResolvedDestRoot: localDestRoot, cancelRef: cancelRequestedRef })
+        } else if (willExportTranscripts) {
+          for (const cid of new Set(chosen.map(t => t.courseId))) {
+            useAppStore.getState().applyProgress({
+              taskId: auditedTranscriptBatchTaskId(cid),
+              state: 'cancelled',
+              received: 0,
+              total: 0,
+              message: '视频任务未启动'
+            })
+          }
+        }
+      }
+
+      if (selectedPptByCourse.size > 0) {
+        for (const [cid, { course, lectures }] of selectedPptByCourse) {
+          const courseName = [course.name, course.teacher || '未署名'].filter(Boolean).join('-')
+          const pptTaskId = auditedPptPdfBatchTaskId(cid)
+          if (cancelRequestedRef.current) {
+            useAppStore.getState().applyProgress({
+              taskId: pptTaskId,
+              state: 'cancelled',
+              received: 0,
+              total: lectures.length,
+              fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
+              courseName,
+              storageMode: pptStorageMode,
+              message: '已取消'
+            })
+            continue
+          }
+          try {
+            if (needsCloud && !useAppStore.getState().cloudUserToken && pptStorageMode !== 'server_local') {
+              throw new Error('请先连接交大云盘')
+            }
+            const r = await window.api.ppt.downloadBatch({
+              source: 'vsjtu',
+              taskId: pptTaskId,
+              lectures: lectures.map(l => ({
+                ivsVideoId: String(l.refId),
+                refId: l.refId,
+                lectureName: `${l.lectureLabel}${l.lectureDate ? ` ${formatDate(l.lectureDate, { includeTime: false, fallback: '' })}` : ''}`
+              })),
+              courseName,
+              destRoot: localDestRoot,
+              cloudUserToken: needsCloud ? useAppStore.getState().cloudUserToken ?? undefined : undefined,
+              conflictStrategy: snap.fileConflictStrategy,
+              term: course.term,
+              saveImages: snap.pptSaveImages,
+              cloudDestRoot: snap.cloudDestRoot,
+              privateWorker: snap.privateWorkerConfig,
+              namingTemplate: snap.namingTemplate
+            })
+            const successCount = r.results?.filter(x => x.ok && !x.skipped).length ?? 0
+            const skippedCount = r.results?.filter(x => x.skipped).length ?? 0
+            const failCount = (r.results?.length ?? 0) - successCount - skippedCount
+            const parts: string[] = []
+            if (successCount > 0) parts.push(`${successCount}成功`)
+            if (skippedCount > 0) parts.push(`${skippedCount}跳过`)
+            if (failCount > 0) parts.push(`${failCount}失败`)
+            useAppStore.getState().applyProgress({
+              taskId: pptTaskId,
+              state: !r.ok || failCount > 0 ? 'error' : 'done',
+              received: successCount,
+              total: lectures.length,
+              fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
+              courseName,
+              filePath: (needsLocal || pptStorageMode === 'server_local') ? r.results?.find(x => x.path)?.path : undefined,
+              cloudPath: r.results?.find(x => x.cloudPath)?.cloudPath,
+              storageMode: pptStorageMode,
+              message: !r.ok ? (r.error || 'PPT获取失败') : `PPT: ${parts.join('，') || '无操作'}`
+            })
+          } catch (err) {
+            useAppStore.getState().applyProgress({
+              taskId: pptTaskId,
+              state: 'error',
+              received: 0,
+              total: lectures.length,
+              fileName: `${course.name} · 课堂讲义 (PPT/PDF)`,
+              courseName,
+              storageMode: pptStorageMode,
+              message: err instanceof Error ? err.message : 'PPT获取失败'
+            })
+          }
+        }
+      }
+
+      // 若用户开启了「下载旁听课程时自动附带 AI 总结 (.md)」，同步对本次已选讲次去重生成 AI 总结
+      if (useAppStore.getState().autoAiSummaryForAudited && !cancelRequestedRef.current) {
+        const seenRef = new Set<number>()
+        const autoTargets: BatchAiSummaryTarget[] = []
+        for (const t of chosen) {
+          if (seenRef.has(t.refId)) continue
+          seenRef.add(t.refId)
           autoTargets.push({
-            title: `${course.name} - ${l.lectureLabel}`,
+            title: `${t.courseName} - ${t.lectureLabel}`,
             preview: {
               platform: 'audited',
               previewKind: 'ppt',
-              courseName: course.name,
-              term: course.term,
+              courseName: t.courseName,
+              term: t.term,
               categoryName: 'AI课堂总结',
-              taskId: l.taskId,
-              auditedResourceId: course.id,
-              auditedRefId: l.refId,
-              auditedVideoId: l.videoId,
-              summaryDedupeKey: `audited_auto_${l.refId}`,
-              candidateFileNames: [l.fileName]
+              taskId: t.taskId,
+              auditedResourceId: t.courseId,
+              auditedRefId: t.refId,
+              auditedVideoId: t.videoId,
+              summaryDedupeKey: `audited_auto_${t.refId}`,
+              candidateFileNames: [t.fileName]
             }
           })
         }
+        for (const { course, lectures } of selectedPptByCourse.values()) {
+          for (const l of lectures) {
+            if (seenRef.has(l.refId)) continue
+            seenRef.add(l.refId)
+            autoTargets.push({
+              title: `${course.name} - ${l.lectureLabel}`,
+              preview: {
+                platform: 'audited',
+                previewKind: 'ppt',
+                courseName: course.name,
+                term: course.term,
+                categoryName: 'AI课堂总结',
+                taskId: l.taskId,
+                auditedResourceId: course.id,
+                auditedRefId: l.refId,
+                auditedVideoId: l.videoId,
+                summaryDedupeKey: `audited_auto_${l.refId}`,
+                candidateFileNames: [l.fileName]
+              }
+            })
+          }
+        }
+        if (autoTargets.length > 0) {
+          if (videoBatchStarted) {
+            void runBatchAiSummaries(autoTargets)
+          } else {
+            await runBatchAiSummaries(autoTargets)
+          }
+        }
       }
-      if (autoTargets.length > 0) {
-        void runBatchAiSummaries(autoTargets)
+    } finally {
+      downloadStartLockRef.current = false
+      if (!videoBatchStarted) {
+        setDownloading(false)
       }
     }
   }
@@ -621,7 +746,7 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
         : snap.downloadMode === 'cloud'
           ? 'cloudpan'
           : undefined
-      const lectureName = `${task.lectureLabel}${task.lectureDate ? ` ${task.lectureDate.slice(0, 10)}` : ''}`
+      const lectureName = `${task.lectureLabel}${task.lectureDate ? ` ${formatDate(task.lectureDate, { includeTime: false, fallback: '' })}` : ''}`
       if (!useAppStore.getState().downloading) snap.resetBatchTaskIds()
     snap.addBatchTaskIds([taskId])
       snap.applyProgress({
@@ -730,6 +855,7 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
     window.api.download.pauseAll().catch(() => undefined)
   }, [])
   const onCancelAll = useCallback(() => {
+    cancelRequestedRef.current = true
     window.api.download.cancelAll().catch(() => undefined)
     // 幽灵兜底：cancelAll 后立即把本轮提交的非终态任务标 cancelled，兜底主进程漏发终态，
     // 让 useDownloadCompletion 的 activeCount 归零、downloading 解除。
@@ -740,8 +866,6 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
   }, [])
 
   // 批量下载进度环由 NetdiskCourseExplorer / FloatingCommandIsland 基于 batchTaskIds 统一展示
-
-  const progressMap = useAppStore(s => (isActiveView ? s.progress : EMPTY_PROGRESS))
 
   const netdiskCourses = useMemo<NetdiskCourseItem[]>(() => {
     return filteredCourses.map(c => {
@@ -888,7 +1012,8 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
             onToggleMany(teacherTasks.map(t => t.taskId), teacherSelCount === 0)
           },
           items: teacherItems,
-          emptyMessage: isAudioOnly ? '暂无教师音频录像' : '暂无教师视角录像'
+          emptyMessage: isAudioOnly ? '暂无教师音频录像' : '暂无教师视角录像',
+          renderExtra: <AuditedBatchProgressRow tid={auditedTranscriptBatchTaskId(c.id)} />
         })
       }
       if (showPptFolders) {
@@ -915,24 +1040,10 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
               onToggleMany(pptPdfIds, pptPdfSelCount === 0)
             },
             items: pptPdfItems,
-            emptyMessage: '暂无可用讲次的 PPT 课件'
+            emptyMessage: '暂无可用讲次的 PPT 课件',
+            renderExtra: <AuditedBatchProgressRow tid={auditedPptPdfBatchTaskId(c.id)} />
           }
         )
-      }
-
-      // 统计进度（[Phase 1] 收口到领域层 computeBatchStats，消除与 Canvas/Cnmooc 的三份手抄）
-      let stats: ReturnType<typeof computeBatchStats> | undefined
-      if (tasks.length > 0) {
-        stats = computeBatchStats(
-          tasks.map(t => t.taskId),
-          progressMap,
-          isBothMode ? cloudLinkedIds : {},
-          isBothMode
-        )
-        // 未进入下载队列的任务不计入任何进度（与原实现语义一致：无进度条目的任务静默）
-        const started = tasks.some(t => progressMap[t.taskId] !== undefined
-          || (isBothMode && cloudLinkedIds[t.taskId] && progressMap[cloudLinkedIds[t.taskId]] !== undefined))
-        if (!started) stats = undefined
       }
 
       return {
@@ -946,15 +1057,12 @@ export function AuditedCourses(props?: { isActive?: boolean }) {
         categories,
         onToggle: () => {
           onToggleMany(selectableIds, triState === 'none')
-        },
-        summary: stats && (stats.done > 0 || stats.active > 0 || stats.failed > 0)
-          ? { done: stats.done, downloading: stats.active, errors: stats.failed, inflight: stats.inflight, total: stats.total }
-          : undefined
+        }
       }
     })
   }, [
-    filteredCourses, tasksByCourse, selected, progressMap, isBothMode,
-    cloudLinkedIds, onToggleMany, onToggle, onPauseTask, onCancelTask, onResumeTask,
+    filteredCourses, tasksByCourse, selected,
+    onToggleMany, onToggle, onPauseTask, onCancelTask, onResumeTask,
     videoQualityOption, videoPerspectivePreference, handleSingleDownloadTask, handleSingleAuditedPpt
   ])
 

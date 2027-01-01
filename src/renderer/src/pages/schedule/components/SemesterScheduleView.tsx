@@ -54,7 +54,7 @@ const EMPTY_SET = new Set<string>()
 const EMPTY_CLUSTERS = new Map<number, DayEventCluster[]>()
 const NOOP = (): void => {}
 
-/** 学期视图：聚焦全学期固定节次作息网格（周一至周日 6 大时段）与历年教务官方课程目录 */
+/** 学期课表视图：聚焦全学期固定节次作息网格（周一至周日 6 大时段）与历年教务官方课程目录 */
 export function SemesterScheduleView({
   isCurrentMode,
   semesterTitle,
@@ -72,14 +72,18 @@ export function SemesterScheduleView({
 }: SemesterScheduleViewProps) {
   return (
     <div className="space-y-4">
-      {!isCurrentMode && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bd pb-2.5 text-xs text-text-2">
-          <span>
-            {semesterTitle || '历年教务学期'} · {jiaowuOverview?.uniqueCourses.length || 0} 门课程 ·{' '}
-            {jiaowuOverview?.totalCredits || 0} 学分 · {jiaowuOverview?.uniqueTeachers.length || 0} 位教师
-          </span>
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-bd pb-3">
+        <div className="text-xs text-text-2 font-medium">
+          {isCurrentMode ? (
+            <span>{semesterTitle || '当前学期课表'}</span>
+          ) : (
+            <span>
+              {semesterTitle || '历年教务学期'} · {jiaowuOverview?.uniqueCourses.length || 0} 门课程 ·{' '}
+              {jiaowuOverview?.totalCredits || 0} 学分 · {jiaowuOverview?.uniqueTeachers.length || 0} 位教师
+            </span>
+          )}
         </div>
-      )}
+      </div>
 
       {/* 全学期作息网格（无外围圆角框壳，仅保留简洁网格线） */}
       <div className="overflow-x-auto">
@@ -223,7 +227,7 @@ export function SemesterScheduleView({
                       !searchQuery.trim() ||
                       matchesMultiTermQuery(buildScheduleEventSearchText(item), searchQuery)
                     const isLab = item.isLabOrLongSession || cluster.span >= 3
-                    const isIdeological = cluster.span === 2 || item.startTime.includes('6-8')
+                    const isIdeological = cluster.span === 2 || (!item.startTime.includes(':') && item.startTime.includes('6-8'))
 
                     return (
                       <div

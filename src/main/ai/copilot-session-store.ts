@@ -11,6 +11,10 @@ import type {
 
 const MAX_SESSIONS = 50
 const MAX_MESSAGES_PER_SESSION = 60
+const MAX_MESSAGE_CONTENT_CHARS = 100_000
+const MAX_THINKING_CHARS = 40_000
+const MAX_TOOL_TRACES_PER_MESSAGE = 50
+const MAX_TOOL_PREVIEW_CHARS = 1_000
 
 interface PersistedCopilotFile {
   version: 1
@@ -41,6 +45,7 @@ function sanitizeApproval(raw: unknown): AiPendingApproval | null {
     title: o.title,
     summary: typeof o.summary === 'string' ? o.summary : '',
     details: Array.isArray(o.details) ? o.details.filter((d): d is string => typeof d === 'string').slice(0, 12) : [],
+    ...(o.danger === true ? { danger: true } : {}),
     ...(typeof o.editableDir === 'string' && o.editableDir ? { editableDir: o.editableDir } : {}),
     ...(Array.isArray(o.queuedTaskIds)
       ? { queuedTaskIds: o.queuedTaskIds.filter((id): id is string => typeof id === 'string').slice(0, 30) }
@@ -75,20 +80,26 @@ function sanitizeMessage(raw: unknown): AiCopilotMessage | null {
   const msg: AiCopilotMessage = {
     id: r.id,
     role: r.role,
-    content: r.content,
+    content: r.content.slice(0, MAX_MESSAGE_CONTENT_CHARS),
     createdAt: typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : Date.now()
   }
-  if (typeof r.thinking === 'string' && r.thinking) msg.thinking = r.thinking
+  if (typeof r.thinking === 'string' && r.thinking) msg.thinking = r.thinking.slice(0, MAX_THINKING_CHARS)
   if (typeof r.thinkingSec === 'number' && Number.isFinite(r.thinkingSec)) msg.thinkingSec = r.thinkingSec
+  if (typeof r.elapsedSec === 'number' && Number.isFinite(r.elapsedSec)) msg.elapsedSec = r.elapsedSec
   if (typeof r.model === 'string' && r.model) msg.model = r.model
   if (Array.isArray(r.toolTraces)) {
     const traces = r.toolTraces
+      .slice(-MAX_TOOL_TRACES_PER_MESSAGE)
       .filter((t): t is NonNullable<AiCopilotMessage['toolTraces']>[number] => {
         if (!t || typeof t !== 'object') return false
         const o = t as Record<string, unknown>
         return typeof o.id === 'string' && typeof o.name === 'string' && typeof o.label === 'string'
       })
-      .map(t => ({ ...t, status: t.status === 'error' ? ('error' as const) : ('done' as const) }))
+      .map(t => ({
+        ...t,
+        status: t.status === 'error' ? ('error' as const) : ('done' as const),
+        ...(typeof t.outputPreview === 'string' ? { outputPreview: t.outputPreview.slice(0, MAX_TOOL_PREVIEW_CHARS) } : {})
+      }))
     if (traces.length > 0) msg.toolTraces = traces
   }
   if (r.usage && typeof r.usage === 'object') {
@@ -193,7 +204,7 @@ export class CopilotSessionStore {
       await fs.mkdir(path.dirname(this.filePath), { recursive: true })
       const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`
       try {
-        await fs.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf-8')
+        await fs.writeFile(tmp, JSON.stringify(payload), 'utf-8')
         await fs.rename(tmp, this.filePath)
       } catch (err) {
         await fs.unlink(tmp).catch(() => undefined)

@@ -51,9 +51,10 @@ export function FileList({
   const [page, setPage] = useState(1)
   const count = Math.max(1, Math.ceil(items.length / 100))
   const current = Math.min(page, count)
+  const pathKey = JSON.stringify(path)
   useEffect(() => {
     setPage(1)
-  }, [items])
+  }, [pathKey])
   const open = (id: string) => {
     const item = items.find(item => item.name === id)
     if (item && !disabled) onOpen({ item, parent: path })
@@ -61,7 +62,7 @@ export function FileList({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <SelectionSurface
-        key={JSON.stringify(path)}
+        key={pathKey}
         label={`文件列表：${path.at(-1) || '个人根目录'}`}
         items={items.map(item => ({ id: item.name, selected: selected.has(item.name), directory: item.type === 'dir', disabled }))}
         onSelectionChange={next => onSelectionChange(path, items, next)}
@@ -263,7 +264,8 @@ export function ColumnView({
     return () => cancelAnimationFrame(frame)
   }, [inspected])
   const columns = Array.from({ length: path.length + 1 }, (_, index) => path.slice(0, index))
-  const selectionAt = (parent: string[]) => (JSON.stringify(parent) === JSON.stringify(selectionPath) ? selected : new Set<string>())
+  const selectionPathKey = JSON.stringify(selectionPath)
+  const selectionAt = (parent: string[]) => (JSON.stringify(parent) === selectionPathKey ? selected : new Set<string>())
   return (
     <div ref={container} className="drive-columns">
       {columns.map(parent => (

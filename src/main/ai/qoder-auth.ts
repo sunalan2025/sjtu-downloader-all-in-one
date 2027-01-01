@@ -535,9 +535,9 @@ async function createPatViaAuthenticatedApi(win: BrowserWindow): Promise<CreateP
           };
           if (csrf) headers['X-CSRF-TOKEN'] = csrf;
 
-          // 1. 只读查询现有令牌；严格先新建新令牌并校验成功后再清理旧令牌，防止新建失败造成旧凭证丢失
-          let sameNameId = '';
-          const listResp = await fetch('/api/v1/me/personal-access-tokens?page=1&page_size=20', {
+          // 1. 只读查询现有令牌；匹配本设备基础名及历史轮换后缀（如 -2），严格先新建校验成功后再清理旧令牌
+          const oldTokenIds = [];
+          const listResp = await fetch('/api/v1/me/personal-access-tokens?page=1&page_size=50', {
             method: 'GET',
             credentials: 'include',
             headers: { 'x-requested-with': 'XMLHttpRequest' }
@@ -546,11 +546,15 @@ async function createPatViaAuthenticatedApi(win: BrowserWindow): Promise<CreateP
             const listData = await listResp.json().catch(() => null);
             const items = Array.isArray(listData?.personal_tokens) ? listData.personal_tokens : [];
             const targetLower = ${JSON.stringify(deviceTokenName.toLowerCase())};
-            const matched = items.find(
-              i => typeof i?.name === 'string' && i.name.trim().toLowerCase() === targetLower && i?.token_id
-            );
-            if (matched) sameNameId = String(matched.token_id);
+            for (const i of items) {
+              const nm = typeof i?.name === 'string' ? i.name.trim().toLowerCase() : '';
+              if (i?.token_id && (nm === targetLower || nm.startsWith(targetLower + '-'))) {
+                oldTokenIds.push({ id: String(i.token_id), name: nm });
+              }
+            }
           }
+
+          const hasExactBase = oldTokenIds.some(t => t.name === ${JSON.stringify(deviceTokenName.toLowerCase())});
 
           const postCreate = async (name) => {
             const resp = await fetch('/api/v1/me/personal-access-tokens', {
@@ -566,31 +570,37 @@ async function createPatViaAuthenticatedApi(win: BrowserWindow): Promise<CreateP
             return { status: resp.status, data };
           };
 
-          const deleteOldTokenIfPresent = async () => {
-            if (!sameNameId) return;
-            await fetch('/api/v1/me/personal-access-tokens/' + encodeURIComponent(sameNameId), {
-              method: 'DELETE',
-              credentials: 'include',
-              headers
-            }).catch(() => undefined);
+          const deleteOldTokensIfPresent = async (newTokenId) => {
+            for (const old of oldTokenIds) {
+              if (newTokenId && old.id === String(newTokenId)) continue;
+              await fetch('/api/v1/me/personal-access-tokens/' + encodeURIComponent(old.id), {
+                method: 'DELETE',
+                credentials: 'include',
+                headers
+              }).catch(() => undefined);
+            }
           };
 
-          let res = sameNameId
-            ? await postCreate(${JSON.stringify(`${deviceTokenName}-2`)})
-            : await postCreate(${JSON.stringify(deviceTokenName)});
+          const altTaken = oldTokenIds.some(t => t.name === ${JSON.stringify(`${deviceTokenName}-2`.toLowerCase())});
+          const preferredName = !hasExactBase
+            ? ${JSON.stringify(deviceTokenName)}
+            : !altTaken
+              ? ${JSON.stringify(`${deviceTokenName}-2`)}
+              : ${JSON.stringify(deviceTokenName)} + '-' + Date.now().toString(36).slice(-4);
+          let res = await postCreate(preferredName);
           if ((res.status === 201 || res.status === 200) && res.data && typeof res.data.token === 'string') {
-            await deleteOldTokenIfPresent();
+            await deleteOldTokensIfPresent(res.data.token_id);
             return { ok: true, token: res.data.token };
           }
 
-          // 若同名与 -2 均已被占用，温和退让一次一次性后缀（仍先创建成功后删旧）
+          // 若同名均已被占用，温和退让一次一次性后缀（仍先创建成功后删旧）
           const code = String(res.data?.code || res.data?.error || '');
           if (code.includes('TokenNameAlreadyExists')) {
             await wait(800);
             const fallbackName = ${JSON.stringify(deviceTokenName)} + '-' + Date.now().toString(36).slice(-4);
             res = await postCreate(fallbackName);
             if ((res.status === 201 || res.status === 200) && res.data && typeof res.data.token === 'string') {
-              await deleteOldTokenIfPresent();
+              await deleteOldTokensIfPresent(res.data.token_id);
               return { ok: true, token: res.data.token };
             }
           }

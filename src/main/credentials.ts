@@ -424,8 +424,6 @@ export async function getWorkerAuthToken(): Promise<string> {
   )
 }
 
-const AI_KEY_ORIGIN_MISMATCH_PREFIX = '__SJTU_ORIGIN_BIND__'
-
 export interface StoredAiKeyEnvelope {
   v: 1
   apiKey: string
@@ -480,7 +478,7 @@ export async function saveAiApiKey(apiKey: string, endpointUrl?: string): Promis
   await saveEncryptedTokenFile(
     getAiKeyFilePath(),
     v => { memoryAiKeyCache = v },
-    `${AI_KEY_ORIGIN_MISMATCH_PREFIX ? '' : ''}${JSON.stringify(envelope)}`
+    JSON.stringify(envelope)
   )
 }
 

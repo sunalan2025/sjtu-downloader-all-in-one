@@ -483,6 +483,104 @@ export interface CanvasCourse {
   url: string
 }
 
+export interface CanvasAnnouncementItem {
+  id: number
+  courseId: number
+  courseName?: string
+  title: string
+  messageText: string
+  postedAt: string
+  authorName?: string
+  htmlUrl?: string
+  attachments?: Array<{ id: number; displayName: string; url: string; size?: number }>
+}
+
+export interface CanvasGradeItem {
+  assignmentId: number
+  name: string
+  dueAt?: string
+  pointsPossible?: number
+  score?: number | null
+  grade?: string | null
+  submittedAt?: string
+  workflowState?: string
+  late?: boolean
+  missing?: boolean
+  comments?: Array<{ authorName?: string; comment: string; createdAt?: string }>
+  htmlUrl?: string
+}
+
+export interface CanvasCourseGradeSummary {
+  courseId: number
+  courseName: string
+  term?: string
+  currentScore?: number | null
+  finalScore?: number | null
+  currentGrade?: string | null
+  finalGrade?: string | null
+  items?: CanvasGradeItem[]
+}
+
+export interface CanvasDiscussionItem {
+  id: number
+  courseId: number
+  title: string
+  messageText: string
+  authorName?: string
+  postedAt?: string
+  lastReplyAt?: string
+  replyCount: number
+  pinned?: boolean
+  locked?: boolean
+  htmlUrl?: string
+}
+
+export interface CanvasQuizItem {
+  id: number
+  courseId: number
+  title: string
+  descriptionText?: string
+  questionCount?: number
+  pointsPossible?: number
+  dueAt?: string
+  unlockAt?: string
+  lockAt?: string
+  timeLimit?: number | null
+  htmlUrl?: string
+}
+
+export interface CanvasPageItem {
+  pageId?: number
+  url: string
+  title: string
+  updatedAt?: string
+  published?: boolean
+  frontPage?: boolean
+  bodyText?: string
+  htmlUrl?: string
+}
+
+export interface CanvasInboxMessage {
+  id: number
+  authorId?: number
+  authorName?: string
+  createdAt?: string
+  body: string
+}
+
+export interface CanvasInboxConversation {
+  id: number
+  subject: string
+  lastMessage: string
+  lastMessageAt?: string
+  workflowState: 'unread' | 'read' | 'archived'
+  messageCount: number
+  contextName?: string
+  participants: string[]
+  starred?: boolean
+  messages?: CanvasInboxMessage[]
+}
+
 /** Canvas 文件 */
 export interface CanvasFileItem {
   updatedAt?: string
@@ -888,6 +986,9 @@ export interface PersonalPlannerSnapshot {
   journals: Record<string, DailyJournalEntry>
   updatedAt: number
   lastCloudSyncAt?: number
+  /** 删除墓碑（可选，用于云盘增量同步防止已删条目复活） */
+  deletedTodoIds?: Record<string, number>
+  deletedJournalDates?: Record<string, number>
 }
 
 /** 学习手账 / 每日日记导出选项 */
@@ -1000,6 +1101,8 @@ export interface QoderQuotaSnapshot {
   error?: string
 }
 
+export type McpAccessMode = 'readonly' | 'full'
+
 export interface QoderServiceStatus {
   enabled: boolean
   binaryAvailable: boolean
@@ -1011,6 +1114,7 @@ export interface QoderServiceStatus {
   port: number | null
   apiKey: string
   mcpEnabled?: boolean
+  mcpMode?: McpAccessMode
   mcpUrl?: string
   lastError?: string | null
 }
@@ -1436,6 +1540,13 @@ export interface IcsExportOptions {
   targetFilePath?: string
 }
 
+export type SchedulePartialSource =
+  | 'calendar'
+  | 'courses'
+  | 'exams'
+  | 'assignments'
+  | 'activities'
+
 export interface ScheduleFetchResult {
   ok: boolean
   events: ScheduleEvent[]
@@ -1443,7 +1554,68 @@ export interface ScheduleFetchResult {
   currentWeek?: string
   semesterTitle?: string
   partial?: boolean
+  partialSources?: SchedulePartialSource[]
   error?: string
+}
+
+export type CampusActivityChannel = 'academic' | 'dekt' | 'xsjj'
+
+export interface CampusActivityCategory {
+  id: number
+  name: string
+  channel?: CampusActivityChannel
+}
+
+export interface CampusActivityItem {
+  id: number | string
+  title: string
+  channel: CampusActivityChannel
+  categoryName?: string
+  sponsor?: string
+  presenter?: string
+  location?: string
+  startTime?: string
+  endTime?: string
+  signupStartTime?: string
+  signupEndTime?: string
+  quota?: number | null
+  signedUpCount?: number | null
+  remainingQuota?: number | null
+  admissionMode?: string
+  canApply?: boolean
+  statusText?: string
+  htmlUrl: string
+}
+
+export interface CampusActivityDiscoveryResult {
+  ok: boolean
+  channel: CampusActivityChannel
+  categories: CampusActivityCategory[]
+  items: CampusActivityItem[]
+  total?: number
+  page: number
+  partial?: boolean
+  error?: string
+}
+
+export interface ScheduleFetchProgressPayload {
+  requestId: string
+  stage: 'fast' | 'courses' | 'assignments' | 'exams' | 'activities' | 'done'
+  events?: ScheduleEvent[]
+  weeks?: ScheduleWeek[]
+  currentWeek?: string
+  semesterTitle?: string
+  partial?: boolean
+  partialSources?: SchedulePartialSource[]
+}
+
+/** 持久化在本地的当前学期轻量课表快照（支持进入日程页秒开，后台无感增量刷新） */
+export interface ScheduleSnapshot {
+  events: ScheduleEvent[]
+  weeks: ScheduleWeek[]
+  currentWeek?: string
+  semesterTitle?: string
+  savedAt: number
 }
 
 /** 交大教学信息服务网 (i.sjtu.edu.cn) 返回的官方排课条目 */

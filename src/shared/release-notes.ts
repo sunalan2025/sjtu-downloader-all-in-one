@@ -23,6 +23,42 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_CHANGELOG: ReleaseNoteEntry[] = [
   {
+    version: '2.5.9',
+    headline: '校园台历月/年日历、校园活动发现、Canvas 学业扩展与存储自动瘦身',
+    summary:
+      '日历视图升级为交大四季台历画卷并支持单次滚轮平滑翻月，新增校园活动发现与 Canvas 公告、成绩、讨论区及站内信，同时支持切换全功能本机 MCP、导出完整课堂逐字稿，并在启动与升级时自动清理旧安装包与超限缓存。',
+    features: [
+      {
+        title: '校园台历画卷日历与待办重构',
+        whereToUse: '日程 → 日历与待办',
+        description:
+          '月日历与年日历铺入 12 个月交大校园手绘底图，支持单次滚轮平滑翻月、手写月令与「本月画卷」赏析；右栏近期事项与当日日程完成去重与倒计时分级，顶部与当日列表就近提供新建日程入口。',
+        target: { tab: 'schedule', scheduleViewMode: 'todo' }
+      },
+      {
+        title: '校园活动发现与 Canvas 学业扩展',
+        whereToUse: '日程 → 校园活动 / Canvas 课程页与站内信',
+        description:
+          '日程新增校园活动与讲座浏览，支持按「交大之声」「第二课堂」「学思进阶」筛选并加入个人待办；Canvas 新增课程公告、成绩与教师评语、讨论区、在线测验、课程页面与站内信查看。',
+        target: { tab: 'canvas' }
+      },
+      {
+        title: '全功能本机 MCP、完整逐字稿导出与 AI 响应提速',
+        whereToUse: '设置 → AI 服务 / 讲次预览与 AI 助手',
+        description:
+          '可在设置中将本机 MCP 从仅查询切换为全功能模式（始终保留凭证与粉碎删除防线），支持无截断导出完整课堂逐字稿，并将 PDF 提取迁入独立工作线程以加快多工具协同响应。',
+        target: { tab: 'settings', settingsNav: 'ai' }
+      },
+      {
+        title: '全站稳定性修复与存储缓存自动瘦身',
+        whereToUse: '设置 → 存储与更新 / 旁听 / 日程',
+        description:
+          '修复旁听课程列表刷新停滞、周视图跨节连排与往期学期课表同步异常；升级或启动时自动清理残留安装包、过期临时目录与超限浏览器缓存，并限制后台缓存体积防止空间与内存膨胀。',
+        target: { tab: 'settings', settingsNav: 'storage' }
+      }
+    ]
+  },
+  {
     version: '2.5.8',
     headline: '独立学习日记板块、日程极简去框与 AI 助手全模块协同',
     summary: '将每日日记设为日程中的独立标签页并简化整体边框，修复年日历跨学期同步卡顿与月历行高空白问题，同时开放更多应用内 AI 助手操作与问题反馈预填功能。',

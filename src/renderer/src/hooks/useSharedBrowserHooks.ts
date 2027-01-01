@@ -18,6 +18,10 @@ import {
 
 let lastScheduleRefreshAt = 0
 
+export function resetScheduleRefreshThrottle(): void {
+  lastScheduleRefreshAt = 0
+}
+
 // ─── useDownloadProgressSubscription ───────────────────────────
 
 /**
@@ -210,6 +214,7 @@ export function useTodoDeadlineNotifier(enabled: boolean): void {
 
     const checkAndNotify = async (): Promise<void> => {
       const state = useAppStore.getState()
+      if (!state.ddlReminderEnabled) return
       const now = Date.now()
       const shouldRefresh = state.scheduleEventsCache.length === 0 || (now - lastScheduleRefreshAt > 10 * 60 * 1000)
       if (shouldRefresh && window.api?.schedule?.fetchEvents) {

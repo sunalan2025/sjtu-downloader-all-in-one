@@ -631,7 +631,23 @@ export function downloadUpdate(asset: UpdateAsset): { ok: boolean; error?: strin
             hasher.update(buf)
             pushProgress(realTotal)
             if (!fileStream.write(buf)) {
-              await new Promise<void>(resolve => fileStream.once('drain', resolve))
+              await new Promise<void>((resolve, reject) => {
+                const cleanup = (): void => {
+                  fileStream.removeListener('drain', onDrain)
+                  fileStream.removeListener('close', onDone)
+                  fileStream.removeListener('error', onErr)
+                  controller.signal.removeEventListener('abort', onAbort)
+                }
+                const onDrain = (): void => { cleanup(); resolve() }
+                const onDone = (): void => { cleanup(); resolve() }
+                const onErr = (e: Error): void => { cleanup(); reject(e) }
+                const onAbort = (): void => { cleanup(); reject(new Error('下载已取消')) }
+                if (controller.signal.aborted) return onAbort()
+                fileStream.once('drain', onDrain)
+                fileStream.once('close', onDone)
+                fileStream.once('error', onErr)
+                controller.signal.addEventListener('abort', onAbort, { once: true })
+              })
             }
           }
         }

@@ -24,6 +24,7 @@ import {
   isCnmoocSessionValid
 } from './api'
 import { sanitizeFsName } from '../canvas/api'
+import { sanitizePathSegments } from '../../shared/utils'
 import { validateIpcSender, DEFAULT_UNTRUSTED_IPC_ERROR } from '../utils/ipc-guard'
 import { snapshotSjtuSessionCookies } from '../auth'
 
@@ -57,6 +58,7 @@ function emitScanProgress(courseId: string, phase: string, message: string): voi
 
 /** SSO 是否已成功过（避免每次 API 调用都重走 SSO） */
 let _cnmoocLoginDone = false
+let _cnmoocAuthEpoch = 0
 let _lastSessionValidateTime = 0
 const CNMOOC_SESSION_TTL_MS = 5 * 60 * 1000 // 5 分钟会话探活周期
 
@@ -67,6 +69,7 @@ let _cnmoocLoginPromise: Promise<boolean> | null = null
 /** 标记登录态失效（session 过期 / clearSjtuSession / cleanupOnQuit 时调用，强制下次重走 SSO）。
  *  [B5 Fix] 同步清 in-flight Promise，否则下次 ensureCnmoocLogin 被旧 Promise 短路。 */
 export function invalidateCnmoocLogin(): void {
+  _cnmoocAuthEpoch++
   _cnmoocLoginDone = false
   _cnmoocLoginPromise = null
   _lastSessionValidateTime = 0
@@ -77,17 +80,21 @@ export async function ensureCnmoocLogin(): Promise<boolean> {
   const now = Date.now()
   if (_cnmoocLoginDone && (now - _lastSessionValidateTime < CNMOOC_SESSION_TTL_MS)) return true
   if (_cnmoocLoginPromise) return _cnmoocLoginPromise
-  _cnmoocLoginPromise = (async () => {
+  const startEpoch = _cnmoocAuthEpoch
+  const loginTask = (async () => {
     const session = getSession()
     if (await isCnmoocSessionValid(session)) {
+      if (_cnmoocAuthEpoch !== startEpoch) return false
       _cnmoocLoginDone = true
       _lastSessionValidateTime = Date.now()
       return true
     }
+    if (_cnmoocAuthEpoch !== startEpoch) return false
     _cnmoocLoginDone = false
 
     // 预检：若无有效 jAccount 会话，跳过静默 SSO，绝不弹出可见窗口打扰用户
     const jaCookies = await session.cookies.get({ domain: 'jaccount.sjtu.edu.cn' }).catch(() => [])
+    if (_cnmoocAuthEpoch !== startEpoch) return false
     const hasJaSession = jaCookies.some(c => c.name !== 'JATrustCookie')
     if (!hasJaSession) {
       console.log('[cnmooc] 无有效 jAccount 会话，跳过静默 SSO')
@@ -96,6 +103,7 @@ export async function ensureCnmoocLogin(): Promise<boolean> {
 
     console.log('[cnmooc] 触发 jAccount SSO（隐藏窗口）…')
     const firstOutcome = await completeCnmoocSso(session, false)
+    if (_cnmoocAuthEpoch !== startEpoch) return false
     if (firstOutcome === 'ok') {
       _cnmoocLoginDone = true
       _lastSessionValidateTime = Date.now()
@@ -105,12 +113,15 @@ export async function ensureCnmoocLogin(): Promise<boolean> {
     if (firstOutcome === 'timeout') {
       console.log('[cnmooc] 首次静默 SSO 超时，1.5s 后自动重试一次…')
       await new Promise(r => setTimeout(r, 1500))
+      if (_cnmoocAuthEpoch !== startEpoch) return false
       if (await isCnmoocSessionValid(session)) {
+        if (_cnmoocAuthEpoch !== startEpoch) return false
         _cnmoocLoginDone = true
         _lastSessionValidateTime = Date.now()
         return true
       }
       const secondOutcome = await completeCnmoocSso(session, false)
+      if (_cnmoocAuthEpoch !== startEpoch) return false
       if (secondOutcome === 'ok') {
         _cnmoocLoginDone = true
         _lastSessionValidateTime = Date.now()
@@ -121,10 +132,11 @@ export async function ensureCnmoocLogin(): Promise<boolean> {
     console.log('[cnmooc] 静默 SSO 失败，会话可能已失效')
     return false
   })()
+  _cnmoocLoginPromise = loginTask
   try {
-    return await _cnmoocLoginPromise
+    return await loginTask
   } finally {
-    if (!_cnmoocLoginDone) _cnmoocLoginPromise = null
+    if (_cnmoocLoginPromise === loginTask && !_cnmoocLoginDone) _cnmoocLoginPromise = null
   }
 }
 
@@ -225,6 +237,7 @@ export function registerCnmoocHandlers(): void {
       if (loggedIn) {
         try {
           _cnmoocLoginDone = true
+          _lastSessionValidateTime = Date.now()
           courses = await fetchCourses(session)
         } catch {
           /* 课程列表拉取失败不影响登录态判定 */
@@ -302,7 +315,7 @@ export function registerCnmoocHandlers(): void {
         const specs: CanvasDownloadTaskSpec[] = []
         const cleanCourse = sanitizeFsName(courseName)
         for (const item of items) {
-          const chapter = sanitizeFsName(item.chapter)
+          const chapter = sanitizePathSegments(item.chapter).join('/') || '未分章节'
           specs.push({
             taskId: `cnmooc_${courseId}_${item.itemId}`,
             url: '', // 懒解析：下载前由 resolveDirectUrl 的 'cnmooc' 分支填入

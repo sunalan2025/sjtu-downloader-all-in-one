@@ -19,7 +19,7 @@ try{
   await page.goto('http://127.0.0.1:4348')
   await page.waitForFunction(()=>document.querySelector('#recommended-download').href.includes('releases/download'))
   assert.match(await page.locator('#recommended-download').getAttribute('href'),mobile?/\.apk$/:/\.AppImage$/)
-  for(const name of ['课程文件','学期课程','课表日程','交大云盘','深色界面']){
+  for(const name of ['课程文件','学期课程','课表日程','日历与待办','每日日记','AI 助手','交大云盘','深色界面']){
    const tab=page.getByRole('tab',{name,exact:true});await tab.click()
    const panel=page.getByRole('tabpanel');assert.equal(await panel.count(),1)
    await panel.locator('img').evaluate(image=>image.decode())

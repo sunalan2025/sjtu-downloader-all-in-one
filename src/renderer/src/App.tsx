@@ -13,10 +13,18 @@ import { CanvasBrowser } from './pages/CanvasBrowser'
 import {
   useDownloadProgressSubscription,
   useGlobalDownloadCompletion,
-  useTodoDeadlineNotifier
+  useTodoDeadlineNotifier,
+  resetScheduleRefreshThrottle
 } from './hooks/useSharedBrowserHooks'
 import { clearRestoredBatchActive } from './download/progress'
-import { prefetchCanvasCourses, prefetchCnmoocCourses, prefetchCloudConnection } from './services/prefetch'
+import {
+  invalidatePrefetchSession,
+  prefetchCanvasCourses,
+  prefetchCnmoocCourses,
+  prefetchCloudConnection
+} from './services/prefetch'
+import { Toast } from './components/Toast'
+import { useToast } from './hooks/useToast'
 import {
   createBreadcrumbDeduplicator,
   extractSafeClickBreadcrumb,
@@ -52,6 +60,7 @@ export default function App() {
   // 记忆上一次所浏览的课程 Tab，供传输中心与设置页一键返回
   const [previousCourseTab, setPreviousCourseTab] = useState<ActiveTab>('canvas')
   const [copilotOpen, setCopilotOpen] = useState(false)
+  const { toast, showToast, hideToast } = useToast(3500)
 
   useEffect(() => {
     if (activeTab === 'canvas' || activeTab === 'audited' || activeTab === 'cnmooc' || activeTab === 'schedule') {
@@ -85,6 +94,8 @@ export default function App() {
   const handleLogout = useCallback(async () => {
     try {
       await window.api.auth.logout()
+      invalidatePrefetchSession()
+      resetScheduleRefreshThrottle()
       const st = useAppStore.getState()
       clearRestoredBatchActive()
       setAuth({ loggedIn: false })
@@ -94,9 +105,24 @@ export default function App() {
       st.setCloudUserToken(null)
       st.setCloudSpaceInfo(null)
       st.setCloudConnStatus('idle')
+      useAppStore.setState({
+        scheduleEventsCache: [],
+        scheduleSnapshot: null,
+        manualTodos: [],
+        todoCompletedIds: {},
+        journalByDate: {},
+        lastJournalCloudSyncAt: undefined,
+        plannerHydrated: false,
+        selectedScheduleDate: null,
+        notifiedTodoKeys: {},
+        librarySearchEntries: []
+      })
       setStage('welcome')
-    } catch { /* ignore */ }
-  }, [setAuth, setStage, resetScanResults])
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : String(err)
+      showToast(msg, 'error')
+    }
+  }, [setAuth, setStage, resetScanResults, showToast])
 
   useEffect(() => {
     const onError = (ev: ErrorEvent): void => {
@@ -322,6 +348,25 @@ export default function App() {
     }
   }, [])
 
+  // 退出后重新登录（App 未卸载）时，若内存规划数据已清空则重新从主进程加载
+  useEffect(() => {
+    if (stage !== 'browser') return
+    const plannerApi = window.api?.planner
+    if (!plannerApi?.load || useAppStore.getState().plannerHydrated) return
+    let active = true
+    void plannerApi
+      .load()
+      .then(res => {
+        if (active && res?.ok && res.snapshot) {
+          useAppStore.getState().applyPlannerSnapshot(res.snapshot)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [stage])
+
   const prefetchedRef = useRef(false)
   useEffect(() => {
     if (stage !== 'browser') {
@@ -422,6 +467,7 @@ export default function App() {
       <WindowConfirmModal />
       <SetupWizardModal />
       <FeedbackModal />
+      <Toast toast={toast} onClose={hideToast} />
     </div>
   )
 }

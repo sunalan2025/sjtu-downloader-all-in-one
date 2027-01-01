@@ -43,11 +43,12 @@ export function isTrustedJAccountOrigin(rawUrl: string): boolean {
 export function isLoginSuccessUrl(url: string): boolean {
   try {
     const u = new URL(url)
+    if (u.protocol !== 'https:' || u.hostname !== 'v.sjtu.edu.cn') return false
     if (u.searchParams.has('code') || u.hash.includes('code=')) return true
     if (u.hash.includes('/home') || u.hash.includes('/index') || u.hash.includes('/dashboard')) return true
     if (u.pathname.includes('/home') || u.pathname.includes('/index') || u.pathname.includes('/dashboard')) return true
     return false
   } catch {
-    return url.includes('code=') || url.includes('/home')
+    return false
   }
 }

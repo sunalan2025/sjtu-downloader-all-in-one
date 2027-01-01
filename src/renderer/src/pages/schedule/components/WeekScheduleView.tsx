@@ -10,7 +10,8 @@ import {
   getEventDisplayTime,
   getAssignmentStatusInfo,
   buildScheduleEventSearchText,
-  matchesMultiTermQuery
+  matchesMultiTermQuery,
+  openExternalSafe
 } from '../schedule-helpers'
 import { LockDeadlineBadge } from './ScheduleBadges'
 
@@ -210,8 +211,8 @@ export function WeekScheduleView({
           )}
         </div>
 
-        <div className="flex items-center gap-3 text-xs font-mono text-text-3">
-          {isCurrentMode && selectedWeekObj && (
+        <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-text-3">
+          {isCurrentMode && selectedWeekObj?.startTime && selectedWeekObj?.endTime && (
             <span>
               {selectedWeekObj.startTime.slice(0, 10)} ~ {selectedWeekObj.endTime.slice(0, 10)}
             </span>
@@ -292,7 +293,7 @@ export function WeekScheduleView({
                           key={item.id}
                           onClick={() => {
                             if (canOpen && item.htmlUrl) {
-                              void window.api.openExternal(item.htmlUrl)
+                              openExternalSafe(item.htmlUrl)
                             }
                           }}
                           className={`group rounded-xl border p-2 text-2xs transition-all shadow-2xs ${dimClass} ${
@@ -603,7 +604,7 @@ export function WeekScheduleView({
                     }
 
                     // 3. 2 个时段跨行大课 (span === 2, 如 6-8 节思政大课 12:55~15:40)
-                    if (cluster.span === 2 || item.startTime.includes('6-8')) {
+                    if (cluster.span === 2 || (!item.startTime.includes(':') && item.startTime.includes('6-8'))) {
                       return (
                         <div
                           key={item.id}

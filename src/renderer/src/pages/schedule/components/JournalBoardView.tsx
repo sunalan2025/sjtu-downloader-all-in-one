@@ -51,7 +51,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
 
 function formatCurrentTimeStamp(): string {
   const d = new Date()
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
 
 export function getSlashTriggerIndex(value: string, selectionStart: number | null): number {
@@ -146,6 +146,14 @@ export function JournalBoardView({
   const tagInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const debounceTimerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+  const mountGenRef = useRef(0)
+  const activeDateKeyRef = useRef(activeDateKey)
+  activeDateKeyRef.current = activeDateKey
+  const lastSyncedDateKeyRef = useRef(activeDateKey)
+  const aiDraftReqIdRef = useRef(0)
+  const upsertJournalEntryRef = useRef(upsertJournalEntry)
+  upsertJournalEntryRef.current = upsertJournalEntry
   const latestPayloadRef = useRef({
     dateKey: activeDateKey,
     content: currentEntry?.content ?? '',
@@ -180,6 +188,8 @@ export function JournalBoardView({
   const selectDate = useCallback(
     (dk: string) => {
       flushPendingSave()
+      aiDraftReqIdRef.current++
+      setAiDrafting(false)
       setIsBodyEditing(false)
       setSlashIndex(-1)
       setConfirmClear(false)
@@ -195,6 +205,12 @@ export function JournalBoardView({
   )
 
   useEffect(() => {
+    const dateChanged = lastSyncedDateKeyRef.current !== activeDateKey
+    lastSyncedDateKeyRef.current = activeDateKey
+    if (!dateChanged && debounceTimerRef.current !== null) {
+      // 同一天存在尚未落盘的本地编辑时，避免外部同步/store 更新冲掉正在输入的内容
+      return
+    }
     if (debounceTimerRef.current) {
       window.clearTimeout(debounceTimerRef.current)
       debounceTimerRef.current = null
@@ -205,9 +221,11 @@ export function JournalBoardView({
     setDraftContent(nextContent)
     setDraftMood(nextMood)
     setDraftTags(nextTags)
-    setAiDraftPreview(null)
-    setConfirmClear(false)
-    setSlashIndex(-1)
+    if (dateChanged) {
+      setAiDraftPreview(null)
+      setConfirmClear(false)
+      setSlashIndex(-1)
+    }
     setSaveHint(
       hasJournalContent({ content: nextContent, mood: nextMood, tags: nextTags }) ? 'saved' : 'idle'
     )
@@ -220,9 +238,20 @@ export function JournalBoardView({
   }, [activeDateKey, currentEntry?.updatedAt, currentEntry?.content, currentEntry?.mood, currentEntry?.tags])
 
   useEffect(() => {
+    mountGenRef.current += 1
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       if (debounceTimerRef.current) {
         window.clearTimeout(debounceTimerRef.current)
+        debounceTimerRef.current = null
+        const p = latestPayloadRef.current
+        upsertJournalEntryRef.current({
+          dateKey: p.dateKey,
+          content: p.content,
+          mood: p.mood ?? null,
+          tags: p.tags
+        })
       }
     }
   }, [])
@@ -423,6 +452,11 @@ export function JournalBoardView({
   )
   const dayTodos = useMemo(() => todosByDate.get(activeDateKey) || [], [todosByDate, activeDateKey])
 
+  const validTimelineCount = useMemo(
+    () => timelineEntries.filter(e => hasJournalContent(e)).length,
+    [timelineEntries]
+  )
+
   const handleGenerateAiDraft = async (stripSlashAt = -1) => {
     if (stripSlashAt >= 0 && stripSlashAt < draftContent.length) {
       const cleaned = `${draftContent.slice(0, stripSlashAt)}${draftContent.slice(stripSlashAt + 1)}`
@@ -433,30 +467,52 @@ export function JournalBoardView({
     setMoreMenuOpen(false)
     if (aiDrafting) return
     if (typeof window === 'undefined' || !window.api?.planner?.draftJournalReview) return
+    const targetDateKey = activeDateKey
+    const reqId = ++aiDraftReqIdRef.current
+    const startMountGen = mountGenRef.current
     setAiDrafting(true)
     try {
       const res = await window.api.planner.draftJournalReview({
-        dateKey: activeDateKey,
+        dateKey: targetDateKey,
         courses: dayCourses,
         todos: dayTodos,
         provider: aiProviderPreset,
         endpointUrl: aiEndpointUrl,
         model: aiModel
       })
+      if (
+        !mountedRef.current ||
+        startMountGen !== mountGenRef.current ||
+        reqId !== aiDraftReqIdRef.current ||
+        activeDateKeyRef.current !== targetDateKey
+      ) {
+        return
+      }
       if (!res.ok || !res.draftMarkdown) {
         throw new Error(res.error || '生成今日复盘失败，请检查 AI 服务配置')
       }
       setAiDraftPreview(res.draftMarkdown)
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        startMountGen !== mountGenRef.current ||
+        reqId !== aiDraftReqIdRef.current ||
+        activeDateKeyRef.current !== targetDateKey
+      ) {
+        return
+      }
       const msg = err instanceof Error ? err.message : '生成今日复盘失败'
       window.dispatchEvent(new CustomEvent('app:toast', { detail: { message: msg, type: 'error' } }))
     } finally {
-      setAiDrafting(false)
+      if (mountedRef.current && startMountGen === mountGenRef.current && reqId === aiDraftReqIdRef.current) {
+        setAiDrafting(false)
+      }
     }
   }
 
   const handleApplyAiDraft = () => {
     if (!aiDraftPreview) return
+    flushPendingSave()
     appendJournalSnippet({
       dateKey: activeDateKey,
       snippet: aiDraftPreview,
@@ -697,9 +753,7 @@ export function JournalBoardView({
               : `${calMonthState.month}月日记`}
           </span>
           {!hasActiveFilter && timelineEntries.length > 0 && (
-            <span className="tabular-nums">
-              {timelineEntries.filter(e => hasJournalContent(e)).length} 篇
-            </span>
+            <span className="tabular-nums">{validTimelineCount} 篇</span>
           )}
         </div>
 
@@ -1084,7 +1138,13 @@ export function JournalBoardView({
                 <div
                   role="listbox"
                   aria-label="快捷斜杠命令"
-                  className="absolute left-0 top-10 z-30 w-72 rounded-xl border border-bd bg-surface-1 p-1.5 shadow-xl space-y-0.5"
+                  style={{
+                    top: `${Math.min(
+                      Math.max(32, (draftContent.slice(0, slashIndex).split('\n').length) * 28 + 4),
+                      Math.max(32, (textareaRef.current?.clientHeight ?? 360) - 110)
+                    )}px`
+                  }}
+                  className="absolute left-0 z-30 w-72 rounded-xl border border-bd bg-surface-1 p-1.5 shadow-xl space-y-0.5"
                 >
                   {SLASH_COMMANDS.map((cmd, idx) => (
                     <button

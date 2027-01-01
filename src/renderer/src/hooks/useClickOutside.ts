@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 
 export interface UseClickOutsideOptions {
   enabled?: boolean
@@ -78,12 +78,38 @@ export function useClickOutside(
   const onEscape = options?.onEscape
   const eventType = options?.eventType ?? 'mousedown'
 
+  const onClickOutsideRef = useRef(onClickOutside)
+  const onEscapeRef = useRef(onEscape)
+  const ignoreRefsRef = useRef(ignoreRefs)
+  onClickOutsideRef.current = onClickOutside
+  onEscapeRef.current = onEscape
+  ignoreRefsRef.current = ignoreRefs
+
   useEffect(() => {
-    return registerClickOutside(ref, onClickOutside, {
-      enabled,
-      ignoreRefs,
-      onEscape,
-      eventType
-    })
-  }, [enabled, ref, onClickOutside, ignoreRefs, onEscape, eventType])
+    if (!enabled || typeof document === 'undefined') return
+
+    const handleClickOutside = (e: MouseEvent | PointerEvent): void => {
+      const target = e.target as Node | null
+      if (isClickOutside(target, ref, ignoreRefsRef.current)) {
+        onClickOutsideRef.current()
+      }
+    }
+
+    const handleKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        if (onEscapeRef.current) {
+          onEscapeRef.current()
+        } else {
+          onClickOutsideRef.current()
+        }
+      }
+    }
+
+    document.addEventListener(eventType, handleClickOutside as EventListener)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener(eventType, handleClickOutside as EventListener)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [enabled, ref, eventType])
 }

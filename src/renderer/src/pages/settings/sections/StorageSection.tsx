@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useAppStore } from '../../../store/app'
 import { Segmented } from '../../../components/Segmented'
 import { IconCloud, IconFolder } from '../../../components/Icons'
@@ -50,6 +50,11 @@ export function StorageSection({
   const normalizedCloudRoot = cloudDestRoot || '/SJTU课程备份'
   const isPresetCloudPath = CLOUD_DEST_PRESETS.some(p => p.value === normalizedCloudRoot)
   const [isCustomCloudPath, setIsCustomCloudPath] = useState(!isPresetCloudPath)
+  const [openPathError, setOpenPathError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setIsCustomCloudPath(!CLOUD_DEST_PRESETS.some(p => p.value === normalizedCloudRoot))
+  }, [normalizedCloudRoot])
 
   return (
               <section className="space-y-6">
@@ -93,6 +98,9 @@ export function StorageSection({
                       <div className="truncate font-mono text-xs text-text-3" title={resolvedLocalPath || '系统默认下载目录'}>
                         {resolvedLocalPath || '系统默认下载目录'}
                       </div>
+                      {openPathError && (
+                        <div className="text-2xs text-danger" role="alert">{openPathError}</div>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
@@ -114,10 +122,18 @@ export function StorageSection({
                       <button
                         type="button"
                         onClick={async () => {
+                          setOpenPathError(null)
                           if (handleOpenLocalFolder) {
                             await handleOpenLocalFolder()
                           } else if (window.api?.openPath) {
-                            await window.api.openPath(resolvedLocalPath)
+                            try {
+                              const res = await window.api.openPath(resolvedLocalPath)
+                              if (res && !res.ok) {
+                                setOpenPathError(res.error || '无法打开目标目录，请检查路径是否存在')
+                              }
+                            } catch (err) {
+                              setOpenPathError(err instanceof Error ? err.message : '无法打开目标目录，请检查路径是否存在')
+                            }
                           }
                         }}
                         className="rounded-lg border border-bd bg-surface-2 px-3 py-1.5 text-xs font-medium text-text-2 transition-all hover:bg-surface-3 hover:text-text-1 cursor-pointer shadow-2xs"

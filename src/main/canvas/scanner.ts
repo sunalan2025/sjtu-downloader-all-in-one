@@ -8,6 +8,7 @@ import type {
   CourseResourceSummary
 } from '../../shared/types'
 import { getSession } from './auth-sso'
+import { clearVsjtuPptSlicesCache } from './ppt-download'
 import { emitScanProgress } from './events'
 import { fetchCourseAssignments } from './assignment-download'
 import {
@@ -35,37 +36,59 @@ import {
   fetchLegacyVodVideoList
 } from './legacy-video'
 
-/** 按课程隔离缓存的 LTI token（由 classVideoScan 或按需静默换票写入，防止跨课程串用凭据） */
-const _cachedLtiTokensByCourse = new Map<string, string>()
+const LTI_TOKEN_TTL_MS = 12 * 60 * 60 * 1000
+const MAX_LTI_CACHE_ENTRIES = 500
+let _ltiCacheEpoch = 0
+
+/** 按课程隔离缓存的 LTI token（带 TTL、容量上限与世代校验，防止过期或跨账号串用凭据） */
+const _cachedLtiTokensByCourse = new Map<string, { token: string; cachedAt: number }>()
 /** 录像/讲次 ID -> Canvas 课程 ID 反查表，便于只传 videoCourseId 时自动定位课程并静默换票 */
 const _videoToCanvasCourseMap = new Map<string, number>()
 /** 同课程并发按需换票去重锁 */
 const _inFlightLtiRefresh = new Map<string, Promise<{ token: string | null; authExpired?: boolean; error?: string }>>()
 
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, max = MAX_LTI_CACHE_ENTRIES): void {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  while (map.size > max) {
+    const oldest = map.keys().next().value as K | undefined
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
 export function setCachedLtiToken(token: string | null, courseId?: string | number | null): void {
   const key = courseId !== undefined && courseId !== null ? String(courseId).trim() : ''
   if (token === null && !key) {
-    _cachedLtiTokensByCourse.clear()
-    _videoToCanvasCourseMap.clear()
+    clearLtiTokenCache()
     return
   }
   if (!key) return
   if (token && token.trim()) {
-    _cachedLtiTokensByCourse.set(key, token.trim())
+    setBoundedMap(_cachedLtiTokensByCourse, key, { token: token.trim(), cachedAt: Date.now() })
   } else {
     _cachedLtiTokensByCourse.delete(key)
   }
 }
 
 export function clearLtiTokenCache(): void {
+  _ltiCacheEpoch++
   _cachedLtiTokensByCourse.clear()
   _videoToCanvasCourseMap.clear()
+  _inFlightLtiRefresh.clear()
+  clearVsjtuPptSlicesCache()
 }
 
 export function getCachedToken(courseId?: string | number | null): string | null {
   const key = courseId !== undefined && courseId !== null ? String(courseId).trim() : ''
   if (!key) return null
-  return _cachedLtiTokensByCourse.get(key) || null
+  const entry = _cachedLtiTokensByCourse.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.cachedAt >= LTI_TOKEN_TTL_MS) {
+    _cachedLtiTokensByCourse.delete(key)
+    return null
+  }
+  return entry.token
 }
 
 /**
@@ -103,6 +126,8 @@ export async function ensureCanvasLtiToken(
   const existingPromise = _inFlightLtiRefresh.get(lockKey)
   if (existingPromise) return existingPromise
 
+  const startEpoch = _ltiCacheEpoch
+  const refreshTaskRef: { current?: Promise<{ token: string | null; authExpired?: boolean; error?: string }> } = {}
   const refreshTask = (async (): Promise<{ token: string | null; authExpired?: boolean; error?: string }> => {
     try {
       const tabs = await fetchCourseTabs(session, resolvedCanvasIdNum)
@@ -115,13 +140,16 @@ export async function ensureCanvasLtiToken(
       if (!tokenData?.token) {
         return { token: null, error: '自动获取课堂视频凭据失败，请稍后重试' }
       }
+      if (_ltiCacheEpoch !== startEpoch) {
+        return { token: null, authExpired: true, error: '登录状态已变更，请重试' }
+      }
       setCachedLtiToken(tokenData.token, resolvedCanvasIdNum)
       if (tokenData.canvasCourseId) {
         setCachedLtiToken(tokenData.token, tokenData.canvasCourseId)
       }
       if (vKey) {
         setCachedLtiToken(tokenData.token, vKey)
-        _videoToCanvasCourseMap.set(vKey, resolvedCanvasIdNum)
+        setBoundedMap(_videoToCanvasCourseMap, vKey, resolvedCanvasIdNum)
       }
       return { token: tokenData.token }
     } catch (err) {
@@ -133,9 +161,12 @@ export async function ensureCanvasLtiToken(
         error: isAuthErr ? '交大登录状态已失效，请重新登录' : msg
       }
     } finally {
-      _inFlightLtiRefresh.delete(lockKey)
+      if (_inFlightLtiRefresh.get(lockKey) === refreshTaskRef.current) {
+        _inFlightLtiRefresh.delete(lockKey)
+      }
     }
   })()
+  refreshTaskRef.current = refreshTask
 
   _inFlightLtiRefresh.set(lockKey, refreshTask)
   return refreshTask
@@ -344,22 +375,27 @@ export async function scanCanvasClassVideos(courseId: number): Promise<{
 
     // 2. 扫描新版 Tab (Tool 8329 / v.sjtu.edu.cn)
     if (newTab) {
+      const startEpoch = _ltiCacheEpoch
       try {
         tokenData = await extractLtiToken(session, newTab.htmlUrl)
         if (!tokenData) throw new Error('新版课堂视频登录失败')
-        setCachedLtiToken(tokenData.token, courseId)
-        if (tokenData.canvasCourseId) {
-          setCachedLtiToken(tokenData.token, tokenData.canvasCourseId)
+        if (_ltiCacheEpoch === startEpoch) {
+          setCachedLtiToken(tokenData.token, courseId)
+          if (tokenData.canvasCourseId) {
+            setCachedLtiToken(tokenData.token, tokenData.canvasCourseId)
+          }
         }
         newSessions = await fetchVodVideoList(session, tokenData.token, tokenData.canvasCourseId)
-        for (const s of newSessions) {
-          if (s.courId !== undefined && s.courId !== null) {
-            setCachedLtiToken(tokenData.token, s.courId)
-            _videoToCanvasCourseMap.set(String(s.courId), courseId)
-          }
-          if (s.videoId) {
-            setCachedLtiToken(tokenData.token, s.videoId)
-            _videoToCanvasCourseMap.set(String(s.videoId), courseId)
+        if (_ltiCacheEpoch === startEpoch) {
+          for (const s of newSessions) {
+            if (s.courId !== undefined && s.courId !== null) {
+              setCachedLtiToken(tokenData.token, s.courId)
+              setBoundedMap(_videoToCanvasCourseMap, String(s.courId), courseId)
+            }
+            if (s.videoId) {
+              setCachedLtiToken(tokenData.token, s.videoId)
+              setBoundedMap(_videoToCanvasCourseMap, String(s.videoId), courseId)
+            }
           }
         }
         successfulSources++

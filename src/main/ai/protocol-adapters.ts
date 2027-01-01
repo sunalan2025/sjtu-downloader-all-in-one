@@ -422,6 +422,14 @@ export class OpenAiToAnthropicStreamTransformer {
       this.currentTextIndex = null
     }
     for (const t of this.activeTools.values()) {
+      if (!t.started && t.name) {
+        t.started = true
+        out += formatAnthropicSse('content_block_start', {
+          type: 'content_block_start',
+          index: t.anthropicIndex,
+          content_block: { type: 'tool_use', id: t.id, name: t.name }
+        })
+      }
       if (t.started) {
         out += formatAnthropicSse('content_block_stop', {
           type: 'content_block_stop',
@@ -514,29 +522,22 @@ export class OpenAiToAnthropicStreamTransformer {
             })
             this.currentTextIndex = null
           }
-          const fn = (tc.function && typeof tc.function === 'object' ? tc.function : {}) as Record<string, unknown>
           this.activeTools.set(tcIdx, {
             anthropicIndex: this.nextContentIndex++,
             id: typeof tc.id === 'string' && tc.id ? tc.id : `call_${randomUUID().slice(0, 8)}`,
-            name: typeof fn.name === 'string' ? fn.name : '',
+            name: '',
             started: false
           })
         }
         const tInfo = this.activeTools.get(tcIdx)!
         const fn = (tc.function && typeof tc.function === 'object' ? tc.function : {}) as Record<string, unknown>
-        if (typeof fn.name === 'string' && fn.name && !tInfo.name) {
-          tInfo.name = fn.name
-          this.outputChars += fn.name.length
+        if (typeof fn.name === 'string' && fn.name) {
+          if (!tInfo.started) {
+            tInfo.name += fn.name
+            this.outputChars += fn.name.length
+          }
         }
         if (typeof tc.id === 'string' && tc.id) tInfo.id = tc.id
-        if (!tInfo.started && tInfo.name) {
-          tInfo.started = true
-          out += formatAnthropicSse('content_block_start', {
-            type: 'content_block_start',
-            index: tInfo.anthropicIndex,
-            content_block: { type: 'tool_use', id: tInfo.id, name: tInfo.name }
-          })
-        }
         if (typeof fn.arguments === 'string' && fn.arguments.length > 0) {
           this.outputChars += fn.arguments.length
           if (!tInfo.started) {
@@ -556,10 +557,10 @@ export class OpenAiToAnthropicStreamTransformer {
       }
 
       if (finishReason) {
-        if (finishReason === 'tool_calls' || finishReason === 'function_call' || this.activeTools.size > 0) {
-          this.finalStopReason = 'tool_use'
-        } else if (finishReason === 'length') {
+        if (finishReason === 'length') {
           this.finalStopReason = 'max_tokens'
+        } else if (finishReason === 'tool_calls' || finishReason === 'function_call' || this.activeTools.size > 0) {
+          this.finalStopReason = 'tool_use'
         } else {
           this.finalStopReason = 'end_turn'
         }
@@ -857,6 +858,20 @@ export class OpenAiToResponsesStreamTransformer {
     }
 
     for (const t of this.activeTools.values()) {
+      if (!t.started && (t.name || t.args)) {
+        t.started = true
+        out += formatResponsesSse('response.output_item.added', {
+          output_index: t.outputIndex,
+          item: {
+            id: t.itemId,
+            type: 'function_call',
+            status: 'in_progress',
+            call_id: t.callId,
+            name: t.name || 'tool',
+            arguments: ''
+          }
+        })
+      }
       if (!t.started) continue
       out += formatResponsesSse('response.function_call_arguments.done', {
         item_id: t.itemId,
@@ -965,30 +980,32 @@ export class OpenAiToResponsesStreamTransformer {
             itemId: `fc_${randomUUID().slice(0, 12)}`,
             outputIndex: this.nextOutputIndex++,
             callId: typeof tc.id === 'string' && tc.id ? tc.id : `call_${randomUUID().slice(0, 8)}`,
-            name: typeof fn.name === 'string' ? fn.name : '',
+            name: '',
             args: '',
             started: false
           })
         }
         const tInfo = this.activeTools.get(tcIdx)!
         if (typeof tc.id === 'string' && tc.id) tInfo.callId = tc.id
-        if (typeof fn.name === 'string' && fn.name && !tInfo.name) tInfo.name = fn.name
-
-        if (!tInfo.started && (tInfo.name || fn.arguments)) {
-          tInfo.started = true
-          out += formatResponsesSse('response.output_item.added', {
-            output_index: tInfo.outputIndex,
-            item: {
-              id: tInfo.itemId,
-              type: 'function_call',
-              status: 'in_progress',
-              call_id: tInfo.callId,
-              name: tInfo.name || 'tool',
-              arguments: ''
-            }
-          })
+        if (typeof fn.name === 'string' && fn.name && !tInfo.started) {
+          tInfo.name += fn.name
         }
+
         if (typeof fn.arguments === 'string' && fn.arguments.length > 0) {
+          if (!tInfo.started) {
+            tInfo.started = true
+            out += formatResponsesSse('response.output_item.added', {
+              output_index: tInfo.outputIndex,
+              item: {
+                id: tInfo.itemId,
+                type: 'function_call',
+                status: 'in_progress',
+                call_id: tInfo.callId,
+                name: tInfo.name || 'tool',
+                arguments: ''
+              }
+            })
+          }
           tInfo.args += fn.arguments
           out += formatResponsesSse('response.function_call_arguments.delta', {
             item_id: tInfo.itemId,
